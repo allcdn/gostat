@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   PRIMARY KEY (id),
   UNIQUE KEY uq_sessions_key (site_id, session_key),
   KEY idx_sessions_site_time (site_id, started_at),
+  KEY idx_sessions_site_last_seen (site_id, last_seen_at, id),
   KEY idx_sessions_site_visitor (site_id, visitor_key),
   KEY idx_sessions_site_ip (site_id, ip_hash, started_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;

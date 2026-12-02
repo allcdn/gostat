@@ -2,8 +2,11 @@ package analytics
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
+	"net/netip"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -946,7 +949,7 @@ func (s *Store) Realtime(ctx context.Context, filter Filter) (Report, error) {
 		s.country,s.region,s.city,s.isp,s.os,s.browser,s.device,
 		CASE WHEN v.first_valid_at>=s.started_at THEN 'new' ELSE 'old' END,
 		s.entry_search_keyword,s.entry_source_domain,s.entry_source_type,COALESCE(NULLIF(s.entry_referrer,''),s.source_domain),
-		COALESCE(s.ip_hash,'')
+		` + realtimeIPAddressExpression + `
 		FROM sessions s
 		LEFT JOIN visitor_first_seen v ON v.site_id=s.site_id AND v.visitor_key=s.visitor_key
 		WHERE s.site_id=? AND s.last_seen_at>=? AND s.last_seen_at<?
@@ -966,11 +969,11 @@ func (s *Store) Realtime(ctx context.Context, filter Filter) (Report, error) {
 		var lastSeen, started time.Time
 		var sessionID int64
 		var durationMS int64
-		var keyword, sourceDomain, sourceType, referrer, ipHash string
+		var keyword, sourceDomain, sourceType, referrer, ipAddress string
 		if err := rows.Scan(&sessionID, &lastSeen, &started, &row.EntryPath, &row.ExitPath, &row.PageViews,
 			&durationMS, &row.Host, &row.Country, &row.Province, &row.City, &row.ISP,
 			&row.OS, &row.Browser, &row.Device, &row.VisitorType, &keyword,
-			&sourceDomain, &sourceType, &referrer, &ipHash); err != nil {
+			&sourceDomain, &sourceType, &referrer, &ipAddress); err != nil {
 			return Report{}, fmt.Errorf("scan realtime rows: %w", err)
 		}
 		row.Keyword = keyword
@@ -978,7 +981,7 @@ func (s *Store) Realtime(ctx context.Context, filter Filter) (Report, error) {
 		row.Host = s.absoluteHostKey(row.Host)
 		row.EntryPath = stripURLQuery(fullPageURL(row.EntryPath, s.urlBase))
 		row.ExitPath = stripURLQuery(fullPageURL(row.ExitPath, s.urlBase))
-		row.IPDisplay = maskHash(ipHash)
+		row.IPDisplay = ipAddress
 		if sourceType == "search" {
 			row.Dimension = sourceType
 		}
@@ -1001,6 +1004,147 @@ func (s *Store) Realtime(ctx context.Context, filter Filter) (Report, error) {
 	return report, nil
 }
 
+// Visits returns historical sessions using a stable cursor over the latest
+// server-received activity and database ID. It avoids offset scans and count queries.
+func (s *Store) Visits(ctx context.Context, filter Filter) (Report, error) {
+	if s == nil || s.db == nil {
+		return Report{}, ErrNilDatabase
+	}
+	resolved, err := resolveFilter(filter, time.Now().UTC())
+	if err != nil {
+		return Report{}, err
+	}
+	if filter.IP != "" {
+		return Report{}, fmt.Errorf("%w: historical sessions do not support IP lookups", ErrInvalidFilter)
+	}
+	filters, err := realtimeFilters(filter)
+	if err != nil {
+		return Report{}, err
+	}
+	limit := filter.PageSize
+	if limit <= 0 {
+		limit = DefaultPageSize
+	}
+	if limit > MaxPageSize {
+		limit = MaxPageSize
+	}
+	var cursorAt time.Time
+	var cursorID int64
+	if filter.Cursor != "" {
+		cursorAt, cursorID, err = decodeVisitCursor(filter.Cursor)
+		if err != nil {
+			return Report{}, err
+		}
+	}
+
+	report := s.newReport(ReportVisits, filter)
+	report.UpdatedAt = resolved.Now.UTC()
+	report.Coverage = newCoverage(resolved)
+	report.Columns = visitsColumns
+	report.Rows = make([]ReportRow, 0, limit)
+	query := `SELECT s.id,s.started_at,s.last_seen_at,s.entry_path,COALESCE(s.exit_path,''),s.page_views,s.duration_ms,s.host,
+		s.country,s.region,s.city,s.isp,s.os,s.browser,s.device,
+		CASE WHEN v.first_valid_at>=s.started_at THEN 'new' ELSE 'old' END,
+		s.entry_search_keyword,s.entry_source_domain,s.entry_source_type,COALESCE(NULLIF(s.entry_referrer,''),s.source_domain),
+		` + realtimeIPAddressExpression + `
+		FROM sessions s
+		LEFT JOIN visitor_first_seen v ON v.site_id=s.site_id AND v.visitor_key=s.visitor_key
+		WHERE s.site_id=? AND s.started_at>=? AND s.started_at<? AND s.is_robot=0`
+	args := []any{filter.SiteID, resolved.StartAt.UTC(), resolved.EndAt.UTC()}
+	if filter.Cursor != "" {
+		query += ` AND (s.last_seen_at<? OR (s.last_seen_at=? AND s.id<?))`
+		args = append(args, cursorAt, cursorAt, cursorID)
+	}
+	query += realtimeWhere(filters, "s")
+	args = append(args, realtimeArgs(filters)...)
+	query += ` ORDER BY s.last_seen_at DESC,s.id DESC LIMIT ?`
+	args = append(args, limit+1)
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return Report{}, fmt.Errorf("load visit rows: %w", err)
+	}
+	defer rows.Close()
+	var lastSeenAt time.Time
+	var lastID int64
+	for rows.Next() {
+		if len(report.Rows) == limit {
+			report.NextCursor = encodeVisitCursor(lastSeenAt, lastID)
+			break
+		}
+		var row ReportRow
+		var lastSeen, started time.Time
+		var sessionID int64
+		var durationMS int64
+		var ipAddress string
+
+		if err := rows.Scan(&sessionID, &started, &lastSeen, &row.EntryPath, &row.ExitPath, &row.PageViews,
+			&durationMS, &row.Host, &row.Country, &row.Province, &row.City, &row.ISP,
+			&row.OS, &row.Browser, &row.Device, &row.VisitorType, &row.Keyword,
+			&row.SourceDomain, &row.SourceType, &row.Referrer, &ipAddress); err != nil {
+			return Report{}, fmt.Errorf("scan visit rows: %w", err)
+		}
+		lastSeenAt, lastID = lastSeen, sessionID
+		row.Host = s.absoluteHostKey(row.Host)
+		row.IPDisplay = normalizeIPDisplay(ipAddress)
+		pageBase := row.Host
+		if pageBase == "" {
+			pageBase = s.urlBase
+		}
+		row.EntryPath = stripURLQuery(fullPageURL(row.EntryPath, pageBase))
+		row.ExitPath = stripURLQuery(fullPageURL(row.ExitPath, pageBase))
+		row.Key = strconv.FormatInt(sessionID, 10)
+		row.StartedAt = started.In(resolved.Loc).Format(time.RFC3339Nano)
+		row.EndedAt = lastSeen.In(resolved.Loc).Format(time.RFC3339Nano)
+		row.Duration = float64(durationMS) / 1000
+		row.Label = row.EntryPath
+		row.PV = row.PageViews
+		row.UV = 1
+		row.IP = 1
+		row.Visits = 1
+		report.Rows = append(report.Rows, row)
+	}
+	if err := rows.Err(); err != nil {
+		return Report{}, err
+	}
+	return report, nil
+}
+
+func normalizeIPDisplay(value string) string {
+	address, err := netip.ParseAddr(strings.TrimSpace(value))
+	if err != nil {
+		return ""
+	}
+	return address.Unmap().String()
+}
+
+func encodeVisitCursor(activityAt time.Time, sessionID int64) string {
+	value := activityAt.UTC().Format(time.RFC3339Nano) + "|" + strconv.FormatInt(sessionID, 10)
+	return base64.RawURLEncoding.EncodeToString([]byte(value))
+}
+
+func decodeVisitCursor(cursor string) (time.Time, int64, error) {
+	if len(cursor) > 512 {
+		return time.Time{}, 0, fmt.Errorf("%w: cursor is too long", ErrInvalidFilter)
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil {
+		return time.Time{}, 0, fmt.Errorf("%w: invalid cursor", ErrInvalidFilter)
+	}
+	timeValue, idValue, ok := strings.Cut(string(decoded), "|")
+	if !ok {
+		return time.Time{}, 0, fmt.Errorf("%w: invalid cursor", ErrInvalidFilter)
+	}
+	activityAt, err := time.Parse(time.RFC3339Nano, timeValue)
+	if err != nil {
+		return time.Time{}, 0, fmt.Errorf("%w: invalid cursor time", ErrInvalidFilter)
+	}
+	sessionID, err := strconv.ParseInt(idValue, 10, 64)
+	if err != nil || sessionID <= 0 {
+		return time.Time{}, 0, fmt.Errorf("%w: invalid cursor ID", ErrInvalidFilter)
+	}
+	return activityAt.UTC(), sessionID, nil
+}
+
 func normalizeRealtimeWindow(window int) int {
 	switch window {
 	case 1, 5, 10, 30:
@@ -1014,6 +1158,11 @@ type realtimeFilter struct {
 	SQL   string
 	Value string
 }
+
+const realtimeIPAddressExpression = `COALESCE((SELECT NULLIF(ip_view.ip_address,'')
+	FROM page_views ip_view
+	WHERE ip_view.site_id=s.site_id AND ip_view.session_id=s.id AND ip_view.is_robot=0
+	ORDER BY ip_view.event_time DESC,ip_view.id DESC LIMIT 1),'')`
 
 func realtimeFilters(filter Filter) ([]realtimeFilter, error) {
 	filters := make([]realtimeFilter, 0, 9)
@@ -1076,7 +1225,7 @@ func realtimeFilters(filter Filter) ([]realtimeFilter, error) {
 		entryPath = escapeLike(entryPath)
 		filters = append(filters, realtimeFilter{SQL: "s.entry_path LIKE ?", Value: "%" + entryPath + "%"})
 	}
-	if err := add("COALESCE(s.ip_hash,'') LIKE ?", filter.IP, 64, false); err != nil {
+	if err := add(realtimeIPAddressExpression+" LIKE ?", filter.IP, 45, false); err != nil {
 		return nil, err
 	}
 	return filters, nil
@@ -1174,13 +1323,6 @@ func (s *Store) realtimeSeries(ctx context.Context, siteID int64, start, end tim
 		cursor = cursor.Add(bucket)
 	}
 	return points, nil
-}
-
-func maskHash(hash string) string {
-	if len(hash) <= 8 {
-		return hash
-	}
-	return hash[:8] + "****"
 }
 
 // Region returns geography and ISP rows backed by dimension_daily.

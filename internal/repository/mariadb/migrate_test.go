@@ -152,6 +152,23 @@ func TestIPDetailsMigration(t *testing.T) {
 	}
 }
 
+func TestVisitDetailCursorMigration(t *testing.T) {
+	body, err := os.ReadFile("../../../migrations/014_visit_detail_cursor.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(body)
+	for _, want := range []string{
+		"ALTER TABLE sessions",
+		"idx_sessions_site_last_seen",
+		"(site_id, last_seen_at, id)",
+	} {
+		if !strings.Contains(source, want) {
+			t.Fatalf("visit detail cursor migration missing %q", want)
+		}
+	}
+}
+
 func TestRobotFactsStayOutsideFirstSeenAndIPDimensions(t *testing.T) {
 	body, err := os.ReadFile("ingest.go")
 	if err != nil {

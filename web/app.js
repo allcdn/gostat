@@ -4,6 +4,7 @@ const ROUTES = {
   sites: { label: "网站列表", type: "sites" },
   overview: { label: "网站概况", type: "report", report: "overview", group: "overview" },
   realtime: { label: "实时访客", type: "report", report: "realtime", group: "traffic" },
+  visits: { label: "访问明细", type: "report", report: "visits", group: "traffic" },
   trend: { label: "趋势分析", type: "report", report: "trend", group: "traffic" },
   "source-overview": { label: "来源概况", type: "report", report: "source", group: "source" },
   "source-summary": { label: "来源汇总", type: "report", report: "source", group: "source" },
@@ -30,7 +31,7 @@ const ROUTES = {
 
 const NAV = [
   { id: "overview", label: "网站概况", items: [["overview", "网站概况"]] },
-  { id: "traffic", label: "流量分析", items: [["realtime", "实时访客"], ["trend", "趋势分析"]] },
+  { id: "traffic", label: "流量分析", items: [["realtime", "实时访客"], ["visits", "访问明细"], ["trend", "趋势分析"]] },
   { id: "source", label: "来源分析", items: [["source-overview", "来源概况"], ["source-summary", "来源汇总"], ["engine", "搜索引擎"], ["external", "外部链接"], ["keywords", "关键词"]] },
   { id: "content", label: "访问分析", items: [["pages", "受访页面"], ["landing", "入口页面"], ["domains", "受访域名"]] },
   { id: "visitor", label: "访客分析", items: [["browser", "浏览器"], ["device", "客户端"], ["os", "操作系统"], ["visitor", "新老访客"], ["region", "区域分布"], ["isp", "运营商"], ["language", "语言"], ["resolution", "分辨率"], ["ip", "IP 地址"]] },
@@ -39,7 +40,7 @@ const NAV = [
 ];
 
 const LEGACY_ROUTES = {
-  "/overview": "overview", "/realtime": "realtime", "/online": "realtime",
+  "/visits": "visits", "/overview": "overview", "/realtime": "realtime", "/online": "realtime",
   "/trend": "trend", "/compare": "trend", "/source": "source-overview",
   "/engine": "engine", "/keyword": "keywords", "/search": "keywords",
   "/external": "external", "/page": "pages", "/pages": "pages",
@@ -85,6 +86,8 @@ const state = {
   realtimeWindow: 5,
   realtimeFilters: {},
   realtimeDetailKey: null,
+  visitsCursor: "",
+  visitsCursorHistory: [""],
   payload: null,
   payloadKey: "",
   reportPending: false,
@@ -209,6 +212,13 @@ function bindChrome() {
   document.getElementById("settings-link").title = "打开全局设置";
   document.getElementById("content").addEventListener("click", handleWorkspaceClick);
   document.getElementById("content").addEventListener("submit", handleWorkspaceSubmit);
+  document.getElementById("content").addEventListener("change", handleTrendControlChange);
+  document.getElementById("content").addEventListener("pointermove", handleChartPointer);
+  document.getElementById("content").addEventListener("pointerdown", handleChartPointer);
+  document.getElementById("content").addEventListener("pointerout", handleChartPointerOut);
+  document.getElementById("content").addEventListener("focusin", handleChartFocusIn);
+  document.getElementById("content").addEventListener("focusout", handleChartFocusOut);
+  document.getElementById("content").addEventListener("keydown", handleChartKeydown);
   document.getElementById("content").addEventListener("input", (event) => {
     if (event.target.id === "site-search") filterSites();
     if (event.target.closest("#runtime-settings-form")) {
@@ -254,6 +264,10 @@ async function route(options = {}) {
   const available = Object.hasOwn(ROUTES, key);
   const previousRoute = state.route;
   state.route = available ? key : "sites";
+  if (state.route === "visits") {
+    delete state.realtimeFilters.ip;
+    if (!["mobile", "tablet", "desktop"].includes(state.realtimeFilters.device)) delete state.realtimeFilters.device;
+  }
   if (state.route !== previousRoute && ROUTES[state.route].group) state.expanded.add(ROUTES[state.route].group);
   if (ROUTES[state.route].type !== "report") {
     state.payload = null;
@@ -323,6 +337,8 @@ function hydrateFromURL() {
     const value = params.get(key);
     if (value) state.realtimeFilters[key] = value;
   }
+  state.visitsCursor = params.get("cursor") || "";
+  state.visitsCursorHistory = history.state?.visitsCursors || [state.visitsCursor];
 }
 
 function routeURL(key, extra = {}) {
@@ -335,11 +351,17 @@ function routeURL(key, extra = {}) {
   if (key === "trend" && state.compare) params.set("compare", state.compare);
   if (state.granularity && key === "trend") params.set("granularity", state.granularity);
   params.set("metric", state.metric);
-  if (key === state.route && state.page > 1 && isPaginatedReport(ROUTES[key].report)) params.set("page", String(state.page));
+  if (key === state.route && key !== "visits" && state.page > 1 && isPaginatedReport(ROUTES[key].report)) params.set("page", String(state.page));
   if (key === "realtime") {
     params.set("realtime_window", String(state.realtimeWindow));
     if (state.route === "realtime") {
       for (const [name, value] of Object.entries(state.realtimeFilters)) params.set(name, value);
+    }
+  }
+  if (key === "visits" && state.route === "visits") {
+    if (state.visitsCursor) params.set("cursor", state.visitsCursor);
+    for (const [name, value] of Object.entries(state.realtimeFilters)) {
+      if (name !== "ip") params.set(name, value);
     }
   }
   if (key === "ip" && state.route === "ip" && state.realtimeFilters.ip) params.set("ip", state.realtimeFilters.ip);
@@ -372,14 +394,16 @@ function setPreset(preset, refresh = true) {
   else state.range = { start, end };
   state.preset = preset;
   state.page = 1;
+  if (state.route === "visits") resetVisitsPagination();
   if (refresh) route({ hydrate: false });
 }
 
 function populateSiteChrome() {
   syncSiteLabels();
   if (!state.site) return;
-  document.getElementById("current-site-label").textContent = `${state.site.name} · ${state.site.domain}`;
-  document.getElementById("sidebar-footnote").textContent = `${state.site.timezone} · IPv4 / IPv6`;
+  document.getElementById("current-site-label").textContent = state.site.name;
+  document.getElementById("site-switcher").title = `${state.site.name} · ${state.site.domain}`;
+  document.getElementById("sidebar-footnote").textContent = state.site.timezone;
   const menu = document.getElementById("site-menu");
   menu.innerHTML = state.sites.map((site) => `<button type="button" data-site-id="${escapeAttr(site.id)}" class="${Number(site.id) === Number(state.site.id) ? "active" : ""}"><b>${escapeHtml(site.name)}</b><span>${escapeHtml(site.domain)}</span></button>`).join("") + `<button class="new-site" type="button" data-action="open-add-site">＋ 添加网站</button>`;
   menu.querySelectorAll("[data-site-id]").forEach((button) => {
@@ -394,10 +418,11 @@ function populateSiteChrome() {
 function syncSiteLabels() {
   const loggedIn = state.account || {};
   const displayName = loggedIn.name || loggedIn.username || "管理员";
-  document.getElementById("account-name").textContent = displayName;
+  document.getElementById("account-name-label").textContent = displayName;
   if (!state.site) {
     document.getElementById("current-site-label").textContent = "选择网站";
-    document.getElementById("sidebar-footnote").textContent = "按网站时区统计";
+    document.getElementById("site-switcher").title = "切换统计网站";
+    document.getElementById("sidebar-footnote").textContent = "尚未选择网站";
   }
 }
 
@@ -408,10 +433,16 @@ function selectSite(id) {
     state.site = site;
     state.realtimeFilters = {};
     state.page = 1;
+    resetVisitsPagination();
     state.realtimeDetailKey = null;
     if (state.preset !== "custom") setPreset(state.preset, false);
     rememberSiteSelection();
   }
+}
+
+function resetVisitsPagination() {
+  state.visitsCursor = "";
+  state.visitsCursorHistory = [""];
 }
 
 function rememberSiteSelection() {
@@ -451,6 +482,8 @@ function updateChrome() {
         ? state.route === "account"
         : target === "settings" && state.route === "settings";
     link.classList.toggle("active", active);
+    if (active) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
   });
   renderNavigation();
   document.title = `${ROUTES[state.route]?.label || "网站统计"} · gostat`;
@@ -465,16 +498,21 @@ function renderNavigation() {
     return `<a class="nav-section direct${current ? " active" : ""}" href="${escapeAttr(routeURL(key))}" data-nav-key="${key}"${current ? ' aria-current="page"' : ""}>${ROUTES[key].label}</a>`;
   }).join("");
   const sections = state.site ? NAV : [];
-  root.innerHTML = `<div class="mobile-product-nav">${productLinks}</div>${sections.length ? '<div class="nav-title">统计报表</div>' : ""}` + sections.map((section) => {
+  root.innerHTML = `<div class="mobile-product-nav"><div class="nav-title">工作台</div>${productLinks}</div>${sections.length ? '<div class="nav-title">统计报表</div>' : ""}` + sections.map((section) => {
     const expanded = state.expanded.has(section.id);
     const single = section.items.length === 1 && section.items[0][0] === section.id;
     if (single) {
       const [key, label] = section.items[0];
-      return `<a class="nav-section direct ${state.route === key ? "active" : ""}" href="${escapeAttr(routeURL(key))}" data-nav-key="${key}"><span>${escapeHtml(label)}</span></a>`;
+      const current = state.route === key;
+      return `<a class="nav-section direct ${current ? "active" : ""}" href="${escapeAttr(routeURL(key))}" data-nav-key="${key}"${current ? ' aria-current="page"' : ""}><span>${escapeHtml(label)}</span></a>`;
     }
-    return `<section class="nav-section ${expanded ? "expanded" : ""}">
+    const active = section.items.some(([key]) => state.route === key);
+    return `<section class="nav-section ${expanded ? "expanded" : ""} ${active ? "active" : ""}">
       <button type="button" class="nav-section-toggle" data-nav-section="${escapeAttr(section.id)}" aria-expanded="${expanded}"><span class="nav-symbol">${escapeHtml(navInitial(section.label))}</span><span>${escapeHtml(section.label)}</span><svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m7 10 5 5 5-5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></button>
-      <div class="nav-children" ${expanded ? "" : "hidden"}>${section.items.map(([key, label]) => `<a href="${escapeAttr(routeURL(key))}" data-nav-key="${key}" class="${state.route === key ? "active" : ""}">${escapeHtml(label)}</a>`).join("")}</div>
+      <div class="nav-children" ${expanded ? "" : "hidden"}>${section.items.map(([key, label]) => {
+        const current = state.route === key;
+        return `<a href="${escapeAttr(routeURL(key))}" data-nav-key="${key}" class="${current ? "active" : ""}"${current ? ' aria-current="page"' : ""}>${escapeHtml(label)}</a>`;
+      }).join("")}</div>
     </section>`;
   }).join("");
 }
@@ -566,7 +604,7 @@ async function loadReport() {
 }
 
 function reportControlSelector(control) {
-  const attribute = ["data-action", "data-chart-metric", "data-summary-metric", "data-preset", "data-granularity", "data-compare", "data-visitor", "data-realtime-window"].find((name) => control.hasAttribute(name));
+  const attribute = ["data-action", "data-chart-metric", "data-summary-metric", "data-preset", "data-granularity-control", "data-compare-control", "data-visitor", "data-realtime-window"].find((name) => control.hasAttribute(name));
   return attribute ? `[${attribute}="${CSS.escape(control.getAttribute(attribute))}"]` : "";
 }
 
@@ -594,10 +632,16 @@ function reportQuery() {
     if (supportsVisitorDates(report) && state.visitor !== "all") params.set("visitor", state.visitor);
     params.set("granularity", report === "trend" ? trendGranularity() : "");
   }
-  if (isPaginatedReport(report)) params.set("page", String(state.page));
+  if (isPaginatedReport(report) && report !== "visits") params.set("page", String(state.page));
   if (report === "realtime") {
     params.set("window", String(state.realtimeWindow));
     for (const [key, value] of Object.entries(filters)) params.set(key, value);
+  }
+  if (report === "visits") {
+    if (state.visitsCursor) params.set("cursor", state.visitsCursor);
+    for (const [key, value] of Object.entries(filters)) {
+      if (key !== "ip") params.set(key, value);
+    }
   }
   if (report === "ip" && filters.ip) params.set("ip", filters.ip);
   return params.toString();
@@ -608,7 +652,7 @@ function isPaginatedReport(report) {
 }
 
 function supportsVisitorDates(report) {
-  return !["ip", "spider", "visitor", "landing"].includes(report);
+  return !["ip", "spider", "visitor", "landing", "visits"].includes(report);
 }
 
 function renderSitesView() {
@@ -717,6 +761,7 @@ function renderOverview(payload) {
 
 function renderReportPage(payload, route) {
   if (route.report === "realtime") return renderRealtimePage(payload);
+  if (route.report === "visits") return renderVisitsPage(payload);
   const summary = payload.summary || {};
   const rows = Array.isArray(payload.rows) ? payload.rows : [];
   const presentation = REPORT_PRESENTATION[state.route] || {};
@@ -740,12 +785,81 @@ function renderReportPage(payload, route) {
   </div>`;
 }
 
+function renderVisitsPage(payload) {
+  const rows = Array.isArray(payload.rows) ? payload.rows : [];
+  return `<div class="report-page visits-page">
+    ${reportHeader("访问明细", `${rangeLabel()} · 按会话查看每次访问`)}
+    ${filterBar(false, true)}
+    <section class="panel realtime-details-panel visits-details-panel">
+      <div class="panel-title realtime-details-title">
+        <div><h2>会话访问明细</h2><span>按最近活动时间倒序排列</span></div>
+        <span class="realtime-total">本页 ${number(rows.length)} 条记录</span>
+      </div>
+      <form class="realtime-detail-filters visits-detail-filters" id="visits-filter-form">
+        ${visitsDetailFilters()}
+      </form>
+      ${visitsDetailTable(rows)}
+      ${visitsPagination(rows, payload.next_cursor)}
+    </section>
+  </div>`;
+}
+
+function visitsDetailFilters() {
+  const value = (key) => escapeAttr(state.realtimeFilters[key] || "");
+  const input = (key, label, placeholder, maxlength) => `<label>${label}<input type="search" name="${key}" maxlength="${maxlength}" value="${value(key)}" placeholder="${placeholder}"></label>`;
+  const hasFilters = Object.keys(state.realtimeFilters).some((key) => key !== "ip");
+  return `<input type="hidden" name="device" value="${value("device")}">
+    ${input("host", "受访域名", "输入域名", 255)}
+    <label>访客类型<select name="visitor_type"><option value="">全部访客</option><option value="new"${state.realtimeFilters.visitor_type === "new" ? " selected" : ""}>新访客</option><option value="old"${state.realtimeFilters.visitor_type === "old" ? " selected" : ""}>老访客</option></select></label>
+    ${input("browser", "浏览器", "输入浏览器名称", 64)}
+    ${input("os", "操作系统", "输入系统名称", 64)}
+    ${input("keyword", "关键词", "输入搜索关键词", 255)}
+    ${input("source", "来路", "输入来源名称或域名", 2048)}
+    ${input("entry_path", "入口页", "输入页面地址或路径", 2048)}
+    <div class="realtime-filter-actions"><button class="solid-button realtime-query-button" type="submit">查询</button>${hasFilters ? '<button class="outline-button" type="button" data-action="clear-visits-filters">清除</button>' : ""}</div>`;
+}
+
+function visitsDetailTable(rows) {
+  if (!rows.some((row) => String(row.key) === state.realtimeDetailKey)) state.realtimeDetailKey = null;
+  if (!rows.length) return `<div class="table-empty-state"><strong>所选日期范围内没有访问记录</strong><span>调整日期或筛选条件后重试。</span></div>`;
+  return `<div class="table-scroll visits-table-scroll" tabindex="0" role="region" aria-label="访问明细">
+    <table class="data-table visits-table">
+      <thead><tr><th scope="col">详情</th><th scope="col">最近活动</th><th scope="col">访客类型</th><th scope="col">受访域名</th><th scope="col">地区 / 运营商</th><th scope="col">浏览器</th><th scope="col">访问页数</th><th scope="col">访问时长</th></tr></thead>
+      <tbody>${rows.map((row, index) => {
+        const detailID = `visit-detail-${index}`;
+        const expanded = String(row.key) === state.realtimeDetailKey;
+        return `<tr data-realtime-row>
+          <td><button class="realtime-detail-toggle" type="button" aria-expanded="${expanded}" aria-controls="${detailID}" data-row-key="${escapeAttr(row.key)}"><span>${expanded ? "收起" : "详情"}</span></button></td>
+          <td>${realtimeCellText(formatDateTime(row.ended_at))}</td>
+          <td><span class="visitor-type ${row.visitor_type === "new" ? "new" : "old"}">${row.visitor_type === "new" ? "新访客" : "老访客"}</span></td>
+          <td>${realtimeCellText(fullURL(row.host))}</td>
+          <td>${realtimeCellText(realtimeRegion(row))}</td>
+          <td>${realtimeCellText(row.browser)}</td>
+          <td>${number(row.page_views)}</td>
+          <td>${realtimeCellText(realtimeDuration(row))}</td>
+        </tr>${realtimeDetailRow(row, detailID, expanded, 8)}`;
+      }).join("")}</tbody>
+    </table>
+  </div>`;
+}
+
+function visitsPagination(rows, nextCursor) {
+  const hasPrevious = state.visitsCursorHistory.length > 1;
+  const hasNext = Boolean(nextCursor);
+  if (!state.visitsCursor && !hasNext && rows.length === 0) return "";
+  return `<nav class="pagination visits-pagination" aria-label="访问明细分页">
+    <span>当前页 ${number(rows.length)} 条记录</span>
+    <button class="outline-button" type="button" data-visits-page="previous"${state.visitsCursor ? "" : " disabled"}>${!hasPrevious && state.visitsCursor ? "返回首页" : "上一页"}</button>
+    <button class="outline-button" type="button" data-visits-page="next"${hasNext ? "" : " disabled"}>下一页</button>
+  </nav>`;
+}
+
 function renderTrendPage(payload, route) {
   const summary = payload.summary || {};
   return `<div class="report-page">
-    ${reportHeader(route.label, `${rangeLabel()} · ${visitorLabel()} · 支持周期对比`)}
+    ${reportHeader(route.label, `${rangeLabel()} · ${visitorLabel()}`)}
     ${filterBar()}
-    <section class="trend-controls">${granularityTabs()}${compareTabs()}</section>
+    <section class="trend-controls" aria-label="趋势设置">${granularityControl()}${compareControl()}</section>
     ${summaryStrip(summary)}
     ${periodCountNote()}
     ${trendPanel(payload)}
@@ -780,9 +894,13 @@ function trendGranularity() {
   return state.granularity || (days === 1 ? "hour" : days <= 60 ? "day" : "week");
 }
 
-function granularityTabs() {
-  const active = trendGranularity();
-  return `<div class="granularity-tabs" role="group" aria-label="时间粒度"><span>时间粒度</span>${[["hour", "小时"], ["day", "天"], ["week", "7 天"], ["month", "30 天"]].map(([key, label]) => `<button type="button" data-granularity="${key}" aria-pressed="${active === key}"${state.visitor !== "all" && key !== "day" ? " disabled" : ""} class="${active === key ? "active" : ""}">${label}</button>`).join("")}</div>`;
+function granularityControl() {
+  const visitorScoped = state.visitor !== "all";
+  const selected = visitorScoped ? "day" : state.granularity || "auto";
+  const options = visitorScoped
+    ? [["day", "按天（新老访客）"]]
+    : [["auto", `自动（当前按${granularityLabel(trendGranularity())}）`], ["hour", "按小时"], ["day", "按天"], ["week", "按 7 天"], ["month", "按 30 天"]];
+  return `<label class="trend-control"><span>时间粒度</span><select data-granularity-control="true" aria-label="时间粒度"${visitorScoped ? " disabled" : ""}>${options.map(([value, label]) => `<option value="${value}"${selected === value ? " selected" : ""}>${label}</option>`).join("")}</select></label>`;
 }
 
 function trendPanel(payload) {
@@ -862,6 +980,7 @@ function renderRealtimeChart(series, realtimeWindow) {
   const scale = chartScale(max);
   const x = (index) => pad.left + (points.length === 1 ? .5 : index / (points.length - 1)) * (width - pad.left - pad.right);
   const y = (value) => height - pad.bottom - Number(value || 0) / scale.max * (height - pad.top - pad.bottom);
+  const hoverPoints = points.map((point, index) => [point.start, point.end, Number(point.pv || 0), Number(point.uv || 0), x(index), y(point.pv), y(point.uv)]);
   const pvPath = points.map((point, index) => `${index ? "L" : "M"}${x(index).toFixed(1)},${y(point.pv).toFixed(1)}`).join(" ");
   const uvPath = points.map((point, index) => `${index ? "L" : "M"}${x(index).toFixed(1)},${y(point.uv).toFixed(1)}`).join(" ");
   const labels = points.map((point, index) => ({ point, index })).filter(({ index }) => {
@@ -869,8 +988,8 @@ function renderRealtimeChart(series, realtimeWindow) {
     return index === 0 || index === points.length - 1 || index % step === 0;
   });
   const last = points[points.length - 1];
-  return `<div class="realtime-chart"><div class="realtime-chart-summary"><span>最新一分钟</span><strong>${number(last.pv)} PV</strong><small>${number(last.uv)} UV</small></div>
-    <svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" role="img" aria-label="实时访客趋势">
+  return `<div class="realtime-chart chart-hover-root"><div class="realtime-chart-summary"><span>最新一分钟</span><strong>${number(last.pv)} PV</strong><small>${number(last.uv)} UV</small></div>
+    <svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" role="img" tabindex="0" aria-label="实时访客趋势，聚焦后使用左右方向键查看数据点" data-chart-mode="realtime" data-chart-points="${escapeAttr(JSON.stringify(hoverPoints))}" data-plot-left="${pad.left}" data-plot-right="${width - pad.right}" data-plot-top="${pad.top}" data-plot-bottom="${height - pad.bottom}">
       <g class="chart-grid">${scale.ticks.map((tick) => `<line x1="${pad.left}" x2="${width - pad.right}" y1="${y(tick)}" y2="${y(tick)}"/>`).join("")}</g>
       <g class="chart-axis">${scale.ticks.map((tick) => `<text x="${pad.left - 7}" y="${y(tick) + 3}" text-anchor="end">${number(tick)}</text>`).join("")}
       ${labels.map(({ point, index }) => `<text class="${index === 0 || index === points.length - 1 ? "chart-edge-label" : ""}" x="${x(index)}" y="${height - 8}" text-anchor="${points.length === 1 ? "middle" : index === 0 ? "start" : index === points.length - 1 ? "end" : "middle"}">${escapeHtml(realtimeBucketLabel(point.start))}</text>`).join("")}
@@ -880,7 +999,9 @@ function renderRealtimeChart(series, realtimeWindow) {
       <path class="realtime-uv-line" d="${uvPath}"/>
       <circle class="realtime-pv-point" cx="${x(points.length - 1)}" cy="${y(last.pv)}" r="3"/>
       <circle class="realtime-uv-point" cx="${x(points.length - 1)}" cy="${y(last.uv)}" r="3"/>
+      ${chartHoverIndicator(pad.top, height - pad.bottom)}
     </svg>
+    ${chartTooltipMarkup("realtime-chart-tooltip")}
   </div>`;
 }
 
@@ -888,6 +1009,88 @@ function realtimeBucketLabel(value) {
   const date = new Date(value);
   if (Number.isNaN(date.valueOf())) return "";
   return new Intl.DateTimeFormat("zh-CN", { timeZone: state.site?.timezone || "Asia/Shanghai", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(date);
+}
+
+function chartHoverIndicator(top, bottom) {
+  return `<g class="chart-hover-indicator" aria-hidden="true" hidden>
+    <line class="chart-hover-guide" x1="0" x2="0" y1="${top}" y2="${bottom}"/>
+    <circle class="chart-hover-secondary" cx="0" cy="0" r="4" hidden/>
+    <circle class="chart-hover-primary" cx="0" cy="0" r="4"/>
+  </g>`;
+}
+
+function chartTooltipMarkup(id) {
+  return `<div class="chart-hover-tooltip"${id ? ` id="${escapeAttr(id)}"` : ""} role="tooltip" hidden></div>`;
+}
+
+function trendTooltipBucketLabel(start, end) {
+  const startDate = new Date(start);
+  const endDate = new Date(end);
+  if (Number.isNaN(startDate.valueOf()) || Number.isNaN(endDate.valueOf())) return trendBucketLabel(start, end);
+  if (endDate - startDate === 60 * 60 * 1000) {
+    const lastMinute = new Date(endDate.valueOf() - 60 * 1000);
+    const label = `${localClockLabel(startDate)}~${localClockLabel(lastMinute)}`;
+    return hasAdjacentTimezoneOffset(startDate, state.site?.timezone || "Asia/Shanghai")
+      ? `${label} ${timezoneOffsetLabel(startDate, state.site?.timezone || "Asia/Shanghai")}`
+      : label;
+  }
+  if (endDate - startDate < 20 * 60 * 60 * 1000) return trendBucketLabel(start, end);
+  const finalDate = new Date(endDate.valueOf() - 1);
+  const firstDay = localDateKey(startDate);
+  const lastDay = localDateKey(finalDate);
+  return firstDay === lastDay ? firstDay : `${firstDay} 至 ${lastDay}`;
+}
+
+function localDateKey(date) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: state.site?.timezone || "Asia/Shanghai",
+    year: "numeric", month: "2-digit", day: "2-digit",
+  }).formatToParts(date);
+  const value = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+  return `${value.year}-${value.month}-${value.day}`;
+}
+
+function localClockLabel(date) {
+  return new Intl.DateTimeFormat("zh-CN", {
+    timeZone: state.site?.timezone || "Asia/Shanghai",
+    hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+  }).format(date);
+}
+
+function comparisonOffsetDays(compare = state.compare) {
+  if (compare === "last_week") return 7;
+  if (compare !== "previous") return 0;
+  const days = Math.round((Date.parse(state.range.end) - Date.parse(state.range.start)) / 86400000) + 1;
+  return Number.isFinite(days) && days > 0 ? days : 0;
+}
+
+function trendTooltipData(point, mode, compare = "") {
+  const start = new Date(point[0]);
+  const end = new Date(point[1]);
+  if (mode === "realtime") {
+    return {
+      title: `${localDateKey(start)} ${realtimeBucketLabel(point[0])}`,
+      rows: [
+        { label: "浏览量（PV）", value: number(point[2]), tone: "primary" },
+        { label: "访客数（UV）", value: number(point[3]), tone: "secondary" },
+      ],
+    };
+  }
+  const metric = state.metric;
+  const selectedValue = Number(point[2] || 0);
+  const comparisonValue = Number(point[3] || 0);
+  const currentDate = localDateKey(start);
+  const baselineDate = shiftDate(currentDate, -comparisonOffsetDays(compare));
+  const timeLabel = end - start === 60 * 60 * 1000 ? ` ${localClockLabel(start)}` : "";
+  const rows = [{ label: `${currentDate}${timeLabel} · 当前周期`, value: number(selectedValue), tone: "primary" }];
+  if (compare) {
+    rows.push({ label: `${baselineDate}${timeLabel} · ${compareLabel(compare)}`, value: number(comparisonValue), tone: "secondary" });
+  }
+  return {
+    title: trendTooltipBucketLabel(point[0], point[1]),
+    rows,
+    metric: metricLabel(metric),
+  };
 }
 
 function realtimeDetailFilters(rows) {
@@ -908,7 +1111,7 @@ function realtimeDetailFilters(rows) {
   };
   return `${select("host", "域名", "全部域名", standalone("host", state.realtimeFilters.host))}
     ${select("visitor_type", "访客类型", "全部访客", standalone("visitor_type", state.realtimeFilters.visitor_type))}
-    ${input("ip", "脱敏 IP", "输入可见部分", 64)}
+    ${input("ip", "IP 地址", "输入完整或部分 IP 地址", 45)}
     ${select("browser", "浏览器", "全部浏览器", standalone("browser", state.realtimeFilters.browser))}
     ${select("os", "操作系统", "全部系统", standalone("os", state.realtimeFilters.os))}
     ${select("device", "客户端", "全部客户端", standalone("device", state.realtimeFilters.device))}
@@ -922,7 +1125,7 @@ function realtimeDetailTable(rows, realtimeWindow) {
   if (!rows.some((row) => String(row.key) === state.realtimeDetailKey)) state.realtimeDetailKey = null;
   if (!rows.length) return `<div class="table-empty-state"><strong>当前窗口没有访问记录</strong><span>最近 ${realtimeWindow} 分钟内还没有页面访问。安装统计代码后，新的访问会出现在这里。</span></div>`;
   return `<div class="table-scroll realtime-table-scroll" tabindex="0" role="region" aria-label="实时访问明细"><table class="data-table realtime-table" id="realtime-detail-table">
-    <thead><tr><th scope="col">明细</th><th scope="col">最近活动</th><th scope="col">访客类型</th><th scope="col">受访域名</th><th scope="col">地区 / 运营商</th><th scope="col">脱敏 IP</th><th scope="col">操作系统</th><th scope="col">浏览器</th><th scope="col">客户端</th><th scope="col">访问页数</th><th scope="col">访问时长</th><th scope="col">关键词</th><th scope="col">来路</th><th scope="col">入口页</th></tr></thead>
+    <thead><tr><th scope="col">明细</th><th scope="col">最近活动</th><th scope="col">访客类型</th><th scope="col">受访域名</th><th scope="col">地区 / 运营商</th><th scope="col">IP 地址</th><th scope="col">操作系统</th><th scope="col">浏览器</th><th scope="col">客户端</th><th scope="col">访问页数</th><th scope="col">访问时长</th><th scope="col">关键词</th><th scope="col">来路</th><th scope="col">入口页</th></tr></thead>
     <tbody>${rows.map((row, index) => {
       const detailID = `realtime-visit-${index}`;
       const expanded = String(row.key) === state.realtimeDetailKey;
@@ -986,11 +1189,12 @@ function fullURL(value, host = state.site?.domain) {
   return "";
 }
 
-function realtimeDetailRow(row, id, expanded) {
+function realtimeDetailRow(row, id, expanded, columnSpan = 14) {
   const fields = [
     ["访问开始", formatDateTime(row.started_at)], ["最近活动", formatDateTime(row.ended_at)],
     ["访问页数", `${number(row.page_views)} 页`], ["访问时长", realtimeDuration(row)],
-    ["访客类型", row.visitor_type === "new" ? "新访客" : "老访客"], ["脱敏 IP", row.ip_display],
+    ["访客类型", row.visitor_type === "new" ? "新访客" : "老访客"],
+    ["IP 地址", row.ip_display],
   ];
   const detail = [
     ["地区 / 运营商", realtimeRegion(row)], ["客户端", [deviceLabel(row.device), row.os, row.browser].filter(Boolean).join(" · ")],
@@ -998,7 +1202,7 @@ function realtimeDetailRow(row, id, expanded) {
     ["来路", sourceLabel(row)], ["关键词", row.keyword],
   ];
   const field = ([label, value]) => `<div><dt>${label}</dt><dd>${escapeHtml(value || "—")}</dd></div>`;
-  return `<tr class="realtime-detail-row" id="${id}"${expanded ? "" : " hidden"}><td colspan="14"><div class="realtime-detail-expanded">
+  return `<tr class="realtime-detail-row" id="${id}"${expanded ? "" : " hidden"}><td colspan="${columnSpan}"><div class="realtime-detail-expanded">
     <dl class="realtime-detail-summary">${fields.map(field).join("")}</dl><dl class="realtime-detail-fields">${detail.map(field).join("")}</dl>
   </div></td></tr>`;
 }
@@ -1030,20 +1234,28 @@ function reportHeader(title, subtitle) {
   return `<header class="report-heading"><div><span class="page-kicker">数据分析</span><h1>${escapeHtml(title)}</h1><p>${escapeHtml(subtitle)}</p></div><div class="report-meta"><span>${escapeHtml(state.site.name)}</span><span>${escapeHtml(state.site.timezone)}</span><span>查询时间 ${payloadTime()}</span></div></header>`;
 }
 
-function filterBar(showVisitor = true) {
+function filterBar(showVisitor = true, showDevice = false) {
   return `<section class="filter-bar">
     <div class="date-tabs" role="group" aria-label="日期范围">${[["today", "今天"], ["yesterday", "昨天"], ["7d", "近 7 天"], ["30d", "近 30 天"]].map(([key, label]) => `<button type="button" data-preset="${key}" aria-pressed="${state.preset === key}" class="${state.preset === key ? "active" : ""}">${label}</button>`).join("")}</div>
     ${showVisitor ? `<div class="visitor-tabs" role="group" aria-label="按访客到访日期筛选">${[["all", "全部日期"], ["new", "有新访客的日期"], ["old", "有老访客的日期"]].map(([key, label]) => `<button type="button" data-visitor="${key}" aria-pressed="${state.visitor === key}" class="${state.visitor === key ? "active" : ""}">${label}</button>`).join("")}</div>` : ""}
+    ${showDevice ? visitsDeviceTabs() : ""}
     <form class="date-range" id="date-range-form"><label>开始日期<input id="range-start" type="date" value="${escapeAttr(state.range.start)}" required></label><span aria-hidden="true">至</span><label>结束日期<input id="range-end" type="date" value="${escapeAttr(state.range.end)}" required></label><button class="solid-button" type="submit">应用</button></form>
   </section>`;
+}
+
+function visitsDeviceTabs() {
+  const selected = state.realtimeFilters.device || "all";
+  const options = [["all", "全部设备"], ["mobile", "手机"], ["tablet", "平板"], ["desktop", "PC"]];
+  return `<div class="visits-device-tabs" role="group" aria-label="按设备类型筛选">${options.map(([value, label]) => `<button type="button" data-visits-device="${value}" aria-pressed="${selected === value}" class="${selected === value ? "active" : ""}">${label}</button>`).join("")}</div>`;
 }
 
 function ipReportFilter() {
   return `<form id="ip-report-filter" class="filter-bar ip-report-filter"><label>IP 地址<input id="ip-report-address" type="search" maxlength="45" value="${escapeAttr(state.realtimeFilters.ip || "")}" placeholder="示例：123.123.123.123"></label><button class="dark-button" type="submit">查询</button>${state.realtimeFilters.ip ? `<button class="outline-button" id="ip-report-clear" type="button">清除</button>` : ""}</form>`;
 }
 
-function compareTabs() {
-  return `<div class="compare-tabs" role="group" aria-label="基准周期"><span>基准周期</span>${[["", "不对比"], ["previous", "上一周期"], ["last_week", "上周同期"]].map(([key, label]) => `<button type="button" data-compare="${key}" aria-pressed="${state.compare === key}" class="${state.compare === key ? "active" : ""}">${label}</button>`).join("")}</div>`;
+function compareControl() {
+  const options = [["", "不对比"], ["previous", "上一周期"], ["last_week", "上周同期"]];
+  return `<label class="trend-control"><span>对比周期</span><select data-compare-control="true" aria-label="对比周期">${options.map(([value, label]) => `<option value="${value}"${state.compare === value ? " selected" : ""}>${label}</option>`).join("")}</select></label>`;
 }
 
 function compareLabel(value) {
@@ -1089,7 +1301,7 @@ function rankingCard(title, rows, dimension, metric = "pv", chart = false) {
   const shown = rows.slice(0, 10);
   return `<section class="panel ranking-card ${chart ? "wide" : ""}">
     ${panelHeading(title, `按${metricLabel(metric)}降序`)}
-    <div class="panel-body">${chart ? rankBars(shown, metric) : ""}<div class="table-scroll"><table class="rank-table"><thead><tr><th scope="col">${dimensionLabel(dimension)}</th><th scope="col">${metricLabel(metric)}</th><th scope="col">${metric === "pv" ? "PV" : "访问次数"}占比</th></tr></thead><tbody>
+    <div class="panel-body">${chart ? rankBars(shown, metric, dimension) : ""}<div class="table-scroll"><table class="rank-table"><thead><tr><th scope="col">${dimensionLabel(dimension)}</th><th scope="col">${metricLabel(metric)}</th><th scope="col">${metric === "pv" ? "PV" : "访问次数"}占比</th></tr></thead><tbody>
       ${shown.map((row, index) => {
         const label = labelOf(row);
         const url = dimension === "page" ? fullURL(row.key) : "";
@@ -1113,24 +1325,51 @@ function reportTable(rows, report) {
 function reportVisual(payload, route) {
   const rows = Array.isArray(payload.rows) ? payload.rows : [];
   if (!rows.length) return "";
-  if (state.route === "source-overview") return `<div class="report-distribution-visual">${rankBars(rows, "visits")}</div>`;
+  if (state.route === "source-overview") return `<div class="report-distribution-visual">${rankBars(rows, "visits", "source")}</div>`;
   if (["browser", "device", "os", "region", "isp", "language", "resolution"].includes(route.report)) {
-    return `<div class="report-distribution-visual">${rankBars(rows, state.metric)}</div>`;
+    return `<div class="report-distribution-visual">${rankBars(rows, state.metric, route.report)}</div>`;
   }
   if (route.report === "visitor") {
     if (!rows.some((row) => row.uv > 0)) return "";
-    return `<div class="visitor-composition">${rows.map((row) => `<div class="visitor-composition-row"><span>${escapeHtml(row.label)}</span><div class="bar-track"><i class="${row.key === "new" ? "new" : "returning"}" style="width:${Math.min(100, Math.max(0, Number(row.share || 0) * 100)).toFixed(1)}%"></i></div><b>${percent(row.share)}</b><strong>${number(row.uv)}</strong></div>`).join("")}</div>`;
+    return `<div class="visitor-composition chart-hover-root">${rows.map((row) => {
+      const label = row.label || row.key || "未知";
+      const tooltipRows = [
+        { label: "访客数（UV）", value: number(row.uv), tone: "primary" },
+        { label: "占已分类访客", value: percent(row.share) },
+      ];
+      return `<div class="visitor-composition-row" ${chartItemAttributes(label, tooltipRows)}><span>${escapeHtml(label)}</span><div class="bar-track"><i class="${row.key === "new" ? "new" : "returning"}" style="width:${Math.min(100, Math.max(0, Number(row.share || 0) * 100)).toFixed(1)}%"></i></div><b>${percent(row.share)}</b><strong>${number(row.uv)}</strong></div>`;
+    }).join("")}${chartTooltipMarkup("visitor-chart-tooltip")}</div>`;
   }
   return "";
 }
 
-function rankBars(rows, metric) {
+function rankBars(rows, metric, dimension = "") {
   const shown = rows.slice(0, 8);
   const max = Math.max(1, ...shown.map((row) => Number(row[metric] || 0)));
-  return `<div class="chart-metric-note">${escapeHtml(metricLabel(metric))} · 当前页前 ${number(shown.length)} 项</div><div class="horizontal-bars">${shown.map((row) => {
+  return `<div class="chart-metric-note">${escapeHtml(metricLabel(metric))} · 当前页前 ${number(shown.length)} 项</div><div class="horizontal-bars chart-hover-root">${shown.map((row) => {
     const value = Number(row[metric] || 0);
-    return `<div><span title="${escapeAttr(row.label || row.key || "")}">${escapeHtml(row.label || row.key || "未知")}</span><span class="bar-track"><i style="width:${(Math.max(0, value) / max * 100).toFixed(1)}%"></i></span><b class="bar-value">${number(value)}</b></div>`;
-  }).join("")}</div>`;
+    const label = row.label || row.key || "未知";
+    const tooltipRows = reportChartTooltipRows(row, metric, dimension);
+    const tooltipLabel = dimension === "page" && row.key ? fullURL(row.key) : "";
+    if (tooltipLabel) tooltipRows.push({ label: "完整 URL", value: tooltipLabel });
+    return `<div ${chartItemAttributes(label, tooltipRows)}><span title="${escapeAttr(label)}">${escapeHtml(label)}</span><span class="bar-track"><i style="width:${(Math.max(0, value) / max * 100).toFixed(1)}%"></i></span><b class="bar-value">${number(value)}</b></div>`;
+  }).join("")}${chartTooltipMarkup(`rank-chart-tooltip-${dimension || "ranking"}`)}</div>`;
+}
+
+function reportChartTooltipRows(row, metric, dimension) {
+  const sourceDimension = ["source", "engine", "external", "keyword", "source_domain", "search_keyword"].includes(dimension);
+  const fields = metric === "visits" ? ["visits", "uv", "ip"] : ["pv", "uv", "ip", "visits"];
+  return fields.filter((field) => !(sourceDimension && field === "pv")).map((field) => ({
+    label: metricLabel(field),
+    value: number(row[field]),
+    tone: field === metric ? "primary" : "",
+  })).concat(row.share === undefined || row.share === null ? [] : [{ label: `${metricLabel(metric)}占比`, value: percent(row.share) }]);
+}
+
+function chartItemAttributes(label, rows) {
+  const tooltip = { title: label, rows };
+  const accessibleLabel = [label, ...rows.map((row) => `${row.label} ${row.value}`)].join("，");
+  return `data-chart-item="true" data-chart-tooltip="${escapeAttr(JSON.stringify(tooltip))}" tabindex="0" role="img" aria-label="${escapeAttr(accessibleLabel)}"`;
 }
 
 function visitorTable(payload) {
@@ -1187,6 +1426,10 @@ function renderTrend(series, metric, showComparison = false) {
   const x = (index) => pad.left + (points.length === 1 ? .5 : index / (points.length - 1)) * (width - pad.left - pad.right);
   const plotHeight = height - pad.top - pad.bottom;
   const y = (value) => pad.top + plotHeight - Number(value || 0) / scale.max * plotHeight;
+  const hoverPoints = points.map((point, index) => [
+    point.start, point.end, Number(point[key] || 0), Number(point[compareKey] || 0), x(index), y(point[key]),
+    showComparison ? y(point[compareKey]) : null,
+  ]);
   const path = points.map((point, index) => `${index ? "L" : "M"}${x(index).toFixed(1)},${y(point[key]).toFixed(1)}`).join(" ");
   const comparePath = points.map((point, index) => `${index ? "L" : "M"}${x(index).toFixed(1)},${y(point[compareKey]).toFixed(1)}`).join(" ");
   const baseline = pad.top + plotHeight;
@@ -1202,15 +1445,16 @@ function renderTrend(series, metric, showComparison = false) {
     const anchor = points.length === 1 ? "middle" : first ? "start" : end ? "end" : "middle";
     return `<text class="x-label${first || end ? " chart-edge-label" : ""}" x="${x(index)}" y="${height - 10}" text-anchor="${anchor}">${escapeHtml(trendBucketLabel(point.start, point.end))}</text>`;
   }).join("");
-  return `<div class="trend-chart"><div class="trend-chart-head">${tabs}<div class="chart-legend">${legend}</div></div>${summary}
-    <svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" role="img" aria-label="${escapeAttr(metricLabel(metric))}趋势">
+  return `<div class="trend-chart chart-hover-root"><div class="trend-chart-head">${tabs}<div class="chart-legend">${legend}</div></div>${summary}
+    <svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" role="img" tabindex="0" aria-label="${escapeAttr(metricLabel(metric))}趋势，聚焦后使用左右方向键查看各时间点数据" data-chart-mode="trend" data-chart-metric="${escapeAttr(metric)}" data-chart-compare="${showComparison ? escapeAttr(state.compare) : ""}" data-chart-points="${escapeAttr(JSON.stringify(hoverPoints))}" data-plot-left="${pad.left}" data-plot-right="${width - pad.right}" data-plot-top="${pad.top}" data-plot-bottom="${baseline}">
       <g class="chart-grid">${scale.ticks.map((tick) => `<line x1="${pad.left}" x2="${width - pad.right}" y1="${y(tick)}" y2="${y(tick)}"/>`).join("")}</g>
       <g class="chart-axis">${scale.ticks.map((tick) => `<text x="${pad.left - 8}" y="${y(tick) + 4}" text-anchor="end">${chartNumber(tick)}</text>`).join("")}</g>
       <path class="chart-area" d="${area}"/>
       ${showComparison ? `<path class="chart-line compare" d="${comparePath}"/><circle class="chart-last-point compare" cx="${x(points.length - 1)}" cy="${y(last[compareKey])}" r="3.2"/>` : ""}
       <path class="chart-line" d="${path}"/><circle class="chart-last-point" cx="${x(points.length - 1)}" cy="${y(last[key])}" r="3.2"/>
       ${labels}
-    </svg></div>`;
+      ${chartHoverIndicator(pad.top, baseline)}
+    </svg>${chartTooltipMarkup("trend-chart-tooltip")}</div>`;
 }
 
 function chartNumber(value) {
@@ -1411,6 +1655,257 @@ function renderPageState(kind, title, message, action, callback) {
   document.getElementById("state-action").addEventListener("click", callback);
 }
 
+function handleChartPointer(event) {
+  const svg = event.target.closest?.("[data-chart-mode]");
+  const item = event.target.closest?.("[data-chart-item]");
+  const root = (svg || item)?.closest(".chart-hover-root");
+  if (event.type === "pointerdown") {
+    document.querySelectorAll(".chart-hover-root.chart-tooltip-visible").forEach((activeRoot) => {
+      if (activeRoot !== root) hideChartTooltip(activeRoot);
+    });
+  }
+  if (svg) {
+    const index = chartPointIndex(svg, event.clientX);
+    showChartPoint(svg, index, event.clientX, event.clientY);
+    if (event.type === "pointerdown") svg._chartPinned = event.pointerType === "touch";
+    else if (event.pointerType !== "touch") svg._chartPinned = false;
+    svg._chartInputMode = "pointer";
+    if (root) root._chartPinned = svg._chartPinned;
+    return;
+  }
+  if (item) {
+    showChartItem(item, event.clientX, event.clientY);
+    if (root) {
+      if (event.type === "pointerdown") root._chartPinned = event.pointerType === "touch";
+      else if (event.pointerType !== "touch") root._chartPinned = false;
+      root._chartInputMode = "pointer";
+    }
+  }
+}
+
+function handleChartPointerOut(event) {
+  const svg = event.target.closest?.("[data-chart-mode]");
+  if (svg) {
+    if (svg.contains(event.relatedTarget) || svg._chartPinned) return;
+    hideChartTooltip(svg.closest(".chart-hover-root"));
+    return;
+  }
+  const item = event.target.closest?.("[data-chart-item]");
+  if (!item) return;
+  const root = item.closest(".chart-hover-root");
+  if (event.relatedTarget?.closest?.("[data-chart-item]")?.closest(".chart-hover-root") === root || root?._chartPinned) return;
+  hideChartTooltip(root);
+}
+
+function handleChartFocusIn(event) {
+  const svg = event.target.closest?.("[data-chart-mode]");
+  if (svg) {
+    const points = chartPoints(svg);
+    if (!points.length) return;
+    svg._chartPinned = true;
+    svg._chartInputMode = "keyboard";
+    const root = svg.closest(".chart-hover-root");
+    if (root) root._chartPinned = true;
+    showChartPoint(svg, svg._chartIndex ?? 0);
+    return;
+  }
+  const item = event.target.closest?.("[data-chart-item]");
+  if (!item) return;
+  const root = item.closest(".chart-hover-root");
+  if (root) {
+    root._chartPinned = true;
+    root._chartInputMode = "keyboard";
+  }
+  showChartItem(item);
+}
+
+function handleChartFocusOut(event) {
+  const svg = event.target.closest?.("[data-chart-mode]");
+  const item = event.target.closest?.("[data-chart-item]");
+  const root = (svg || item)?.closest(".chart-hover-root");
+  if (!root) return;
+  const nextItem = event.relatedTarget?.closest?.("[data-chart-item]");
+  if (nextItem?.closest(".chart-hover-root") === root) {
+    showChartItem(nextItem);
+    return;
+  }
+  if (event.relatedTarget?.closest?.("[data-chart-mode]")?.closest(".chart-hover-root") === root) return;
+  hideChartTooltip(root);
+}
+
+function handleChartKeydown(event) {
+  const svg = event.target.closest?.("[data-chart-mode]");
+  if (svg) {
+    if (event.key === "Escape") {
+      hideChartTooltip(svg.closest(".chart-hover-root"));
+      return;
+    }
+    const points = chartPoints(svg);
+    if (!points.length) return;
+    let index = svg._chartIndex ?? 0;
+    if (event.key === "ArrowLeft" || event.key === "ArrowUp") index--;
+    else if (event.key === "ArrowRight" || event.key === "ArrowDown") index++;
+    else if (event.key === "Home") index = 0;
+    else if (event.key === "End") index = points.length - 1;
+    else return;
+    event.preventDefault();
+    svg._chartPinned = true;
+    svg._chartInputMode = "keyboard";
+    showChartPoint(svg, Math.max(0, Math.min(points.length - 1, index)));
+    return;
+  }
+  const item = event.target.closest?.("[data-chart-item]");
+  if (!item) return;
+  if (event.key === "Escape") {
+    hideChartTooltip(item.closest(".chart-hover-root"));
+    return;
+  }
+  const items = [...item.closest(".chart-hover-root").querySelectorAll("[data-chart-item]")];
+  const index = items.indexOf(item);
+  const nextIndex = event.key === "ArrowDown" || event.key === "ArrowRight" ? index + 1
+    : event.key === "ArrowUp" || event.key === "ArrowLeft" ? index - 1
+      : event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 : -1;
+  if (nextIndex < 0) return;
+  event.preventDefault();
+  items[Math.max(0, Math.min(items.length - 1, nextIndex))]?.focus();
+}
+
+function chartPoints(svg) {
+  if (svg._chartPoints) return svg._chartPoints;
+  try {
+    svg._chartPoints = JSON.parse(svg.dataset.chartPoints || "[]");
+  } catch (_) {
+    svg._chartPoints = [];
+  }
+  return svg._chartPoints;
+}
+
+function chartPointIndex(svg, clientX) {
+  const points = chartPoints(svg);
+  if (points.length < 2) return 0;
+  const bounds = svg.getBoundingClientRect();
+  if (!bounds.width) return 0;
+  const width = svg.viewBox?.baseVal?.width || 900;
+  const x = (clientX - bounds.left) / bounds.width * width;
+  const left = Number(svg.dataset.plotLeft || 0);
+  const right = Number(svg.dataset.plotRight || width);
+  const progress = Math.max(0, Math.min(1, (x - left) / (right - left)));
+  return Math.round(progress * (points.length - 1));
+}
+
+function showChartPoint(svg, index, clientX, clientY) {
+  const points = chartPoints(svg);
+  const point = points[index];
+  if (!point) return;
+  svg._chartIndex = index;
+  const root = svg.closest(".chart-hover-root");
+  const tooltip = root?.querySelector(".chart-hover-tooltip");
+  const indicator = svg.querySelector(".chart-hover-indicator");
+  if (!root || !tooltip || !indicator) return;
+  indicator.removeAttribute("hidden");
+  const x = Number(point[4]);
+  const primaryY = Number(point[5]);
+  const secondaryY = point[6] === null || point[6] === undefined ? null : Number(point[6]);
+  const guide = indicator.querySelector(".chart-hover-guide");
+  const primary = indicator.querySelector(".chart-hover-primary");
+  const secondary = indicator.querySelector(".chart-hover-secondary");
+  guide.setAttribute("x1", x);
+  guide.setAttribute("x2", x);
+  primary.setAttribute("cx", x);
+  primary.setAttribute("cy", primaryY);
+  if (secondaryY === null) secondary.setAttribute("hidden", "");
+  else secondary.removeAttribute("hidden");
+  if (secondaryY !== null) {
+    secondary.setAttribute("cx", x);
+    secondary.setAttribute("cy", secondaryY);
+  }
+  const data = trendTooltipData(point, svg.dataset.chartMode, svg.dataset.chartCompare || "");
+  renderChartTooltip(tooltip, data);
+  if (tooltip.id) svg.setAttribute("aria-describedby", tooltip.id);
+  const label = [data.title, data.metric, ...data.rows.map((row) => `${row.label} ${row.value}`)].filter(Boolean).join("，");
+  svg.setAttribute("aria-label", label);
+  const bounds = svg.getBoundingClientRect();
+  const viewBoxHeight = svg.viewBox?.baseVal?.height || 220;
+  const viewBoxWidth = svg.viewBox?.baseVal?.width || 900;
+  const anchorX = clientX ?? bounds.left + x / viewBoxWidth * bounds.width;
+  const anchorY = clientY ?? bounds.top + primaryY / viewBoxHeight * bounds.height;
+  const plotTop = bounds.top - root.getBoundingClientRect().top + Number(svg.dataset.plotTop || 0) + 5;
+  positionChartTooltip(root, tooltip, anchorX, anchorY, plotTop);
+}
+
+function showChartItem(item, clientX, clientY) {
+  const root = item.closest(".chart-hover-root");
+  const tooltip = root?.querySelector(".chart-hover-tooltip");
+  if (!root || !tooltip) return;
+  let data;
+  try {
+    data = JSON.parse(item.dataset.chartTooltip || "{}");
+  } catch (_) {
+    return;
+  }
+  renderChartTooltip(tooltip, data);
+  if (tooltip.id) item.setAttribute("aria-describedby", tooltip.id);
+  const bounds = item.getBoundingClientRect();
+  positionChartTooltip(root, tooltip, clientX ?? bounds.left + bounds.width / 2, clientY ?? bounds.top);
+}
+
+function renderChartTooltip(tooltip, data) {
+  tooltip.replaceChildren();
+  const heading = document.createElement("strong");
+  heading.className = "chart-hover-tooltip-title";
+  heading.textContent = data.title || "统计数据";
+  tooltip.append(heading);
+  if (data.metric) {
+    const metric = document.createElement("span");
+    metric.className = "chart-hover-tooltip-metric";
+    metric.textContent = data.metric;
+    tooltip.append(metric);
+  }
+  const rows = document.createElement("div");
+  rows.className = "chart-hover-tooltip-rows";
+  for (const rowData of data.rows || []) {
+    const row = document.createElement("div");
+    row.className = `chart-hover-tooltip-row${rowData.tone ? ` ${rowData.tone}` : ""}`;
+    const label = document.createElement("span");
+    label.textContent = rowData.label || "";
+    const value = document.createElement("b");
+    value.textContent = rowData.value ?? "—";
+    row.append(label, value);
+    rows.append(row);
+  }
+  tooltip.append(rows);
+  tooltip.hidden = false;
+  tooltip.closest(".chart-hover-root")?.classList.add("chart-tooltip-visible");
+}
+
+function positionChartTooltip(root, tooltip, clientX, clientY, minTop = 8) {
+  const rootBounds = root.getBoundingClientRect();
+  const width = tooltip.offsetWidth || 230;
+  const height = tooltip.offsetHeight || 70;
+  const left = Math.max(8, Math.min(rootBounds.width - width - 8, clientX - rootBounds.left - width / 2));
+  let top = clientY - rootBounds.top - height - 12;
+  if (top < minTop) top = clientY - rootBounds.top + 12;
+  top = Math.max(minTop, Math.min(rootBounds.height - height - 8, top));
+  tooltip.style.left = `${left}px`;
+  tooltip.style.top = `${top}px`;
+}
+
+function hideChartTooltip(root) {
+  if (!root) return;
+  const tooltip = root.querySelector(".chart-hover-tooltip");
+  if (tooltip) {
+    tooltip.hidden = true;
+    if (tooltip.id) root.querySelectorAll(`[aria-describedby="${CSS.escape(tooltip.id)}"]`).forEach((node) => node.removeAttribute("aria-describedby"));
+  }
+  root.querySelectorAll("[data-chart-mode]").forEach((svg) => {
+    const indicator = svg.querySelector(".chart-hover-indicator");
+    if (indicator) indicator.setAttribute("hidden", "");
+    svg._chartPinned = false;
+  });
+  root._chartPinned = false;
+  root.classList.remove("chart-tooltip-visible");
+}
+
 function handleWorkspaceClick(event) {
   const updateIPDB = event.target.closest('[data-action="update-ipdb"]');
   if (updateIPDB) {
@@ -1432,6 +1927,32 @@ function handleWorkspaceClick(event) {
     state.page = Number(pageButton.dataset.reportPage);
     history.pushState(null, "", routeURL(state.route));
     loadReport();
+    return;
+  }
+  const visitsPageButton = event.target.closest("[data-visits-page]");
+  if (visitsPageButton) {
+    if (visitsPageButton.dataset.visitsPage === "next" && state.payload?.next_cursor) {
+      state.visitsCursorHistory.push(state.payload.next_cursor);
+    } else if (visitsPageButton.dataset.visitsPage === "previous" && state.visitsCursorHistory.length > 1) {
+      state.visitsCursorHistory.pop();
+    } else {
+      resetVisitsPagination();
+    }
+    state.visitsCursor = state.visitsCursorHistory.at(-1) || "";
+    state.realtimeDetailKey = null;
+    history.pushState({ visitsCursors: [...state.visitsCursorHistory] }, "", routeURL(state.route));
+    loadReport();
+    return;
+  }
+  const visitsDeviceButton = event.target.closest("[data-visits-device]");
+  if (visitsDeviceButton) {
+    const device = visitsDeviceButton.dataset.visitsDevice;
+    if ((state.realtimeFilters.device || "all") === device) return;
+    if (device === "all") delete state.realtimeFilters.device;
+    else state.realtimeFilters.device = device;
+    resetVisitsPagination();
+    state.realtimeDetailKey = null;
+    route({ hydrate: false });
     return;
   }
   const chartMetric = event.target.closest("[data-chart-metric]");
@@ -1485,6 +2006,13 @@ function handleWorkspaceClick(event) {
     loadReport();
     return;
   }
+  if (event.target.closest('[data-action="clear-visits-filters"]')) {
+    state.realtimeFilters = {};
+    resetVisitsPagination();
+    state.realtimeDetailKey = null;
+    loadReport();
+    return;
+  }
   const action = event.target.closest("[data-action]");
   if (action) {
     if (action.dataset.action === "open-add-site") openAddSite();
@@ -1501,24 +2029,27 @@ function handleWorkspaceClick(event) {
     setPreset(preset.dataset.preset);
     return;
   }
-  const compare = event.target.closest("[data-compare]");
-  if (compare) {
-    state.compare = compare.dataset.compare;
-    route({ hydrate: false });
-    return;
-  }
-  const granularity = event.target.closest("[data-granularity]");
-  if (granularity) {
-    state.granularity = granularity.dataset.granularity;
-    route({ hydrate: false });
-    return;
-  }
   const visitor = event.target.closest("[data-visitor]");
   if (visitor) {
     state.visitor = visitor.dataset.visitor;
+    if (state.route === "trend") state.granularity = "";
     state.page = 1;
     route({ hydrate: false });
     return;
+  }
+}
+
+function handleTrendControlChange(event) {
+  const compare = event.target.closest("[data-compare-control]");
+  if (compare) {
+    state.compare = compare.value;
+    loadReport();
+    return;
+  }
+  const granularity = event.target.closest("[data-granularity-control]");
+  if (granularity) {
+    state.granularity = granularity.value === "auto" ? "" : granularity.value;
+    loadReport();
   }
 }
 
@@ -1680,6 +2211,14 @@ async function deleteSiteFromList(id, button) {
 }
 
 function handleWorkspaceSubmit(event) {
+  if (event.target.id === "visits-filter-form") {
+    event.preventDefault();
+    state.realtimeFilters = readRealtimeFilters(event.target);
+    resetVisitsPagination();
+    state.realtimeDetailKey = null;
+    loadReport();
+    return;
+  }
   if (event.target.id === "realtime-filter-form") {
     event.preventDefault();
     state.realtimeFilters = readRealtimeFilters(event.target);
@@ -1703,6 +2242,7 @@ function handleWorkspaceSubmit(event) {
     state.range = { start, end };
     state.preset = "custom";
     state.page = 1;
+    if (state.route === "visits") resetVisitsPagination();
     route({ hydrate: false });
     return;
   }
@@ -2039,6 +2579,7 @@ function setSidebar(open, restoreFocus = false) {
   open = open && mobileNavigation.matches;
   sidebar.classList.toggle("open", open);
   scrim.classList.toggle("open", open);
+  document.body.classList.toggle("navigation-open", open);
   button.setAttribute("aria-expanded", String(open));
   button.setAttribute("aria-label", open ? "关闭菜单" : "打开菜单");
   scrim.tabIndex = open ? 0 : -1;
@@ -2116,7 +2657,7 @@ function reportPagination(count, route, total) {
 
 function dimensionLabel(key) {
   return {
-    source: "来源分类", search_keyword: "搜索关键词", source_domain: "来路域名", page: "页面", landing: "入口页面", region: "省份 / 地区", browser: "浏览器", device: "客户端类型", os: "操作系统", visitor: "访客类型", isp: "运营商", language: "页面语言", resolution: "屏幕分辨率", ip: "脱敏 IP 标识", spider: "搜索引擎蜘蛛", keyword: "搜索关键词", engine: "搜索引擎", external: "外部来路域名", domain: "受访域名",
+    source: "来源分类", search_keyword: "搜索关键词", source_domain: "来路域名", page: "页面", landing: "入口页面", region: "省份 / 地区", browser: "浏览器", device: "客户端类型", os: "操作系统", visitor: "访客类型", isp: "运营商", language: "页面语言", resolution: "屏幕分辨率", ip: "IP 地址", spider: "搜索引擎蜘蛛", keyword: "搜索关键词", engine: "搜索引擎", external: "外部来路域名", domain: "受访域名",
   }[key] || "名称";
 }
 

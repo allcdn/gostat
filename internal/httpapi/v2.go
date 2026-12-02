@@ -98,6 +98,7 @@ func (s *Server) v2Filter(r *http.Request, site domain.Site) (analytics.Filter, 
 		IP:          r.URL.Query().Get("ip"),
 		VisitorType: r.URL.Query().Get("visitor_type"),
 		Keyword:     r.URL.Query().Get("keyword"),
+		Cursor:      r.URL.Query().Get("cursor"),
 		Page:        page, PageSize: pageSize, Now: now,
 		Window: window,
 	}, r.URL.Query().Get("compare"), nil

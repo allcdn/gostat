@@ -32,6 +32,7 @@ var (
 const (
 	ReportOverview    = "overview"
 	ReportRealtime    = "realtime"
+	ReportVisits      = "visits"
 	ReportTrend       = "trend"
 	ReportSource      = "source"
 	ReportEngine      = "engine"
@@ -63,7 +64,7 @@ const (
 func ParseReportType(raw string) (string, error) {
 	canonical := strings.ToLower(strings.TrimSpace(raw))
 	switch canonical {
-	case ReportOverview, ReportRealtime, ReportTrend, ReportSource, ReportEngine,
+	case ReportOverview, ReportRealtime, ReportVisits, ReportTrend, ReportSource, ReportEngine,
 		ReportKeyword, ReportExternal, ReportInternal, ReportPage, ReportLanding,
 		ReportDomain, ReportClickmap, ReportJourney, ReportEvent, ReportConversion,
 		ReportPath, ReportRegion, ReportEnvironment, ReportVisitor, ReportBrowser,
@@ -91,6 +92,7 @@ type Filter struct {
 	Order       string    `json:"order,omitempty"`
 	Page        int       `json:"page,omitempty"`
 	PageSize    int       `json:"page_size,omitempty"`
+	Cursor      string    `json:"cursor,omitempty"`
 	Now         time.Time `json:"-"`
 
 	// Query filters accepted by the dashboard API. An empty value means all.
@@ -205,20 +207,21 @@ type OverviewBlock struct {
 }
 
 type Report struct {
-	Type      string         `json:"type"`
-	Summary   Summary        `json:"summary"`
-	Series    []SeriesPoint  `json:"series"`
-	Rows      []ReportRow    `json:"rows"`
-	Columns   []Column       `json:"columns"`
-	Overview  *OverviewBlock `json:"overview,omitempty"`
-	Compare   string         `json:"compare,omitempty"`
-	UpdatedAt time.Time      `json:"updated_at"`
-	Coverage  Coverage       `json:"coverage"`
-	Warnings  []string       `json:"warnings,omitempty"`
-	Window    int            `json:"window,omitempty"`
-	TotalRows *int64         `json:"total,omitempty"`
-	URLBase   string         `json:"url_base,omitempty"`
-	Spider    *SpiderSummary `json:"spider,omitempty"`
+	Type       string         `json:"type"`
+	Summary    Summary        `json:"summary"`
+	Series     []SeriesPoint  `json:"series"`
+	Rows       []ReportRow    `json:"rows"`
+	Columns    []Column       `json:"columns"`
+	Overview   *OverviewBlock `json:"overview,omitempty"`
+	Compare    string         `json:"compare,omitempty"`
+	UpdatedAt  time.Time      `json:"updated_at"`
+	Coverage   Coverage       `json:"coverage"`
+	Warnings   []string       `json:"warnings,omitempty"`
+	Window     int            `json:"window,omitempty"`
+	TotalRows  *int64         `json:"total,omitempty"`
+	NextCursor string         `json:"next_cursor,omitempty"`
+	URLBase    string         `json:"url_base,omitempty"`
+	Spider     *SpiderSummary `json:"spider,omitempty"`
 }
 
 type SpiderSummary struct {
@@ -770,6 +773,8 @@ func (s *Store) V2Report(ctx context.Context, reportType string, filter Filter) 
 		return s.V2Overview(ctx, filter)
 	case ReportRealtime:
 		return s.Realtime(ctx, filter)
+	case ReportVisits:
+		return s.Visits(ctx, filter)
 	case ReportTrend:
 		return s.trend(ctx, filter)
 	case ReportSource, ReportEngine, ReportKeyword, ReportExternal, ReportInternal:
@@ -843,10 +848,26 @@ var realtimeColumns = []Column{
 	{Key: "visitor_type", Label: "访客类型", Type: "text"},
 	{Key: "host", Label: "域名", Type: "text"},
 	{Key: "city", Label: "城市", Type: "text"},
-	{Key: "ip_display", Label: "IP", Type: "text"},
+	{Key: "ip_display", Label: "IP 地址", Type: "text"},
 	{Key: "os", Label: "访客系统", Type: "text"},
 	{Key: "browser", Label: "浏览器", Type: "text"},
 	{Key: "device", Label: "访客设备", Type: "text"},
+	{Key: "page_views", Label: "访问页数", Type: "number"},
+	{Key: "duration", Label: "访问时长", Type: "duration"},
+	{Key: "keyword", Label: "关键词", Type: "text"},
+	{Key: "source", Label: "来路", Type: "text"},
+	{Key: "entry_path", Label: "入口页", Type: "text"},
+}
+
+var visitsColumns = []Column{
+	{Key: "started_at", Label: "访问时间", Type: "datetime"},
+	{Key: "visitor_type", Label: "访客类型", Type: "text"},
+	{Key: "host", Label: "受访域名", Type: "text"},
+	{Key: "ip_display", Label: "IP 地址", Type: "text"},
+	{Key: "city", Label: "地区", Type: "text"},
+	{Key: "os", Label: "操作系统", Type: "text"},
+	{Key: "browser", Label: "浏览器", Type: "text"},
+	{Key: "device", Label: "客户端", Type: "text"},
 	{Key: "page_views", Label: "访问页数", Type: "number"},
 	{Key: "duration", Label: "访问时长", Type: "duration"},
 	{Key: "keyword", Label: "关键词", Type: "text"},

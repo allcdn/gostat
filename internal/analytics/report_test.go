@@ -2,6 +2,7 @@ package analytics
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -33,6 +34,7 @@ func TestParseReportTypeMapping(t *testing.T) {
 		{"environment", ReportEnvironment},
 		{"visitor", ReportVisitor},
 		{"realtime", ReportRealtime},
+		{"visits", ReportVisits},
 		{"browser", ReportBrowser},
 		{"device", ReportDevice},
 		{"os", ReportOS},
@@ -53,6 +55,23 @@ func TestParseReportTypeMapping(t *testing.T) {
 	}
 	if _, err := ParseReportType("not-a-report"); err == nil {
 		t.Fatal("expected unknown report type to fail")
+	}
+}
+
+func TestNormalizeIPDisplay(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		{"203.0.113.17", "203.0.113.17"},
+		{"2001:db8::1234", "2001:db8::1234"},
+		{"::ffff:192.0.2.8", "192.0.2.8"},
+		{"invalid", ""},
+	}
+	for _, test := range tests {
+		if got := normalizeIPDisplay(test.input); got != test.want {
+			t.Errorf("normalizeIPDisplay(%q) = %q, want %q", test.input, got, test.want)
+		}
 	}
 }
 
@@ -181,6 +200,33 @@ func TestNormalizeRealtimeWindow(t *testing.T) {
 	}
 }
 
+func TestVisitCursorRoundTripAndValidation(t *testing.T) {
+	wantTime := time.Date(2026, 12, 2, 8, 9, 10, 123000000, time.FixedZone("UTC+8", 8*60*60))
+	cursor := encodeVisitCursor(wantTime, 987)
+	gotTime, gotID, err := decodeVisitCursor(cursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gotTime.Equal(wantTime) || gotID != 987 {
+		t.Fatalf("decoded cursor = %s/%d, want %s/987", gotTime, gotID, wantTime)
+	}
+	for _, value := range []string{"invalid", strings.Repeat("a", 513), "fA=="} {
+		if _, _, err := decodeVisitCursor(value); !errors.Is(err, ErrInvalidFilter) {
+			t.Errorf("decodeVisitCursor(%q) error = %v, want ErrInvalidFilter", value, err)
+		}
+	}
+}
+
+func TestVisitsRejectsIPLookup(t *testing.T) {
+	store := &Store{db: &sql.DB{}}
+	_, err := store.Visits(context.Background(), Filter{
+		SiteID: 1, Start: "2026-12-01", End: "2026-12-01", Timezone: "UTC", IP: "203.0.113.7",
+	})
+	if !errors.Is(err, ErrInvalidFilter) {
+		t.Fatalf("Visits with IP lookup error = %v, want ErrInvalidFilter", err)
+	}
+}
+
 func TestIPReportFilterValidation(t *testing.T) {
 	tests := []struct {
 		name string
@@ -244,7 +290,7 @@ func TestRealtimeFiltersAreBoundedAndEscaped(t *testing.T) {
 		Keyword:     "统计",
 		Source:      "google.com",
 		EntryPath:   "/pricing",
-		IP:          "abcdef12",
+		IP:          "2001:db8::1",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -263,12 +309,21 @@ func TestRealtimeFiltersAreBoundedAndEscaped(t *testing.T) {
 	if got, want := filters[3].Value, "mobile"; got != want {
 		t.Fatalf("device filter = %q, want %q", got, want)
 	}
+	if got, want := filters[7].Value, "%2001:db8::1%"; got != want {
+		t.Fatalf("IP filter = %q, want %q", got, want)
+	}
+	if !strings.Contains(filters[7].SQL, "ip_view.ip_address") || strings.Contains(filters[7].SQL, "ip_hash") {
+		t.Fatalf("IP filter does not match the full IP address: %q", filters[7].SQL)
+	}
 
 	if _, err := realtimeFilters(Filter{VisitorType: "returning"}); !errors.Is(err, ErrInvalidFilter) {
 		t.Fatalf("invalid visitor type error = %v, want ErrInvalidFilter", err)
 	}
 	if _, err := realtimeFilters(Filter{Host: strings.Repeat("a", 256)}); !errors.Is(err, ErrInvalidFilter) {
 		t.Fatalf("oversized host error = %v, want ErrInvalidFilter", err)
+	}
+	if _, err := realtimeFilters(Filter{IP: strings.Repeat("1", 46)}); !errors.Is(err, ErrInvalidFilter) {
+		t.Fatalf("oversized IP filter error = %v, want ErrInvalidFilter", err)
 	}
 }
 

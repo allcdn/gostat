@@ -7,8 +7,8 @@
   <meta name="theme-color" content="#182224">
   <title>网站统计</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23d85b3f'/%3E%3Cpath d='M8 23V15M16 23V9M24 23V13' stroke='white' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/assets/app.css?v=20261202.1">
-  <script defer src="/assets/app.js?v=20261202.1"></script>
+  <link rel="stylesheet" href="/assets/app.css?v=20261202.4">
+  <script defer src="/assets/app.js?v=20261202.4"></script>
 </head>
 <body class="analytics-page">
   <a class="skip-link" href="#content">跳到主要内容</a>
@@ -31,16 +31,17 @@
     </div>
     <div class="header-tools">
       <div class="site-switch" hidden>
-        <button id="site-switcher" type="button" aria-expanded="false" aria-controls="site-menu">
+        <button id="site-switcher" type="button" aria-label="切换统计网站" aria-expanded="false" aria-controls="site-menu">
           <span id="current-site-label">选择网站</span>
           <svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="m8 10 4 4 4-4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
         </button>
         <div class="site-menu" id="site-menu" hidden></div>
       </div>
-      <div class="account-nav" aria-label="账户菜单">
-        <span class="account-avatar" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="8" r="3.2" stroke="currentColor" stroke-width="1.6"/><path d="M5.5 20c.5-4 2.7-6 6.5-6s6 2 6.5 6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></span>
-        <button class="account-name-button" id="account-name" type="button">管理员</button>
-        <a href="/settings/account" id="account-settings-link" data-route="account" aria-label="账号设置" title="账号设置">账号</a>
+      <div class="account-nav" role="group" aria-label="账户">
+        <button class="account-name-button" id="account-name" data-route="account" type="button" aria-label="账号设置" title="账号设置">
+          <span class="account-avatar" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="8" r="3.2" stroke="currentColor" stroke-width="1.6"/><path d="M5.5 20c.5-4 2.7-6 6.5-6s6 2 6.5 6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></span>
+          <span id="account-name-label">管理员</span>
+        </button>
         <button id="logout" type="button">退出登录</button>
       </div>
     </div>
@@ -50,8 +51,8 @@
     <aside class="sidebar" id="sidebar">
       <nav class="report-nav" id="report-nav" aria-label="主导航"></nav>
       <div class="sidebar-footer">
-        <span class="service-state"><i aria-hidden="true"></i><span>数据服务已就绪</span></span>
-        <span id="sidebar-footnote">按网站时区统计</span>
+        <span class="sidebar-footer-label">统计时区</span>
+        <strong id="sidebar-footnote">选择网站后显示</strong>
       </div>
     </aside>
     <button class="nav-scrim" id="nav-scrim" type="button" aria-label="关闭导航" tabindex="-1"></button>
