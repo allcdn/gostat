@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>登录 · gostat</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23d85b3f'/%3E%3Cpath d='M8 23V15M16 23V9M24 23V13' stroke='white' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/assets/app.css?v=20261202.1">
+</head>
+<body class="login-page">
+  <main class="login-shell">
+    <section class="login-aside">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">g</span><b>gostat</b></div>
+      <h1>网站访问统计</h1>
+      <p class="login-copy">查看网站流量、访问来源和实时访客。</p>
+      <div class="signal-art" aria-hidden="true"><span></span><span></span><span></span><span></span><span></span></div>
+    </section>
+    <section class="login-card">
+      <h2>登录统计台</h2>
+      <form id="login-form" method="post">
+        <label>用户名<input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" value="gostat" required></label>
+        <label>密码<input id="password" name="password" type="password" autocomplete="current-password" required></label>
+        <button class="primary" type="submit">登录</button>
+      </form>
+      <p id="login-error" class="error-text" role="alert"></p>
+    </section>
+  </main>
+  <script>
+    document.getElementById("login-form").addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const button = event.target.querySelector("button");
+      if (button.disabled) return;
+      button.disabled = true;
+      button.textContent = "正在登录";
+      const error = document.getElementById("login-error");
+      error.textContent = "";
+      try {
+        const response = await fetch("/api/auth/login", {
+          method: "POST",
+          headers: {"Content-Type": "application/json"},
+          body: JSON.stringify({username: document.getElementById("username").value.trim(), password: document.getElementById("password").value})
+        });
+        if (!response.ok) {
+          const body = await response.json().catch(() => ({}));
+          throw new Error(body.message || "用户名或密码不正确");
+        }
+        window.location.replace("/user/");
+      } catch (err) {
+        error.textContent = err instanceof TypeError ? "无法连接统计服务，请重试。" : err.message;
+        button.disabled = false;
+        button.textContent = "登录";
+      }
+    });
+  </script>
+</body>
+</html>
+

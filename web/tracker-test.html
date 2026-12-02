@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>统计代码检测 · gostat</title>
+  <link rel="stylesheet" href="/assets/app.css?v=20261202.1">
+</head>
+<body class="tracker-test-page">
+  <main class="panel tracker-test-card">
+    <h1>统计代码检测</h1>
+    <p>从网站列表的「获取代码」中复制网站密钥，发送一次测试浏览。测试浏览会计入所选网站的流量统计。</p>
+    <form id="test-form" class="form-stack" method="post">
+      <label>网站密钥<input id="site-key" required maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="粘贴 data-site-key 的值"></label>
+      <div class="form-actions">
+        <button class="solid-button" type="submit">发送测试浏览</button>
+        <a class="outline-button" href="/tracker-test" id="tracker-reset" hidden>重新检测</a>
+      </div>
+    </form>
+    <p class="tracker-test-status" id="status" role="status">等待检测</p>
+    <p>脚本加载后，打开统计后台的「实时访客」，查看入口页为 <code id="test-page-url"></code> 的记录。</p>
+  </main>
+  <script>
+    const form = document.getElementById("test-form");
+    const key = document.getElementById("site-key");
+    const status = document.getElementById("status");
+    document.getElementById("test-page-url").textContent = new URL("/tracker-test", location.origin).href;
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      const button = form.querySelector('button[type="submit"]');
+      if (button.disabled) return;
+      const siteKey = key.value.trim();
+      if (!siteKey) {
+        status.textContent = "请填写网站密钥。";
+        key.focus();
+        return;
+      }
+      const script = document.createElement("script");
+      script.src = "/assets/tracker.js";
+      script.dataset.siteKey = siteKey;
+      script.dataset.siteHost = location.hostname;
+      button.disabled = true;
+      key.disabled = true;
+      status.textContent = "正在加载统计脚本。";
+      script.onload = () => {
+        status.textContent = "统计脚本已加载，请到实时访客确认是否收到测试浏览。";
+        document.getElementById("tracker-reset").hidden = false;
+      };
+      script.onerror = () => {
+        status.textContent = "统计脚本加载失败，可以重试。";
+        button.disabled = false;
+        key.disabled = false;
+        script.remove();
+      };
+      document.body.appendChild(script);
+    });
+  </script>
+</body>
+</html>

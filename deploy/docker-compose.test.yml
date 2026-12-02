@@ -1,0 +1,54 @@
+services:
+  db:
+    image: mariadb:10.11
+    environment:
+      MARIADB_DATABASE: gostat_test
+      MARIADB_USER: gostat
+      MARIADB_PASSWORD: gostat
+      MARIADB_ROOT_PASSWORD: test-root-secret
+    healthcheck:
+      test: ["CMD", "mariadb-admin", "ping", "-h", "127.0.0.1", "-ugostat", "-pgostat"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7.4-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  test:
+    image: golang:1.24-alpine
+    working_dir: /src
+    environment:
+      GOSTAT_TEST_DB_DSN: "gostat:gostat@tcp(db:3306)/gostat_test?parseTime=true&loc=UTC&charset=utf8mb4"
+      GOSTAT_TEST_FRESH_DSN: "gostat:gostat@tcp(fresh-db:3306)/gostat_fresh?parseTime=true&loc=UTC&charset=utf8mb4"
+      GOSTAT_TEST_REDIS_ADDR: "redis:6379"
+    volumes:
+      - ..:/src
+    command: ["sh", "-c", "go test -tags=integration ./..."]
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      fresh-db:
+        condition: service_healthy
+
+  fresh-db:
+    image: mariadb:10.11
+    environment:
+      MARIADB_DATABASE: gostat_fresh
+      MARIADB_USER: gostat
+      MARIADB_PASSWORD: gostat
+      MARIADB_ROOT_PASSWORD: fresh-root-secret
+    healthcheck:
+      test: ["CMD", "mariadb-admin", "ping", "-h", "127.0.0.1", "-ugostat", "-pgostat"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+

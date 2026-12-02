@@ -1,0 +1,104 @@
+package httpapi
+
+import (
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"gostat/internal/analytics"
+	"gostat/internal/domain"
+)
+
+func (s *Server) v2Overview(w http.ResponseWriter, r *http.Request) {
+	site, err := s.siteFromQuery(w, r)
+	if err != nil {
+		return
+	}
+	filter, _, err := s.v2Filter(r, site)
+	if err != nil {
+		jsonError(w, http.StatusBadRequest, "invalid_filter", err.Error())
+		return
+	}
+	store := analytics.NewReportStoreWithBaseURL(s.Store.DB(), s.publicBaseURL(r))
+	report, err := store.Overview(r.Context(), filter)
+	if err != nil {
+		jsonError(w, http.StatusInternalServerError, "report_error", err.Error())
+		return
+	}
+	report.URLBase = s.publicBaseURL(r)
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) v2Report(w http.ResponseWriter, r *http.Request) {
+	site, err := s.siteFromQuery(w, r)
+	if err != nil {
+		return
+	}
+	reportType := chi.URLParam(r, "reportType")
+	if reportType == "" {
+		reportType = strings.TrimPrefix(r.URL.Path, "/api/admin/v2/report/")
+	}
+	filter, _, err := s.v2Filter(r, site)
+	if err != nil {
+		jsonError(w, http.StatusBadRequest, "invalid_filter", err.Error())
+		return
+	}
+	store := analytics.NewReportStoreWithBaseURL(s.Store.DB(), s.publicBaseURL(r))
+	report, err := store.Report(r.Context(), reportType, filter)
+	if err != nil {
+		jsonError(w, http.StatusBadRequest, "report_error", err.Error())
+		return
+	}
+	report.URLBase = s.publicBaseURL(r)
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) v2Filter(r *http.Request, site domain.Site) (analytics.Filter, string, error) {
+	loc, err := time.LoadLocation(site.Timezone)
+	if err != nil {
+		loc = time.UTC
+	}
+	now := time.Now().UTC()
+	start := r.URL.Query().Get("start")
+	end := r.URL.Query().Get("end")
+	if start == "" || end == "" {
+		localNow := now.In(loc)
+		today := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc)
+		start = today.AddDate(0, 0, -6).Format("2006-01-02")
+		end = today.Format("2006-01-02")
+	}
+	pageSize, _ := strconv.Atoi(r.URL.Query().Get("page_size"))
+	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+	window, _ := strconv.Atoi(r.URL.Query().Get("window"))
+	granularity := r.URL.Query().Get("granularity")
+	switch granularity {
+	case "", "hour", "day", "week", "month":
+	default:
+		granularity = "day"
+	}
+	return analytics.Filter{
+		SiteID: site.ID, Start: start, End: end, Timezone: site.Timezone,
+		Granularity: granularity,
+		Compare:     r.URL.Query().Get("compare"),
+		Metric:      r.URL.Query().Get("metric"),
+		Dimension:   r.URL.Query().Get("dimension"),
+		Sort:        r.URL.Query().Get("sort"),
+		Order:       r.URL.Query().Get("order"),
+		Source:      r.URL.Query().Get("source"),
+		Device:      r.URL.Query().Get("device"),
+		Region:      r.URL.Query().Get("region"),
+		Visitor:     r.URL.Query().Get("visitor"),
+		Browser:     r.URL.Query().Get("browser"),
+		OS:          r.URL.Query().Get("os"),
+		Host:        r.URL.Query().Get("host"),
+		EntryPath:   r.URL.Query().Get("entry_path"),
+		IP:          r.URL.Query().Get("ip"),
+		VisitorType: r.URL.Query().Get("visitor_type"),
+		Keyword:     r.URL.Query().Get("keyword"),
+		Page:        page, PageSize: pageSize, Now: now,
+		Window: window,
+	}, r.URL.Query().Get("compare"), nil
+}

@@ -1,0 +1,114 @@
+package mariadb
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"io/fs"
+	"sort"
+	"strings"
+
+	"gostat/migrations"
+)
+
+func Migrate(ctx context.Context, db *sql.DB) error {
+	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
+		version VARCHAR(128) NOT NULL PRIMARY KEY,
+		applied_at DATETIME(3) NOT NULL
+	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`); err != nil {
+		return fmt.Errorf("create schema_migrations: %w", err)
+	}
+	var lock sql.NullInt64
+	if err := db.QueryRowContext(ctx, `SELECT GET_LOCK('gostat_schema_migrations', 15)`).Scan(&lock); err != nil {
+		return fmt.Errorf("acquire migration lock: %w", err)
+	}
+	if !lock.Valid || lock.Int64 != 1 {
+		return fmt.Errorf("acquire migration lock: timeout")
+	}
+	defer func() {
+		_, _ = db.ExecContext(context.Background(), `SELECT RELEASE_LOCK('gostat_schema_migrations')`)
+	}()
+	entries, err := fs.Glob(migrations.Files, "*.sql")
+	if err != nil {
+		return fmt.Errorf("glob migrations: %w", err)
+	}
+	sort.Strings(entries)
+	for _, name := range entries {
+		version := strings.TrimSuffix(name, ".sql")
+		var exists int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, version).Scan(&exists); err != nil {
+			return fmt.Errorf("check migration %s: %w", version, err)
+		}
+		if exists > 0 {
+			continue
+		}
+		body, err := migrations.Files.ReadFile(name)
+		if err != nil {
+			return fmt.Errorf("read migration %s: %w", version, err)
+		}
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			return fmt.Errorf("begin migration %s: %w", version, err)
+		}
+		for _, statement := range migrationStatements(string(body)) {
+			if strings.TrimSpace(statement) == "" {
+				continue
+			}
+			if _, err := tx.ExecContext(ctx, statement); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("apply migration %s: %w", version, err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (?, UTC_TIMESTAMP(3))`, version); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("record migration %s: %w", version, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration %s: %w", version, err)
+		}
+	}
+	return nil
+}
+
+func splitSQL(input string) []string {
+	parts := make([]string, 0, 32)
+	var current strings.Builder
+	inSingle, inDouble, escaped := false, false, false
+	for _, r := range input {
+		if escaped {
+			current.WriteRune(r)
+			escaped = false
+			continue
+		}
+		if (inSingle || inDouble) && r == '\\' {
+			current.WriteRune(r)
+			escaped = true
+			continue
+		}
+		switch r {
+		case '\'':
+			if !inDouble {
+				inSingle = !inSingle
+			}
+		case '"':
+			if !inSingle {
+				inDouble = !inDouble
+			}
+		case ';':
+			if !inSingle && !inDouble {
+				parts = append(parts, current.String())
+				current.Reset()
+				continue
+			}
+		}
+		current.WriteRune(r)
+	}
+	if strings.TrimSpace(current.String()) != "" {
+		parts = append(parts, current.String())
+	}
+	return parts
+}
+
+func migrationStatements(input string) []string {
+	return splitSQL(input)
+}

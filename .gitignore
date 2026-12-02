@@ -1,0 +1,12 @@
+.env
+data/*.ipdb
+runtime-config.json
+*.ipdb-update.json
+.ipdb-update-*.tmp
+.qqwry-*.tmp
+.runtime-config-*.tmp
+*.log
+coverage.out
+bin/
+backups/
+

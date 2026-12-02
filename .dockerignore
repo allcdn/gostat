@@ -1,0 +1,13 @@
+data/*
+!data/.gitkeep
+.git
+.env
+runtime-config.json
+*.ipdb-update.json
+.ipdb-update-*.tmp
+.runtime-config-*.tmp
+bin
+coverage.out
+*.log
+backups/
+
