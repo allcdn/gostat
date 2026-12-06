@@ -2,151 +2,109 @@ package redisrepo
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"strconv"
-	"strings"
+	"log/slog"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 )
 
-const StreamName = "gostat:events"
-const GroupName = "gostat-workers"
-const DeadLetterStream = "gostat:events:dead"
-const MaxDeliveries = 5
+const (
+	StreamName       = "gostat:events"
+	GroupName        = "gostat-workers"
+	DeadLetterStream = "{" + StreamName + "}:dead"
+	MaxDeliveries    = 5
+)
+
+var ErrQueueFull = errors.New("ingestion queue full")
 
 type Queue struct {
-	client *redis.Client
+	client               *redis.Client
+	stream, dead         string
+	limit, deadLimit     int
+	lease, backoff, poll time.Duration
+	cleanupMu            sync.Mutex
+	cleanupCursor        string
+	cleanupActive        atomic.Bool
 }
 
 func Open(ctx context.Context, addr, password string, db int) (*Queue, error) {
 	client := redis.NewClient(&redis.Options{
-		Addr:         addr,
-		Password:     password,
-		DB:           db,
-		DialTimeout:  3 * time.Second,
-		ReadTimeout:  3 * time.Second,
-		WriteTimeout: 3 * time.Second,
-		PoolSize:     40,
+		Addr: addr, Password: password, DB: db, ClientName: "gostat",
+		DialTimeout: 3 * time.Second, ReadTimeout: 3 * time.Second, WriteTimeout: 3 * time.Second,
+		PoolSize: 40, MaxRetries: -1, ContextTimeoutEnabled: true,
 	})
 	if err := client.Ping(ctx).Err(); err != nil {
 		_ = client.Close()
 		return nil, fmt.Errorf("ping redis: %w", err)
 	}
-	return &Queue{client: client}, nil
+	return &Queue{
+		client: client, stream: StreamName, dead: DeadLetterStream,
+		limit: 2_000_000, deadLimit: 100_000,
+		lease: 2 * time.Minute, backoff: 5 * time.Second, poll: time.Second,
+	}, nil
 }
 
 func (q *Queue) Close() error          { return q.client.Close() }
 func (q *Queue) Client() *redis.Client { return q.client }
 
 func (q *Queue) EnsureGroup(ctx context.Context) error {
-	err := q.client.XGroupCreateMkStream(ctx, StreamName, GroupName, "0").Err()
-	if err != nil && !strings.Contains(err.Error(), "BUSYGROUP") {
+	// 保留原始源 Stream 及其消费组/待处理条目。旧版独立部署可将死信队列完整迁移到
+	// 源 Stream 所在的哈希槽。
+	oldDead := q.stream + ":dead"
+	if n, err := q.client.Exists(ctx, oldDead).Result(); err != nil {
+		return err
+	} else if n != 0 {
+		moved, err := migrateDead.Run(ctx, q.client, []string{oldDead, q.dead}).Int()
+		if err != nil {
+			return err
+		}
+		if moved == 0 {
+			slog.WarnContext(ctx, "legacy dead letters remain in the original stream alongside the active dead-letter stream")
+		}
+	}
+	err := q.client.XGroupCreateMkStream(ctx, q.stream, GroupName, "0").Err()
+	if !redis.HasErrorPrefix(err, "BUSYGROUP") {
 		return err
 	}
-	return nil
+	q.cleanupMu.Lock()
+	q.cleanupCursor = "-"
+	q.cleanupActive.Store(true)
+	q.cleanupMu.Unlock()
+	_, err = q.cleanAcknowledged(ctx)
+	return err
+}
+
+func (q *Queue) cleanAcknowledged(ctx context.Context) (bool, error) {
+	if !q.cleanupActive.Load() {
+		return false, nil
+	}
+	q.cleanupMu.Lock()
+	defer q.cleanupMu.Unlock()
+	if q.cleanupCursor == "" {
+		return false, nil
+	}
+	cursor, err := cleanAcknowledged.Run(ctx, q.client, []string{q.stream}, GroupName, q.cleanupCursor).Text()
+	if err != nil {
+		return false, err
+	}
+	q.cleanupCursor = cursor
+	q.cleanupActive.Store(cursor != "")
+	return cursor != "", nil
 }
 
 func (q *Queue) Publish(ctx context.Context, values map[string]any) (string, error) {
-	return q.client.XAdd(ctx, &redis.XAddArgs{
-		Stream: StreamName,
-		MaxLen: 2_000_000,
-		Approx: true,
-		Values: values,
-	}).Result()
-}
-
-func (q *Queue) Consume(ctx context.Context, consumer string, fn func(context.Context, redis.XMessage) error) error {
-	for {
-		if messages, _, err := q.client.XAutoClaim(ctx, &redis.XAutoClaimArgs{
-			Stream: StreamName, Group: GroupName, Consumer: consumer,
-			MinIdle: 2 * time.Minute, Start: "0-0", Count: 100,
-		}).Result(); err == nil {
-			for _, message := range messages {
-				q.handleMessage(ctx, consumer, message, fn)
-			}
-		} else if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		streams, err := q.client.XReadGroup(ctx, &redis.XReadGroupArgs{
-			Group:    GroupName,
-			Consumer: consumer,
-			Streams:  []string{StreamName, ">"},
-			Count:    200,
-			Block:    2 * time.Second,
-		}).Result()
-		if err == redis.Nil {
-			continue
-		}
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			time.Sleep(time.Second)
-			continue
-		}
-		for _, stream := range streams {
-			for _, message := range stream.Messages {
-				q.handleMessage(ctx, consumer, message, fn)
-			}
-		}
+	args := make([]any, 1, 1+2*len(values))
+	args[0] = q.limit
+	for k, v := range values {
+		args = append(args, k, v)
 	}
-}
-
-func (q *Queue) handleMessage(ctx context.Context, consumer string, message redis.XMessage, fn func(context.Context, redis.XMessage) error) {
-	attempt := parseAttempt(message.Values)
-	callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	err := fn(callCtx, message)
-	cancel()
-	if err == nil {
-		_ = q.client.XAck(ctx, StreamName, GroupName, message.ID).Err()
-		return
+	id, err := publish.Run(ctx, q.client, []string{q.stream}, args...).Text()
+	if errors.Is(err, redis.Nil) {
+		return "", ErrQueueFull
 	}
-	attempt++
-	if attempt >= MaxDeliveries {
-		values := make(map[string]any, len(message.Values)+3)
-		for key, value := range message.Values {
-			values[key] = value
-		}
-		values["_error"] = err.Error()
-		values["_attempts"] = attempt
-		values["_source_id"] = message.ID
-		_ = q.client.XAdd(ctx, &redis.XAddArgs{Stream: DeadLetterStream, MaxLen: 100_000, Approx: true, Values: values}).Err()
-		_ = q.client.XAck(ctx, StreamName, GroupName, message.ID).Err()
-		return
-	}
-	// Copy the delivery count back into the stream entry; otherwise XAUTOCLAIM
-	// would see the original payload and retry forever.
-	if err := q.client.XAdd(ctx, &redis.XAddArgs{
-		Stream: StreamName, MaxLen: 2_000_000, Approx: true,
-		Values: withAttempts(message.Values, attempt),
-	}).Err(); err != nil {
-		return
-	}
-	_ = q.client.XAck(ctx, StreamName, GroupName, message.ID).Err()
-	// Leave the message pending so XAUTOCLAIM can retry it with backoff.
-}
-
-func withAttempts(values map[string]any, attempts int) map[string]any {
-	copyValues := make(map[string]any, len(values)+1)
-	for key, value := range values {
-		copyValues[key] = value
-	}
-	copyValues["_attempts"] = strconv.Itoa(attempts)
-	return copyValues
-}
-
-func parseAttempt(values map[string]any) int {
-	raw, ok := values["_attempts"]
-	if !ok {
-		return 0
-	}
-	value, err := strconv.Atoi(fmt.Sprint(raw))
-	if err != nil {
-		return 0
-	}
-	return value
+	return id, err
 }

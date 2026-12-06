@@ -1,6 +1,6 @@
-FROM golang:1.24 AS build
+FROM golang:1.26.11 AS build
 WORKDIR /src
-ARG GOPROXY=https://goproxy.cn,https://proxy.golang.org,direct
+ARG GOPROXY=https://proxy.golang.org,direct
 ENV GOPROXY=${GOPROXY}
 COPY . .
 RUN --mount=type=cache,target=/root/go/pkg/mod \

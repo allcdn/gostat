@@ -1,12 +1,15 @@
 data/*
 !data/.gitkeep
 .git
+.codegraph
 .env
+**/gostat.env
 runtime-config.json
 *.ipdb-update.json
 .ipdb-update-*.tmp
 .runtime-config-*.tmp
 bin
+dist/
 coverage.out
 *.log
 backups/

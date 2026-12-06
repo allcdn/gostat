@@ -1,0 +1,120 @@
+# 宝塔 Linux 原生安装
+
+生产环境使用宝塔管理的 Nginx、MariaDB 和 Redis，直接运行安装包中的 Go 程序。不需要 Docker、systemd、服务注册或安装脚本。解压后的目录就是应用目录；环境配置、运行配置、IP 库和可选日志都放在该目录内。本指南随安装包提供为 `INSTALL.md`。
+
+## 准备环境
+
+准备 Linux amd64（`x86_64`）或 arm64（`aarch64`）服务器，并在宝塔安装 Nginx、MariaDB 10.11 或更高版本、Redis 8。为统计程序创建独立数据库和数据库用户，数据库使用 `utf8mb4`，用户只获得该库所需的建表、改表、索引、读写权限。Redis 需开启适合队列用途的持久化并预留足够内存。
+
+服务器需要 Bash、OpenSSL、`tar`、`gzip`、`sha256sum` 和 `curl`。建议用专用的低权限 Linux 用户运行程序。选择站点根目录以外的应用目录，确保运行用户可以写入该目录及其 `data/` 子目录；Nginx 需要能够读取配置片段。程序默认只监听 `127.0.0.1:18081`，公网访问由宝塔 Nginx 代理。
+
+## 下载与解压
+
+根据服务器架构上传对应安装包及校验文件。安装目录应位于网站公开目录之外。
+
+| 服务器架构 | 安装包 |
+| --- | --- |
+| `x86_64` | `gostat-linux-amd64.tar.gz` |
+| `aarch64` | `gostat-linux-arm64.tar.gz` |
+
+在包和校验文件所在目录执行以下命令，以 amd64 为例：
+
+```bash
+package=gostat-linux-amd64
+sha256sum -c "$package.tar.gz.sha256"
+tar -xzf "$package.tar.gz"
+cd "$package"
+```
+
+解压目录中包含 `gostat`、`gostat.env.example`、`nginx-gostat.conf`、`bind-legacy-admin.sql` 和本指南。**不需要运行安装脚本**；该目录就是程序运行目录。升级时也把新版程序文件解压覆盖到该目录，保留 `gostat.env` 和 `data/`。
+
+## 配置程序
+
+在解压目录中创建私有环境文件和本地数据目录：
+
+```bash
+cp gostat.env.example gostat.env
+chmod 600 gostat.env
+mkdir -p data
+chmod 700 data
+```
+
+用编辑器打开当前目录的 `gostat.env`，按实际环境修改：
+
+| 配置项 | 设置要求 |
+| --- | --- |
+| `GOSTAT_ADDR` | 保持 `127.0.0.1:18081`，不要直接监听公网网卡 |
+| `GOSTAT_BASE_URL` | 改为真实 HTTPS 统计域名，例如 `https://stats.example.com` |
+| `GOSTAT_DB_DSN` | 填写已创建的 MariaDB 地址、库名、用户名和密码，保留 `parseTime=true`、`loc=UTC`、`charset=utf8mb4` 等连接参数 |
+| `GOSTAT_REDIS_ADDR`、`GOSTAT_REDIS_PASSWORD`、`GOSTAT_REDIS_DB` | 按宝塔 Redis 实例配置 |
+| `GOSTAT_ADMIN_USERNAME`、`GOSTAT_ADMIN_PASSWORD` | 首次启动前设置独立管理员用户名和密码。若密码留空，新库默认密码为 `admin123`，不应直接开放公网 |
+| `GOSTAT_SESSION_SECRET` | 粘贴一条独立的 `openssl rand -hex 32` 输出 |
+| `GOSTAT_IP_HMAC_SECRET` | 再执行一次 `openssl rand -hex 32`，粘贴另一条不同输出 |
+| `GOSTAT_METRICS_TOKEN` | 第三次执行 `openssl rand -hex 32`，粘贴另一条不同输出 |
+| `GOSTAT_RUNTIME_CONFIG_PATH` | 默认 `./data/runtime-config.json`，无需改动 |
+| `GOSTAT_GEO_IPDB_PATH` | 默认 `./data/qqwry.ipdb`，无需改动 |
+
+程序启动时自动读取当前应用目录的 `gostat.env`。文件每行使用 `KEY=VALUE`，支持空行、整行 `#` 注释、可选 `export` 前缀和成对的单双引号；不会执行 Shell 命令或变量展开。已存在的进程环境变量优先于文件配置，可通过 `GOSTAT_ENV_FILE=/其他路径/gostat.env` 指定其他文件。不要把真实凭据提交到 Git、放入网站公开目录或发送到日志中。程序写入 `data/runtime-config.json` 的 MariaDB/Redis/IP 库连接优先于环境文件，修改连接配置后需重启程序。
+
+## 手动启动
+
+在应用目录直接运行二进制即可。程序会自动读取当前目录的 `gostat.env`；以下方式在前台运行，可直接查看启动日志，按 `Ctrl+C` 会请求程序正常退出：
+
+```bash
+./gostat --production
+```
+
+`--production` 会在连接数据库前校验 HTTPS 统计域名、数据库配置和独立密钥。启动后程序会运行数据库迁移并连接 Redis。首次启动完成后，另开终端检查：
+
+```bash
+curl --fail --show-error http://127.0.0.1:18081/api/ready
+```
+
+需要在后台运行时，可在应用目录执行下列命令。日志和 PID 文件也位于应用目录；停止程序时向 PID 发送 `TERM` 信号。主机重启后需按同样方式手动启动，系统不会自动托管或拉起进程。
+
+```bash
+umask 077
+nohup ./gostat --production > ./gostat.log 2>&1 < /dev/null &
+echo $! > ./gostat.pid
+```
+
+```bash
+kill -TERM "$(cat ./gostat.pid)"
+```
+
+若启动失败，检查当前终端输出或当前目录的 `gostat.log`，确认当前目录存在可读的 `gostat.env`、文件格式正确，并确认运行用户可读写应用目录和 `data/`。日志、监控标签和追踪脚本不得包含原始 IP、完整 UA 或访客 ID。
+
+## 配置宝塔 Nginx
+
+1. 在宝塔创建统计域名站点并配置 HTTPS 证书。添加反向代理，目标为 `http://127.0.0.1:18081`。
+2. 打开 HTTPS `server { ... }` 配置，在该层用 include 引入安装包中的 Nginx 片段。将示例路径替换为应用目录的实际绝对路径：
+
+   ```nginx
+   include /你的实际应用目录/nginx-gostat.conf;
+   ```
+
+   可在应用目录运行 `pwd -P` 查询绝对路径。不要把 `gostat.env` 或 `data/` 放进站点 Web 根目录。
+3. 确认同一 `server` 中没有冲突的 `location /`、静态资源正则或重复访问日志设置，保留宝塔 SSL 和 ACME 验证规则。随包 Nginx 配置会关闭访问日志、将请求代理到本机，并拒绝公网访问 `/metrics`。
+4. 用宝塔检查并重载 Nginx。访问 HTTPS 登录页，确认统计界面、`/assets/tracker.js` 和 `/api/ready` 正常。公网 `/metrics` 应返回 403；监控程序在本机通过 Bearer Token 读取。
+
+示例代理面向访客直连 Nginx，会清理访客提供的转发头并写入 TCP 对端地址。若前面还有 CDN，需先在宝塔 Nginx 配置受信任的 CDN 网段和真实客户端地址解析，再将核验后的地址交给 gostat；不可直接信任任意客户端传入的转发头。
+
+## IP 库与站点
+
+首次登录后，在“设置 → IP 库更新”执行在线更新；可设置关闭、每 24 小时、每 3 天或每 7 天定时更新，默认关闭。默认文件位于当前应用目录 `data/qqwry.ipdb`，校验成功后热加载。缺少 IP 库时仍可运行，但公网地域显示为未知。
+
+在“网站列表”创建网站并选择时区，然后复制统计代码接入目标站点。所有访问来源域名均可统计，不需要配置域名白名单。
+
+## 升级
+
+手动停止程序。校验新版压缩包后，在应用目录执行：
+
+```bash
+tar -xzf /存放新版安装包的路径/gostat-linux-amd64.tar.gz --strip-components=1 -C .
+```
+
+arm64 包名相应替换。压缩包不包含 `gostat.env` 和 `data/`，因此它们会保留。重新按“手动启动”步骤运行，并确认 `/api/ready` 返回就绪。程序回退时停止程序，用旧二进制覆盖当前程序文件即可。
+
+## 生产容量
+
+千万 PV/日是目标部署需通过压测验证的容量目标，不代表仅凭安装包即可保证。正式切流前，需在目标硬件和实际 MariaDB/Redis 配置上验证持续流量、日均速率 10 倍突发、Redis 重连、消费进程重启、积压回填和数据清理，并记录结果。[生产就绪清单](production-readiness.md)

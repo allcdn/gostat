@@ -66,7 +66,7 @@ func TestUpdateReplacesValidatedDatabaseAndKeepsItOnFailure(t *testing.T) {
 	cancel()
 	<-done
 
-	// A restart must preserve the schedule and run an update that became due while offline.
+	// 重启后必须保留更新计划，并执行离线期间到期的更新。
 	u.state.NextUpdateAt = nextUpdate(time.Now().Add(-25*time.Hour), 24)
 	if err := u.save(u.state); err != nil {
 		t.Fatal(err)
@@ -133,7 +133,7 @@ func ipdbFixture(t *testing.T) []byte {
 	}
 	data := binary.BigEndian.AppendUint32(nil, uint32(len(meta)))
 	data = append(data, meta...)
-	// The single trie node routes both branches to the same dual-stack record.
+	// 单个字典树节点会将两个分支都路由到同一条双栈记录。
 	data = binary.BigEndian.AppendUint32(data, 2)
 	data = binary.BigEndian.AppendUint32(data, 2)
 	data = append(data, 0)

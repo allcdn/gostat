@@ -1,4 +1,5 @@
 .env
+**/gostat.env
 data/*.ipdb
 runtime-config.json
 *.ipdb-update.json
@@ -8,5 +9,6 @@ runtime-config.json
 *.log
 coverage.out
 bin/
+dist/
 backups/
 

@@ -5,10 +5,13 @@ package mariadb
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
+	hll "github.com/axiomhq/hyperloglog"
 	_ "github.com/go-sql-driver/mysql"
 
 	"gostat/internal/domain"
@@ -80,6 +83,11 @@ func TestFreshDatabaseMigration(t *testing.T) {
 	if err := store.UpdateGlobalSettings(ctx, updated); err != nil {
 		t.Fatalf("update global settings: %v", err)
 	}
+	defer func() {
+		if err := store.UpdateGlobalSettings(context.Background(), want); err != nil {
+			t.Error(err)
+		}
+	}()
 	settings, err = store.GlobalSettings(ctx)
 	if err != nil {
 		t.Fatalf("read updated global settings: %v", err)
@@ -90,5 +98,185 @@ func TestFreshDatabaseMigration(t *testing.T) {
 		settings.IPFactRetentionDays != updated.IPFactRetentionDays ||
 		settings.VisitorRetentionDays != updated.VisitorRetentionDays {
 		t.Fatalf("updated global settings = %+v, want %+v", settings, updated)
+	}
+}
+
+func TestPageViewIngestRecordsFirstVisitWithoutCountingPageViews(t *testing.T) {
+	dsn := os.Getenv("GOSTAT_TEST_DB_DSN")
+	if dsn == "" {
+		t.Skip("GOSTAT_TEST_DB_DSN is not set")
+	}
+	db, err := sql.Open("mysql", dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := db.PingContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := Migrate(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	publicKey, err := randomHex(16)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 11, 27, 16, 1, 0, 0, time.UTC)
+	result, err := db.ExecContext(ctx, `INSERT INTO sites(name,domain,timezone,public_key,created_at,updated_at)
+		VALUES('ingest test','ingest-test.example','Asia/Shanghai',?,?,?)`, publicKey, now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	siteID, err := result.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	visitorKey, err := randomHex(32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessionKey, err := randomHex(32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstEventID, err := randomHex(32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstPageViewID, err := randomHex(32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	event := IngestEvent{
+		SiteID: siteID, EventID: firstEventID, PageViewID: firstPageViewID,
+		EventName: "page_view", Time: now.Add(-time.Minute), URL: "https://ingest-test.example/first",
+		Path: "https://ingest-test.example/first", Host: "ingest-test.example", SourceType: "direct",
+		IPHash: strings.Repeat("a", 64), IPAddress: "203.0.113.10", IPVersion: 4,
+		VisitorKey: visitorKey, SessionKey: sessionKey,
+	}
+	store := &Store{db: db}
+	if err := store.ApplyPageView(ctx, event); err != nil {
+		t.Fatalf("insert first page view: %v", err)
+	}
+	if err := store.ApplyPageView(ctx, event); err != nil {
+		t.Fatalf("replay first page view: %v", err)
+	}
+
+	secondEventID, err := randomHex(32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondPageViewID, err := randomHex(32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	event.EventID = secondEventID
+	event.PageViewID = secondPageViewID
+	event.Time = now
+	event.Path = "https://ingest-test.example/second"
+	event.URL = event.Path
+	if err := store.ApplyPageView(ctx, event); err != nil {
+		t.Fatalf("insert returning page view: %v", err)
+	}
+
+	var pageViews, newVisitors, oldVisitors, firstSeenCount int64
+	var firstSeen time.Time
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM page_views WHERE site_id=? AND visitor_key=?`, siteID, visitorKey).Scan(&pageViews); err != nil {
+		t.Fatal(err)
+	}
+	const localDay = "2026-11-28"
+	if err := db.QueryRowContext(ctx, `SELECT new_visitors,old_visitors FROM daily_metrics WHERE site_id=? AND bucket_date=?`, siteID, localDay).Scan(&newVisitors, &oldVisitors); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*),MIN(first_valid_at) FROM visitor_first_seen WHERE site_id=? AND visitor_key=?`, siteID, visitorKey).Scan(&firstSeenCount, &firstSeen); err != nil {
+		t.Fatal(err)
+	}
+	if pageViews != 2 || newVisitors != 1 || oldVisitors != 0 || firstSeenCount != 1 || !firstSeen.Equal(event.Time.Add(-time.Minute)) {
+		t.Fatalf("page_views=%d new=%d old=%d first_seen_rows=%d first_seen=%s", pageViews, newVisitors, oldVisitors, firstSeenCount, firstSeen)
+	}
+	// 明细过期后，保留的首次访问事实仍可识别该访客。
+	if _, err := db.ExecContext(ctx, `INSERT INTO visitor_first_seen(site_id,visitor_key,first_valid_at,first_bucket) VALUES(?,?,?,?)`, siteID, "returning", now.AddDate(0, 0, -9), "2026-11-19"); err != nil {
+		t.Fatal(err)
+	}
+	event.EventID, event.PageViewID, event.VisitorKey, event.SessionKey = "again", "again", "returning", "return-session"
+	event.IPHash, event.IPAddress = strings.Repeat("b", 64), "203.0.113.11"
+	if err := store.ApplyPageView(ctx, event); err != nil {
+		t.Fatal(err)
+	}
+	leave := func(page, session, id string, ms int64) error {
+		return store.ApplySessionPageLeave(ctx, siteID, session, page, id, ms, 0, now.Add(time.Second))
+	}
+	if err := leave("later", "later-session", "early-leave", 9); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("leave before PV must be retriable: %v", err)
+	}
+	if err := leave(firstPageViewID, "other-session", "wrong", 100); err != nil {
+		t.Fatal(err)
+	}
+	if err := leave(firstPageViewID, sessionKey, "bad-duration", -1); err == nil {
+		t.Fatal("invalid storage write was acknowledged")
+	}
+	for _, item := range []struct {
+		page, id string
+		ms       int64
+	}{{firstPageViewID, "exit-1", 100}, {firstPageViewID, "exit-1", 100}, {firstPageViewID, "exit-duplicate", 100}, {secondPageViewID, "exit-2", 200}} {
+		if err := leave(item.page, sessionKey, item.id, item.ms); err != nil {
+			t.Fatal(err)
+		}
+	}
+	event.EventID, event.PageViewID, event.VisitorKey, event.SessionKey = "robot", "robot", "robot-visitor", "robot-session"
+	event.IsRobot = true
+	event.IPHash, event.IPAddress = strings.Repeat("c", 64), "203.0.113.12"
+	if err := store.ApplyPageView(ctx, event); err != nil {
+		t.Fatal(err)
+	}
+	if err := leave("robot", "robot-session", "robot-leave", 999); err != nil {
+		t.Fatal(err)
+	}
+	check := func(query string, want int64, args ...any) {
+		t.Helper()
+		var got int64
+		if err := db.QueryRowContext(ctx, query, append([]any{siteID}, args...)...).Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if got != want {
+			t.Fatalf("%s: got %d, want %d", query, got, want)
+		}
+	}
+	check(`SELECT COUNT(*) FROM daily_metrics WHERE site_id=? AND bucket_date=? AND pv=3 AND uv=2 AND ip=2 AND visits=2 AND new_visitors=1 AND old_visitors=1 AND total_duration_ms=300 AND sessions_closed=1`, 1, localDay)
+	check(`SELECT COUNT(*) FROM hourly_metrics WHERE site_id=? AND pv=3 AND uv=2 AND ip=2 AND visits=2`, 1)
+	check(`SELECT COUNT(*) FROM dimension_daily WHERE site_id=? AND dimension='host' AND pv=3 AND uv=2 AND ip=2`, 1)
+	check(`SELECT COUNT(*) FROM visitor_first_seen WHERE site_id=?`, 2)
+	check(`SELECT COUNT(*) FROM ip_dimensions WHERE site_id=?`, 2)
+	check(`SELECT COUNT(*) FROM page_leave_events WHERE site_id=?`, 3)
+	event.EventID, event.PageViewID, event.VisitorKey, event.SessionKey = "later", "later", "v3", "later-session"
+	event.IsRobot = false
+	event.Time = now.AddDate(0, 0, 1)
+	if err := store.ApplyPageView(ctx, event); err != nil {
+		t.Fatal(err)
+	}
+	if err := leave("later", "later-session", "early-leave", 9); err != nil {
+		t.Fatal(err)
+	}
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cutoff := time.Date(2026, 11, 29, 0, 0, 0, 0, loc)
+	if n, err := store.ExpireIPBatch(ctx, siteID, loc, cutoff, cutoff); err != nil || n != 6 {
+		t.Fatalf("IP expiry changed %d rows: %v", n, err)
+	}
+	if n, err := store.ExpireIPBatch(ctx, siteID, loc, cutoff, cutoff); err != nil || n != 0 {
+		t.Fatalf("repeated IP expiry changed %d rows: %v", n, err)
+	}
+	check(`SELECT COUNT(*) FROM page_views WHERE site_id=? AND ip_address<>''`, 1)
+	var encoded []byte
+	if err := db.QueryRowContext(ctx, `SELECT sketch FROM ip_sketches WHERE site_id=? AND bucket_date=?`, siteID, localDay).Scan(&encoded); err != nil {
+		t.Fatal(err)
+	}
+	sketch := hll.New14()
+	if err := sketch.UnmarshalBinary(encoded); err != nil || sketch.Estimate() != 2 {
+		t.Fatalf("archived IP estimate=%d: %v", sketch.Estimate(), err)
 	}
 }

@@ -1,0 +1,47 @@
+name: Checks
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: go vet ./...
+      - run: go test -race ./...
+      - run: go build ./...
+      - run: node --test scripts/frontend.test.cjs
+      - run: bash scripts/native-db.test.sh
+      - run: bash scripts/native-nginx.test.sh
+  native-package:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - run: make package-native && bash scripts/native-install.test.sh
+        env:
+          GOARCH: ${{ matrix.arch }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gostat-linux-${{ matrix.arch }}
+          path: dist/gostat-linux-${{ matrix.arch }}.tar.gz*
+  integration:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mariadb: ["10.11.19", "12.3.4"]
+    env:
+      GOSTAT_TEST_MARIADB_IMAGE: mariadb:${{ matrix.mariadb }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: make integration

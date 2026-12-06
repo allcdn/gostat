@@ -2,34 +2,59 @@ package worker
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
 
 	"github.com/redis/go-redis/v9"
 
+	"gostat/internal/domain"
 	"gostat/internal/repository/mariadb"
 )
 
+type ingestStore interface {
+	ApplyPageView(context.Context, mariadb.IngestEvent) error
+	ApplySessionPageLeave(context.Context, int64, string, string, string, int64, int, time.Time) error
+	ApplyCustomEvent(context.Context, mariadb.IngestEvent) error
+	ApplyClick(context.Context, mariadb.IngestEvent) error
+}
+
 type Consumer struct {
-	Store *mariadb.Store
+	Store ingestStore
 }
 
 func (c Consumer) Handle(ctx context.Context, msg redis.XMessage) error {
 	siteID, err := int64Field(msg.Values, "site_id")
-	if err != nil {
-		return err
+	if err != nil || siteID <= 0 {
+		return errors.New("invalid site_id")
 	}
+	received, err := time.Parse(time.RFC3339Nano, stringField(msg.Values, "time"))
+	if err != nil || received.IsZero() {
+		return errors.New("invalid receive time")
+	}
+	received = received.UTC()
 	name := stringField(msg.Values, "event_name")
 	if name == "page_leave" {
-		return c.Store.ApplyPageLeave(ctx, siteID, stringField(msg.Values, "page_view_id"), stringField(msg.Values, "event_id"), int64Must(msg.Values, "duration_ms"), intMust(msg.Values, "scroll_depth"), time.Now().UTC())
+		sessionKey := stringField(msg.Values, "session_key")
+		if sessionKey == "" {
+			return errors.New("missing session_key")
+		}
+		pageID := stringField(msg.Values, "page_view_id")
+		err := c.Store.ApplySessionPageLeave(ctx, siteID, sessionKey, pageID, stringField(msg.Values, "event_id"), int64Must(msg.Values, "duration_ms"), intMust(msg.Values, "scroll_depth"), received)
+		if pageID != "" && errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: %w", domain.ErrPageViewPending, sql.ErrNoRows)
+		}
+		return err
 	}
 	ev := mariadb.IngestEvent{
 		SiteID:          siteID,
+		Timezone:        stringField(msg.Values, "timezone"),
 		EventID:         stringField(msg.Values, "event_id"),
 		PageViewID:      stringField(msg.Values, "page_view_id"),
 		EventName:       name,
-		Time:            timeMust(msg.Values, "time"),
+		Time:            received,
 		URL:             stringField(msg.Values, "url"),
 		Path:            stringField(msg.Values, "path"),
 		Host:            stringField(msg.Values, "host"),
@@ -77,7 +102,7 @@ func (c Consumer) Handle(ctx context.Context, msg redis.XMessage) error {
 	case "click":
 		return c.Store.ApplyClick(ctx, ev)
 	default:
-		return fmt.Errorf("unsupported event: %s", ev.EventName)
+		return errors.New("unsupported event")
 	}
 }
 
@@ -114,12 +139,4 @@ func intMust(v map[string]any, key string) int {
 func floatMust(v map[string]any, key string) float64 {
 	n, _ := strconv.ParseFloat(stringField(v, key), 64)
 	return n
-}
-
-func timeMust(v map[string]any, key string) time.Time {
-	t, err := time.Parse(time.RFC3339Nano, stringField(v, key))
-	if err != nil {
-		return time.Now().UTC()
-	}
-	return t.UTC()
 }

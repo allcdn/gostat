@@ -84,11 +84,11 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 		CurrentPassword string `json:"current_password"`
 		NewPassword     string `json:"new_password"`
 	}
-	if err := decodeJSON(r, &body); err != nil || len(body.NewPassword) < 12 {
-		jsonError(w, http.StatusBadRequest, "invalid_password", "新密码至少需要 12 个字符")
+	if err := decodeJSON(r, &body); err != nil || len(body.NewPassword) < 12 || len(body.NewPassword) > 72 {
+		jsonError(w, http.StatusBadRequest, "invalid_password", "新密码的 UTF-8 长度须为 12 至 72 字节")
 		return
 	}
-	if !s.loginLimiter.Allow("password:"+s.clientKey(r), s.LoginRatePerMinute, time.Minute) {
+	if !s.loginLimiter.Allow("password:"+s.rateIdentity(r).Addr.String(), s.LoginRatePerMinute) {
 		w.Header().Set("Retry-After", "60")
 		jsonError(w, http.StatusTooManyRequests, "rate_limited", "密码修改请求过于频繁")
 		return
@@ -99,19 +99,17 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, "invalid_password", "当前密码不正确")
 		return
 	}
-	hash, err = bcrypt.GenerateFromPassword([]byte(body.NewPassword), bcrypt.DefaultCost)
+	newHash, err := bcrypt.GenerateFromPassword([]byte(body.NewPassword), bcrypt.DefaultCost)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "password_error", "密码更新失败")
 		return
 	}
-	if err := s.Store.UpdatePassword(r.Context(), u.ID, hash); err != nil {
+	if err := s.Store.UpdatePassword(r.Context(), u.ID, hash, newHash); err != nil {
 		jsonError(w, http.StatusInternalServerError, "password_error", "密码更新失败")
 		return
 	}
 	s.Store.Audit(r.Context(), u.ID, "user.password.change", "user", u.ID, "")
-	if session, err := r.Cookie("gostat_session"); err == nil {
-		_ = s.Store.DeleteOtherAuthSessions(r.Context(), u.ID, session.Value)
-	}
+	s.expireSessionCookie(w, r)
 	w.WriteHeader(http.StatusNoContent)
 }
 

@@ -5,8 +5,6 @@ import (
 	"net/http/httptest"
 	"testing"
 	"time"
-
-	"gostat/internal/domain"
 )
 
 func TestCSRFRejectsMutatingRequestWithoutToken(t *testing.T) {
@@ -41,14 +39,36 @@ func TestCSRFAcceptsMatchingHeaderAndCookie(t *testing.T) {
 
 func TestRateLimiterWindow(t *testing.T) {
 	limiter := newRateLimiter()
-	if !limiter.Allow("client", 2, time.Minute) {
+	if !limiter.Allow("client", 2) {
 		t.Fatal("first request should pass")
 	}
-	if !limiter.Allow("client", 2, time.Minute) {
+	if !limiter.Allow("client", 2) {
 		t.Fatal("second request should pass")
 	}
-	if limiter.Allow("client", 2, time.Minute) {
+	if limiter.Allow("client", 2) {
 		t.Fatal("third request should be rejected")
+	}
+}
+
+func TestRateLimiterFullPreservesQuotasAndReusesExpiredSlots(t *testing.T) {
+	limiter := newRateLimiter()
+	limiter.capacity = 2
+	now := time.Unix(0, 0)
+	limiter.now = func() time.Time { return now }
+	if !limiter.Allow("a", 2) {
+		t.Fatal("initial request")
+	}
+	now = now.Add(time.Second)
+	if !limiter.Allow("b", 2) || limiter.Allow("c", 2) || !limiter.Allow("a", 2) || limiter.Allow("a", 2) {
+		t.Fatal("full table must deny new keys and preserve live quotas")
+	}
+	now = now.Add(59 * time.Second)
+	if !limiter.Allow("a", 2) || limiter.Allow("c", 2) {
+		t.Fatal("existing key did not start a new window at exact expiry")
+	}
+	now = now.Add(time.Second)
+	if !limiter.Allow("c", 2) || limiter.Allow("b", 2) || !limiter.Allow("a", 2) || limiter.Allow("a", 2) || len(limiter.windows) != 2 {
+		t.Fatal("oldest expired slot should be available without evicting live quotas")
 	}
 }
 
@@ -59,9 +79,7 @@ func TestCollectOriginDoesNotRestrictSiteDomain(t *testing.T) {
 	request.Header.Set("Origin", "https://unrelated.example")
 	request.RemoteAddr = "127.0.0.1:45678"
 	response := httptest.NewRecorder()
-	if !s.collectAllowed(response, request, domain.Site{ID: 1, Domain: "localhost"}) {
-		t.Fatalf("expected any origin to be accepted: %s", response.Body.String())
-	}
+	collectCORS(response, request)
 	if got := response.Header().Get("Access-Control-Allow-Origin"); got != "https://unrelated.example" {
 		t.Fatalf("cors origin = %q", got)
 	}
@@ -74,7 +92,8 @@ func TestCollectAcceptsArbitraryWebsiteDomain(t *testing.T) {
 	request.Header.Set("Origin", "https://customer-other-site.example")
 	request.RemoteAddr = "203.0.113.20:45678"
 	response := httptest.NewRecorder()
-	if !s.collectAllowed(response, request, domain.Site{ID: 99, Domain: "registered-site.example"}) {
-		t.Fatalf("expected arbitrary website origin to be accepted: %s", response.Body.String())
+	collectCORS(response, request)
+	if got := response.Header().Get("Access-Control-Allow-Origin"); got != request.Header.Get("Origin") {
+		t.Fatalf("CORS origin = %q", got)
 	}
 }

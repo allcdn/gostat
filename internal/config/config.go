@@ -4,6 +4,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -11,26 +13,31 @@ import (
 )
 
 type Config struct {
-	Addr                  string
-	BaseURL               string
-	DBDSN                 string
-	RedisAddr             string
-	RedisPassword         string
-	RedisDB               int
-	RuntimeConfigPath     string
-	SessionSecret         string
-	IPHMACSecret          string
-	GeoIPDBPath           string
-	AdminUsername         string
-	AdminPassword         string
-	ShutdownTimeout       time.Duration
-	SecureCookies         bool
-	TrustProxyHeaders     bool
-	CollectRatePerMinute  int
-	LoginRatePerMinute    int
-	MetricsToken          string
-	AdminBootstrapEnabled bool
-	Workers               int
+	Addr                     string
+	BaseURL                  string
+	DBDSN                    string
+	RedisAddr                string
+	RedisPassword            string
+	RedisDB                  int
+	RuntimeConfigPath        string
+	SessionSecret            string
+	IPHMACSecret             string
+	GeoIPDBPath              string
+	AdminUsername            string
+	AdminPassword            string
+	ShutdownTimeout          time.Duration
+	MigrationTimeout         time.Duration
+	SecureCookies            bool
+	TrustProxyHeaders        bool
+	TrustedProxyCIDRs        []netip.Prefix
+	CollectRatePerMinute     int
+	CollectPeerRatePerMinute int
+	LoginRatePerMinute       int
+	QueryRatePerMinute       int
+	ExportRatePerMinute      int
+	MetricsToken             string
+	AdminBootstrapEnabled    bool
+	Workers                  int
 }
 
 func Load() (Config, error) {
@@ -38,14 +45,14 @@ func Load() (Config, error) {
 	cfg := Config{
 		Addr:                  env("GOSTAT_ADDR", ":8080"),
 		BaseURL:               strings.TrimRight(env("GOSTAT_BASE_URL", "http://localhost:8080"), "/"),
-		DBDSN:                 env("GOSTAT_DB_DSN", "gostat:gostat@tcp(127.0.0.1:3306)/gostat?parseTime=true&loc=UTC&charset=utf8mb4"),
+		DBDSN:                 env("GOSTAT_DB_DSN", "gostat:gostat@tcp(127.0.0.1:3306)/gostat?parseTime=true&loc=UTC&charset=utf8mb4&interpolateParams=true"),
 		RedisAddr:             env("GOSTAT_REDIS_ADDR", "127.0.0.1:6379"),
 		RedisPassword:         os.Getenv("GOSTAT_REDIS_PASSWORD"),
 		SessionSecret:         os.Getenv("GOSTAT_SESSION_SECRET"),
 		IPHMACSecret:          os.Getenv("GOSTAT_IP_HMAC_SECRET"),
 		GeoIPDBPath:           env("GOSTAT_GEO_IPDB_PATH", "./data/qqwry.ipdb"),
 		AdminUsername:         env("GOSTAT_ADMIN_USERNAME", "gostat"),
-		AdminPassword:         env("GOSTAT_ADMIN_PASSWORD", "admin123"),
+		AdminPassword:         os.Getenv("GOSTAT_ADMIN_PASSWORD"),
 		ShutdownTimeout:       10 * time.Second,
 		MetricsToken:          os.Getenv("GOSTAT_METRICS_TOKEN"),
 		TrustProxyHeaders:     envBool("GOSTAT_TRUST_PROXY_HEADERS", true),
@@ -53,6 +60,14 @@ func Load() (Config, error) {
 		Workers:               envInt("GOSTAT_WORKERS", 4),
 		RuntimeConfigPath:     runtimeConfigPath,
 	}
+	if cfg.AdminPassword == "" {
+		cfg.AdminPassword = "admin123"
+	}
+	migrationTimeout, err := time.ParseDuration(env("GOSTAT_MIGRATION_TIMEOUT", "30m"))
+	if err != nil || migrationTimeout <= 0 {
+		return Config{}, errors.New("GOSTAT_MIGRATION_TIMEOUT must be a positive duration")
+	}
+	cfg.MigrationTimeout = migrationTimeout
 	redisDB, err := strconv.Atoi(env("GOSTAT_REDIS_DB", "0"))
 	if err != nil {
 		redisDB = -1
@@ -64,11 +79,23 @@ func Load() (Config, error) {
 	if cfg.RedisDB < 0 {
 		return Config{}, errors.New("Redis DB must be a non-negative integer")
 	}
-	cfg.SecureCookies = envBool("GOSTAT_SECURE_COOKIES", strings.HasPrefix(cfg.BaseURL, "https://"))
-	cfg.CollectRatePerMinute = envInt("GOSTAT_COLLECT_RATE_PER_MINUTE", 600)
-	cfg.LoginRatePerMinute = envInt("GOSTAT_LOGIN_RATE_PER_MINUTE", 20)
-	if cfg.CollectRatePerMinute < 1 || cfg.LoginRatePerMinute < 1 {
-		return Config{}, errors.New("rate limits must be positive")
+	cfg.SecureCookies = strings.HasPrefix(cfg.BaseURL, "https://") || envBool("GOSTAT_SECURE_COOKIES", false)
+	for _, rate := range []struct {
+		name     string
+		target   *int
+		fallback int
+	}{
+		{"GOSTAT_COLLECT_RATE_PER_MINUTE", &cfg.CollectRatePerMinute, DefaultCollectRate},
+		{"GOSTAT_COLLECT_PEER_RATE_PER_MINUTE", &cfg.CollectPeerRatePerMinute, DefaultCollectPeerRate},
+		{"GOSTAT_LOGIN_RATE_PER_MINUTE", &cfg.LoginRatePerMinute, DefaultLoginRate},
+		{"GOSTAT_QUERY_RATE_PER_MINUTE", &cfg.QueryRatePerMinute, DefaultQueryRate},
+		{"GOSTAT_EXPORT_RATE_PER_MINUTE", &cfg.ExportRatePerMinute, DefaultExportRate},
+	} {
+		value, err := strconv.Atoi(env(rate.name, strconv.Itoa(rate.fallback)))
+		if err != nil || value < 1 {
+			return Config{}, fmt.Errorf("%s must be a positive integer", rate.name)
+		}
+		*rate.target = value
 	}
 	if cfg.Workers < 1 || cfg.Workers > 64 {
 		return Config{}, errors.New("GOSTAT_WORKERS must be between 1 and 64")
@@ -83,16 +110,55 @@ func Load() (Config, error) {
 	if len(cfg.SessionSecret) < 32 || len(cfg.IPHMACSecret) < 32 {
 		return Config{}, errors.New("session and IP HMAC secrets must be at least 32 characters")
 	}
-	if cfg.AdminBootstrapEnabled && (strings.TrimSpace(cfg.AdminUsername) == "" || cfg.AdminPassword == "") {
-		return Config{}, errors.New("GOSTAT_ADMIN_USERNAME and GOSTAT_ADMIN_PASSWORD are required when admin bootstrap is enabled")
+	cfg.TrustedProxyCIDRs, err = trustedProxyPrefixes()
+	if err != nil {
+		return Config{}, err
 	}
 	if _, _, err := net.SplitHostPort(cfg.Addr); err != nil {
 		return Config{}, fmt.Errorf("invalid GOSTAT_ADDR: %w", err)
 	}
-	if _, err := time.ParseDuration("10s"); err != nil {
-		return Config{}, err
-	}
 	return cfg, nil
+}
+
+const (
+	DefaultCollectRate     = 600
+	DefaultCollectPeerRate = 240_000
+	DefaultLoginRate       = 20
+	DefaultQueryRate       = 240
+	DefaultExportRate      = 12
+)
+
+// ValidateProduction 在服务迁移数据库或创建管理员之前，检查外部可访问源地址和最终生效的设置。
+func (cfg Config) ValidateProduction() error {
+	u, err := url.Parse(cfg.BaseURL)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || strings.EqualFold(u.Hostname(), "stats.example.invalid") ||
+		u.User != nil || (u.Path != "" && u.Path != "/") || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("set GOSTAT_BASE_URL to the public HTTPS origin, e.g. https://stats.your-domain.tld")
+	}
+	db, err := DatabaseAddress(cfg.DBDSN)
+	if err != nil || db.Name == "" || db.User == "" || db.Password == "REPLACE_DB_PASSWORD" {
+		return errors.New("configure the MariaDB connection in GOSTAT_DB_DSN or the saved runtime settings")
+	}
+	if cfg.SessionSecret == cfg.IPHMACSecret {
+		return errors.New("use separate GOSTAT_SESSION_SECRET and GOSTAT_IP_HMAC_SECRET values")
+	}
+	return nil
+}
+
+func trustedProxyPrefixes() ([]netip.Prefix, error) {
+	var prefixes []netip.Prefix
+	raw := strings.TrimSpace(os.Getenv("GOSTAT_TRUSTED_PROXY_CIDRS"))
+	if raw == "" {
+		return nil, nil
+	}
+	for _, text := range strings.Split(raw, ",") {
+		prefix, err := netip.ParsePrefix(strings.TrimSpace(text))
+		if err != nil {
+			return nil, errors.New("invalid CIDR in GOSTAT_TRUSTED_PROXY_CIDRS")
+		}
+		prefixes = append(prefixes, prefix.Masked())
+	}
+	return prefixes, nil
 }
 
 func env(key, fallback string) string {

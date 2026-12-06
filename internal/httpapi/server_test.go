@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -68,6 +69,22 @@ func TestStaticAssetsEmbeddedFromWeb(t *testing.T) {
 			}
 			if got := rec.Header().Get("Content-Type"); !strings.HasPrefix(got, asset.contentType) {
 				t.Fatalf("content type = %q, want prefix %q", got, asset.contentType)
+			}
+			etag := rec.Header().Get("ETag")
+			if etag == "" || rec.Header().Get("Content-Length") != strconv.Itoa(rec.Body.Len()) {
+				t.Fatal("missing cache validator or incorrect body length")
+			}
+			revalidated := httptest.NewRequest(http.MethodGet, asset.path+"?v=test", nil)
+			revalidated.Header.Set("If-None-Match", "W/"+etag)
+			cached := httptest.NewRecorder()
+			handler.ServeHTTP(cached, revalidated)
+			if cached.Code != http.StatusNotModified || cached.Body.Len() != 0 || cached.Header().Get("ETag") != etag {
+				t.Fatalf("revalidated asset returned %d (%d bytes)", cached.Code, cached.Body.Len())
+			}
+			head := httptest.NewRecorder()
+			handler.ServeHTTP(head, httptest.NewRequest(http.MethodHead, asset.path, nil))
+			if head.Code != http.StatusOK || head.Body.Len() != 0 || head.Header().Get("Content-Length") != rec.Header().Get("Content-Length") {
+				t.Fatal("HEAD did not describe the GET representation")
 			}
 		})
 	}

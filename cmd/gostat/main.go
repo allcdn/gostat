@@ -3,11 +3,14 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime"
+	"runtime/debug"
 	"sync"
 	"syscall"
 	"time"
@@ -24,30 +27,49 @@ import (
 )
 
 func main() {
-	if err := run(); err != nil {
+	production := flag.Bool("production", false, "validate production settings before starting")
+	version := flag.Bool("version", false, "print build version and platform")
+	flag.Parse()
+	if flag.NArg() != 0 {
+		flag.Usage()
+		os.Exit(2)
+	}
+	if *version {
+		versionText := "(devel)"
+		if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" {
+			versionText = info.Main.Version
+		}
+		fmt.Printf("gostat %s %s/%s %s\n", versionText, runtime.GOOS, runtime.GOARCH, runtime.Version())
+		return
+	}
+	if err := run(*production); err != nil {
 		slog.Error("gostat stopped", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run() error {
-	cfg, err := config.Load()
+func run(production bool) error {
+	cfg, err := loadConfig(production)
 	if err != nil {
 		return err
 	}
 	rootCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	startupCtx, cancel := context.WithTimeout(rootCtx, 30*time.Second)
-	defer cancel()
-
-	store, err := mariadb.Open(startupCtx, cfg.DBDSN)
+	connectCtx, cancelConnect := context.WithTimeout(rootCtx, 30*time.Second)
+	store, err := mariadb.Open(connectCtx, cfg.DBDSN)
+	cancelConnect()
 	if err != nil {
 		return err
 	}
 	defer store.Close()
-	if err := mariadb.Migrate(startupCtx, store.DB()); err != nil {
+	migrateCtx, cancelMigration := context.WithTimeout(rootCtx, cfg.MigrationTimeout)
+	err = mariadb.Migrate(migrateCtx, store.DB())
+	cancelMigration()
+	if err != nil {
 		return err
 	}
+	startupCtx, cancel := context.WithTimeout(rootCtx, 30*time.Second)
+	defer cancel()
 	if cfg.AdminBootstrapEnabled {
 		if err := store.BootstrapAdmin(startupCtx, cfg.AdminUsername, cfg.AdminPassword, "管理员"); err != nil {
 			return err
@@ -104,7 +126,9 @@ func run() error {
 			Analytics: analytics.NewWithBaseURL(store.DB(), cfg.BaseURL), SessionKey: cfg.SessionSecret,
 			BaseURL:       cfg.BaseURL,
 			SecureCookies: cfg.SecureCookies, TrustProxyHeaders: cfg.TrustProxyHeaders,
+			TrustedProxyCIDRs: cfg.TrustedProxyCIDRs, CollectPeerRatePerMinute: cfg.CollectPeerRatePerMinute,
 			CollectRatePerMinute: cfg.CollectRatePerMinute, LoginRatePerMinute: cfg.LoginRatePerMinute,
+			QueryRatePerMinute: cfg.QueryRatePerMinute, ExportRatePerMinute: cfg.ExportRatePerMinute,
 			MetricsToken: cfg.MetricsToken, Workers: cfg.Workers,
 			RuntimeConfigPath: cfg.RuntimeConfigPath,
 			DBDSN:             cfg.DBDSN, RedisAddr: cfg.RedisAddr, RedisPassword: cfg.RedisPassword, RedisDB: cfg.RedisDB,
@@ -134,4 +158,20 @@ func run() error {
 	}
 	wg.Wait()
 	return nil
+}
+
+func loadConfig(production bool) (config.Config, error) {
+	if err := config.LoadEnvFile(); err != nil {
+		return config.Config{}, fmt.Errorf("load configuration file: %w", err)
+	}
+	cfg, err := config.Load()
+	if err != nil {
+		return config.Config{}, err
+	}
+	if production {
+		if err := cfg.ValidateProduction(); err != nil {
+			return config.Config{}, err
+		}
+	}
+	return cfg, nil
 }

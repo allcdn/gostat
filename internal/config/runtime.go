@@ -133,7 +133,10 @@ func BuildDatabaseDSN(settings DatabaseSettings) (string, error) {
 	cfg := mysql.NewConfig()
 	cfg.ParseTime = true
 	cfg.Loc = time.UTC
-	cfg.Params = map[string]string{"charset": "utf8mb4"}
+	cfg.InterpolateParams = true
+	if err := cfg.Apply(mysql.Charset("utf8mb4", "")); err != nil {
+		return "", err
+	}
 	if settings.options != "" {
 		var err error
 		cfg, err = mysql.ParseDSN(settings.options)

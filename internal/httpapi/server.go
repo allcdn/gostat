@@ -1,22 +1,27 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"mime"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/redis/go-redis/v9"
 	"golang.org/x/crypto/bcrypt"
 
 	"gostat/internal/analytics"
@@ -29,30 +34,36 @@ import (
 )
 
 type Server struct {
-	Store                *mariadb.Store
-	Queue                *redisrepo.Queue
-	Geo                  geo.Resolver
-	GeoUpdater           *geo.Updater
-	Processor            ingest.Processor
-	Analytics            *analytics.Store
-	RuntimeConfigPath    string
-	runtimeSettingsMu    sync.Mutex
-	DBDSN                string
-	RedisAddr            string
-	RedisPassword        string
-	RedisDB              int
-	GeoIPDBPath          string
-	BaseURL              string
-	SessionKey           string
-	SecureCookies        bool
-	TrustProxyHeaders    bool
-	CollectRatePerMinute int
-	LoginRatePerMinute   int
-	MetricsToken         string
-	Workers              int
-	limiter              *rateLimiter
-	loginLimiter         *rateLimiter
-	Dev                  bool
+	Store                    *mariadb.Store
+	Queue                    *redisrepo.Queue
+	Geo                      geo.Resolver
+	GeoUpdater               *geo.Updater
+	Processor                ingest.Processor
+	Analytics                *analytics.Store
+	RuntimeConfigPath        string
+	runtimeSettingsMu        sync.Mutex
+	DBDSN                    string
+	RedisAddr                string
+	RedisPassword            string
+	RedisDB                  int
+	GeoIPDBPath              string
+	BaseURL                  string
+	SessionKey               string
+	SecureCookies            bool
+	TrustProxyHeaders        bool
+	CollectRatePerMinute     int
+	LoginRatePerMinute       int
+	QueryRatePerMinute       int
+	ExportRatePerMinute      int
+	MetricsToken             string
+	Workers                  int
+	limiter                  *rateLimiter
+	collectPeerLimiter       *rateLimiter
+	CollectPeerRatePerMinute int
+	loginLimiter             *rateLimiter
+	adminReadLimiter         *rateLimiter
+	TrustedProxyCIDRs        []netip.Prefix
+	Dev                      bool
 }
 
 type ctxKey string
@@ -77,38 +88,45 @@ func (s *Server) Handler() http.Handler {
 	r.Use(s.recoverer)
 	r.Use(s.securityHeaders)
 	r.Get("/login", s.loginPage)
-	r.Get("/api/health", s.health)
+	r.With(requestDeadline(2*time.Second)).Get("/api/health", s.health)
 	r.Get("/api/ready", s.ready)
 	r.Get("/metrics", s.metrics)
-	r.Post("/api/auth/login", s.login)
-	r.Post("/api/auth/logout", s.logout)
+	r.With(requestDeadline(5*time.Second)).Post("/api/auth/login", s.login)
 	r.Get("/tracker-test", s.trackingTestPage)
 	r.Handle("/api/collect", http.HandlerFunc(s.collect))
 	r.Handle("/assets/*", s.static())
 	r.NotFound(s.notFoundPage)
 	r.Group(func(admin chi.Router) {
+		admin.Use(requestDeadline(20 * time.Second))
 		admin.Use(s.requireUser)
 		admin.Use(s.requireCSRF)
+		admin.Post("/api/auth/logout", s.logout)
 		admin.Get("/", s.dashboardPage)
 		admin.Get("/api/admin/bootstrap", s.bootstrap)
-		admin.Get("/api/admin/v2/overview", s.v2Overview)
-		admin.Get("/api/admin/v2/report/{reportType}", s.v2Report)
-		admin.Get("/api/admin/dashboard", s.dashboardData)
-		admin.Get("/api/admin/global-settings", s.globalSettings)
-		admin.Put("/api/admin/global-settings", s.updateGlobalSettings)
-		admin.Get("/api/admin/runtime-settings", s.runtimeSettings)
-		admin.Post("/api/admin/runtime-settings/test", s.testRuntimeSettings)
-		admin.Put("/api/admin/runtime-settings", s.saveRuntimeSettings)
-		admin.Get("/api/admin/ipdb-updates", s.ipdbUpdateStatus)
-		admin.Put("/api/admin/ipdb-updates", s.saveIPDBSchedule)
-		admin.Post("/api/admin/ipdb-updates", s.startIPDBUpdate)
+		admin.Get("/api/admin/v2/overview", s.limitedRead("query", s.QueryRatePerMinute, s.v2Overview))
+		admin.Get("/api/admin/v2/report/{reportType}", s.limitedRead("query", s.QueryRatePerMinute, s.v2Report))
+		admin.Get("/api/admin/dashboard", func(w http.ResponseWriter, _ *http.Request) {
+			jsonError(w, http.StatusGone, "endpoint_retired", "请使用 /api/admin/v2/ 报表接口")
+		})
+		admin.Group(func(global chi.Router) {
+			global.Use(s.requireDeploymentAdmin)
+			global.Get("/api/admin/global-settings", s.globalSettings)
+			global.Put("/api/admin/global-settings", s.updateGlobalSettings)
+			global.Get("/api/admin/retention-jobs/{jobID}", s.retentionJob)
+			global.Get("/api/admin/runtime-settings", s.runtimeSettings)
+			global.Post("/api/admin/runtime-settings/test", s.testRuntimeSettings)
+			global.Put("/api/admin/runtime-settings", s.saveRuntimeSettings)
+			global.Get("/api/admin/ipdb-updates", s.ipdbUpdateStatus)
+			global.Put("/api/admin/ipdb-updates", s.saveIPDBSchedule)
+			global.Post("/api/admin/ipdb-updates", s.startIPDBUpdate)
+		})
 		admin.Post("/api/admin/sites", s.createSite)
 		admin.Put("/api/admin/sites/{siteID}", s.updateSite)
 		admin.Post("/api/admin/sites/{siteID}/rotate-key", s.rotateSiteKey)
 		admin.Delete("/api/admin/sites/{siteID}", s.deleteSite)
 		admin.Post("/api/admin/password", s.changePassword)
 		admin.Get("/api/admin/audit", s.auditLog)
-		admin.Get("/api/admin/export", s.export)
+		admin.Get("/api/admin/export", s.limitedRead("export", s.ExportRatePerMinute, s.export))
 		for _, item := range analytics.Navigation {
 			if item.Slug != "overview" && item.Slug != "settings" {
 				admin.Get("/"+item.Slug, s.dashboardPage)
@@ -134,28 +152,64 @@ func (s *Server) Handler() http.Handler {
 	return r
 }
 
+func requestDeadline(timeout time.Duration) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			ctx, cancel := context.WithTimeout(r.Context(), timeout)
+			defer cancel()
+			next.ServeHTTP(w, r.WithContext(ctx))
+		})
+	}
+}
+
 func (s *Server) static() http.Handler {
 	return http.StripPrefix("/assets/", serveFiles(webassets.Files))
 }
 
 func serveFiles(fsys fs.FS) http.Handler {
+	type asset struct {
+		data   []byte
+		mime   string
+		etag   string
+		length string
+	}
+	var cache sync.Map // 缓存中只会存入不可变嵌入式文件系统中已存在的文件。
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
 		name := strings.TrimPrefix(r.URL.Path, "/")
 		if name == "" {
 			name = "app.js"
 		}
-		data, err := fs.ReadFile(fsys, name)
-		if err != nil {
-			http.NotFound(w, r)
+		cached, ok := cache.Load(name)
+		if !ok {
+			data, err := fs.ReadFile(fsys, name)
+			if err != nil {
+				http.NotFound(w, r)
+				return
+			}
+			contentType := http.DetectContentType(data)
+			switch {
+			case strings.HasSuffix(name, ".css"):
+				contentType = "text/css; charset=utf-8"
+			case strings.HasSuffix(name, ".js"):
+				contentType = "application/javascript; charset=utf-8"
+			}
+			cached, _ = cache.LoadOrStore(name, &asset{data, contentType, fmt.Sprintf(`"%x"`, sha256.Sum256(data)), strconv.Itoa(len(data))})
+		}
+		a := cached.(*asset)
+		w.Header().Set("Content-Type", a.mime)
+		w.Header().Set("ETag", a.etag)
+		w.Header().Set("Cache-Control", "public, max-age=300")
+		if r.Method == http.MethodGet && r.Header.Get("Range") == "" && r.Header.Get("If-Match") == "" && r.Header.Get("If-None-Match") == "" {
+			w.Header().Set("Content-Length", a.length)
+			_, _ = w.Write(a.data)
 			return
 		}
-		if strings.HasSuffix(name, ".css") {
-			w.Header().Set("Content-Type", "text/css; charset=utf-8")
-		} else if strings.HasSuffix(name, ".js") {
-			w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-		}
-		w.Header().Set("Cache-Control", "public, max-age=300")
-		_, _ = w.Write(data)
+		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(a.data))
 	})
 }
 
@@ -192,6 +246,10 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	if !s.loginAllowed(w, r) {
 		return
 	}
+	if mediaType, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); mediaType != "application/json" {
+		jsonError(w, http.StatusUnsupportedMediaType, "json_required", "登录请求必须使用 JSON")
+		return
+	}
 	var body struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
@@ -201,11 +259,19 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	u, hash, err := s.Store.FindUser(r.Context(), body.Username)
-	if err != nil || bcrypt.CompareHashAndPassword(hash, []byte(body.Password)) != nil {
+	if err != nil && !mariadb.IsNotFound(err) {
+		jsonError(w, http.StatusServiceUnavailable, "authentication_unavailable", "认证服务暂时不可用")
+		return
+	}
+	if err != nil || len(body.Password) > 72 || bcrypt.CompareHashAndPassword(hash, []byte(body.Password)) != nil {
 		jsonError(w, http.StatusUnauthorized, "invalid_credentials", "用户名或密码不正确")
 		return
 	}
-	key, err := s.Store.CreateAuthSession(r.Context(), u.ID)
+	key, err := s.Store.CreateAuthSession(r.Context(), u.ID, hash)
+	if mariadb.IsNotFound(err) {
+		jsonError(w, http.StatusUnauthorized, "invalid_credentials", "用户名或密码不正确")
+		return
+	}
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "session_error", "无法创建会话")
 		return
@@ -217,10 +283,17 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) logout(w http.ResponseWriter, r *http.Request) {
 	if cookie, err := r.Cookie("gostat_session"); err == nil {
-		_ = s.Store.DeleteAuthSession(r.Context(), cookie.Value)
+		if err := s.Store.DeleteAuthSession(r.Context(), cookie.Value); err != nil {
+			jsonError(w, http.StatusServiceUnavailable, "session_error", "退出失败，请重试")
+			return
+		}
 	}
-	http.SetCookie(w, &http.Cookie{Name: "gostat_session", Value: "", Path: "/", MaxAge: -1, HttpOnly: true})
+	s.expireSessionCookie(w, r)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) expireSessionCookie(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{Name: "gostat_session", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: s.SecureCookies || r.TLS != nil})
 }
 
 func (s *Server) requireUser(next http.Handler) http.Handler {
@@ -236,6 +309,10 @@ func (s *Server) requireUser(next http.Handler) http.Handler {
 		}
 		u, err := s.Store.UserBySession(r.Context(), cookie.Value)
 		if err != nil {
+			if !mariadb.IsNotFound(err) {
+				jsonError(w, http.StatusServiceUnavailable, "authentication_unavailable", "认证服务暂时不可用")
+				return
+			}
 			if strings.HasPrefix(r.URL.Path, "/api/") {
 				jsonError(w, http.StatusUnauthorized, "unauthorized", "登录已过期")
 			} else {
@@ -254,8 +331,13 @@ func (s *Server) bootstrap(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, "sites_error", "读取站点失败")
 		return
 	}
+	deploymentAdmin, err := s.Store.IsDeploymentAdmin(r.Context(), u.ID)
+	if err != nil {
+		jsonError(w, http.StatusServiceUnavailable, "authorization_unavailable", "无法读取管理员权限")
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"user": u, "sites": sites, "geo_ready": s.geoStatusReady(),
+		"user": u, "sites": sites, "deployment_admin": deploymentAdmin, "geo_ready": s.geoStatusReady(),
 		"csrf_token": csrfToken(r), "base_url": s.publicBaseURL(r),
 	})
 }
@@ -272,179 +354,87 @@ func (s *Server) publicBaseURL(r *http.Request) string {
 	return scheme + "://" + r.Host
 }
 
-func (s *Server) dashboardData(w http.ResponseWriter, r *http.Request) {
-	u := userFrom(r)
-	siteID, err := intQuery(r, "site_id")
-	if err != nil {
-		jsonError(w, http.StatusBadRequest, "invalid_site", "站点参数无效")
-		return
-	}
-	site, err := s.Store.SiteForUser(r.Context(), u.ID, siteID)
-	if err != nil {
-		jsonError(w, http.StatusForbidden, "forbidden", "无权访问该站点")
-		return
-	}
-	loc, err := time.LoadLocation(site.Timezone)
-	if err != nil {
-		loc = time.UTC
-	}
-	now := time.Now().UTC()
-	rng, err := analytics.ParseRange(r.URL.Query().Get("start"), r.URL.Query().Get("end"), loc, now)
-	if err != nil {
-		jsonError(w, http.StatusBadRequest, "date_range_too_large", err.Error())
-		return
-	}
-	view := r.URL.Query().Get("view")
-	if view == "" {
-		view = "overview"
-	}
-	payload := domain.DashboardPayload{Site: site, Title: view, UpdatedAt: now}
-	payload.Coverage = domain.Coverage{Start: rng.Start, End: rng.End, State: "partial", Accuracy: "estimated"}
-	switch view {
-	case "overview":
-		overview, err := s.Analytics.Overview(r.Context(), site.ID, loc, now)
-		if err != nil {
-			jsonError(w, http.StatusInternalServerError, "overview_error", "读取概览失败")
-			return
-		}
-		payload.Overview = overview
-		payload.Coverage = overview.Coverage
-		payload.Metrics = overviewRowsMetric(overview)
-		payload.Series = overview.Trend
-		payload.Rows = overview.TopReferrers
-	case "online":
-		since := now.Add(-5 * time.Minute)
-		payload.Rows, payload.TotalIP, err = s.Analytics.OnlineSessions(r.Context(), site.ID, since, 30)
-		payload.Metrics = domain.MetricSet{UV: payload.TotalIP, IP: payload.TotalIP, Visits: payload.TotalIP}
-	case "visits", "recent_search":
-		payload.Rows, err = s.Analytics.RecentVisits(r.Context(), site.ID, rng, 100)
-		payload.Metrics, _ = s.Analytics.Metrics(r.Context(), site.ID, rng)
-	case "heat":
-		payload.Rows, payload.TotalIP, err = s.Analytics.Dimension(r.Context(), site.ID, "page", rng, 50)
-		payload.Metrics, _ = s.Analytics.Metrics(r.Context(), site.ID, rng)
-	case "compare":
-		previous := analytics.Range{Start: rng.Start.Add(-rng.End.Sub(rng.Start)), End: rng.Start}
-		payload.Rows, err = s.Analytics.Compare(r.Context(), site.ID, rng, previous)
-		payload.Metrics, _ = s.Analytics.Metrics(r.Context(), site.ID, rng)
-	case "new_visitors":
-		overview, overviewErr := s.Analytics.Overview(r.Context(), site.ID, loc, now)
-		if overviewErr != nil {
-			err = overviewErr
-			break
-		}
-		payload.Rows = []domain.DimensionRow{
-			{Key: "new", Label: "新访客", UV: overview.NewVisitors, IP: overview.NewVisitors},
-			{Key: "old", Label: "老访客", UV: overview.OldVisitors, IP: overview.OldVisitors},
-		}
-		payload.Metrics, _ = s.Analytics.Metrics(r.Context(), site.ID, rng)
-	case "loyalty":
-		payload.Rows, err = s.Analytics.RetentionBuckets(r.Context(), site.ID, rng)
-		payload.Metrics, _ = s.Analytics.Metrics(r.Context(), site.ID, rng)
-	case "activity":
-		payload.Rows, err = s.Analytics.ActivityBuckets(r.Context(), site.ID, rng)
-		payload.Metrics, _ = s.Analytics.Metrics(r.Context(), site.ID, rng)
-	default:
-		payload.Metrics, err = s.Analytics.Metrics(r.Context(), site.ID, rng)
-		if err != nil {
-			jsonError(w, http.StatusInternalServerError, "metrics_error", "读取指标失败")
-			return
-		}
-		payload.Series, _ = s.Analytics.Trend(r.Context(), site.ID, rng, rng.End.Sub(rng.Start) <= 48*time.Hour)
-		dim := analytics.Dimensions[view]
-		if dim != "" {
-			payload.Rows, payload.TotalIP, err = s.Analytics.Dimension(r.Context(), site.ID, dim, rng, 50)
-			if err != nil {
-				jsonError(w, http.StatusInternalServerError, "dimension_error", "读取维度数据失败")
-				return
-			}
-		}
-		if view == "source_rise" || view == "page_rise" {
-			previous := analytics.Range{Start: rng.Start.Add(-rng.End.Sub(rng.Start)), End: rng.Start}
-			prevRows, _, prevErr := s.Analytics.Dimension(r.Context(), site.ID, dim, previous, 100)
-			if prevErr == nil {
-				prev := make(map[string]int64, len(prevRows))
-				for _, item := range prevRows {
-					prev[item.Key] = item.UV
-				}
-				for i := range payload.Rows {
-					payload.Rows[i].Prev = prev[payload.Rows[i].Key]
-					payload.Rows[i].Delta = payload.Rows[i].UV - payload.Rows[i].Prev
-					payload.Rows[i].ChangePct = analytics.ChangePercent(payload.Rows[i].UV, payload.Rows[i].Prev)
-				}
-			}
-		}
-	}
-	if err != nil {
-		jsonError(w, http.StatusInternalServerError, "dashboard_error", "读取分析数据失败")
-		return
-	}
-	writeJSON(w, http.StatusOK, payload)
-}
-
-func overviewRowsMetric(o domain.Overview) domain.MetricSet {
-	if len(o.Rows) == 0 {
-		return domain.MetricSet{}
-	}
-	return o.Rows[0].MetricSet
-}
-
 func (s *Server) globalSettings(w http.ResponseWriter, r *http.Request) {
-	settings, err := s.Store.GlobalSettings(r.Context())
+	settings, version, err := s.Store.GlobalSettingsWithVersion(r.Context())
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "settings_error", "读取全局设置失败")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"retention": settings,
+		"retention":      settings,
+		"config_version": version,
 		"runtime": map[string]any{
-			"base_url":                s.BaseURL,
-			"workers":                 s.Workers,
-			"trust_proxy_headers":     s.TrustProxyHeaders,
-			"collect_rate_per_minute": s.CollectRatePerMinute,
-			"login_rate_per_minute":   s.LoginRatePerMinute,
-			"metrics_enabled":         s.MetricsToken != "",
-			"secure_cookies":          s.SecureCookies,
-			"geo_ready":               s.geoStatusReady(),
-			"runtime_config_path":     s.RuntimeConfigPath,
-			"geo_ipdb_path":           s.GeoIPDBPath,
+			"base_url":                     s.BaseURL,
+			"workers":                      s.Workers,
+			"trust_proxy_headers":          s.TrustProxyHeaders && len(s.TrustedProxyCIDRs) > 0,
+			"collect_rate_per_minute":      s.CollectRatePerMinute,
+			"collect_peer_rate_per_minute": s.CollectPeerRatePerMinute,
+			"login_rate_per_minute":        s.LoginRatePerMinute,
+			"query_rate_per_minute":        s.QueryRatePerMinute,
+			"export_rate_per_minute":       s.ExportRatePerMinute,
+			"metrics_enabled":              s.MetricsToken != "",
+			"secure_cookies":               s.SecureCookies,
+			"geo_ready":                    s.geoStatusReady(),
+			"runtime_config_path":          s.RuntimeConfigPath,
+			"geo_ipdb_path":                s.GeoIPDBPath,
 		},
 	})
 }
 
 func (s *Server) updateGlobalSettings(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		RawEventRetentionDays  int `json:"raw_event_retention_days"`
-		DetailRetentionDays    int `json:"detail_retention_days"`
-		AggregateRetentionDays int `json:"aggregate_retention_days"`
-		IPFactRetentionDays    int `json:"ip_fact_retention_days"`
-		VisitorRetentionDays   int `json:"visitor_retention_days"`
+		RawEventRetentionDays  *int `json:"raw_event_retention_days"`
+		DetailRetentionDays    *int `json:"detail_retention_days"`
+		AggregateRetentionDays *int `json:"aggregate_retention_days"`
+		IPFactRetentionDays    *int `json:"ip_fact_retention_days"`
+		VisitorRetentionDays   *int `json:"visitor_retention_days"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		jsonError(w, http.StatusBadRequest, "invalid_request", "请求格式无效")
 		return
 	}
+	if body.RawEventRetentionDays == nil || body.DetailRetentionDays == nil || body.AggregateRetentionDays == nil ||
+		body.IPFactRetentionDays == nil || body.VisitorRetentionDays == nil {
+		jsonError(w, http.StatusBadRequest, "invalid_retention", "必须提供全部五项数据保存周期")
+		return
+	}
 	settings := domain.GlobalSettings{
-		RawEventRetentionDays:  body.RawEventRetentionDays,
-		DetailRetentionDays:    body.DetailRetentionDays,
-		AggregateRetentionDays: body.AggregateRetentionDays,
-		IPFactRetentionDays:    body.IPFactRetentionDays,
-		VisitorRetentionDays:   body.VisitorRetentionDays,
+		RawEventRetentionDays:  *body.RawEventRetentionDays,
+		DetailRetentionDays:    *body.DetailRetentionDays,
+		AggregateRetentionDays: *body.AggregateRetentionDays,
+		IPFactRetentionDays:    *body.IPFactRetentionDays,
+		VisitorRetentionDays:   *body.VisitorRetentionDays,
 	}
 	if err := validateGlobalSettings(settings); err != nil {
 		jsonError(w, http.StatusBadRequest, "invalid_retention", err.Error())
 		return
 	}
-	if err := s.Store.UpdateGlobalSettings(r.Context(), settings); err != nil {
+	job, err := s.Store.ScheduleGlobalSettings(r.Context(), settings)
+	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "settings_error", "更新全局设置失败")
 		return
 	}
-	s.Store.Audit(r.Context(), userFrom(r).ID, "global.retention.update", "global", 0, globalSettingsAuditMetadata(settings))
-	current, err := s.Store.GlobalSettings(r.Context())
-	if err != nil {
-		jsonError(w, http.StatusInternalServerError, "settings_error", "读取全局设置失败")
+	settings.UpdatedAt = job.ScheduledAt
+	s.Store.Audit(r.Context(), userFrom(r).ID, "global.retention.update", "retention_job", job.ID, globalSettingsAuditMetadata(settings))
+	writeJSON(w, http.StatusOK, map[string]any{"retention": settings, "config_version": job.ID, "job_id": job.ID})
+}
+
+func (s *Server) retentionJob(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(chi.URLParam(r, "jobID"), 10, 64)
+	if err != nil || id <= 0 {
+		jsonError(w, http.StatusBadRequest, "invalid_job", "任务编号无效")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"retention": current})
+	job, err := s.Store.RetentionJob(r.Context(), id)
+	if mariadb.IsNotFound(err) {
+		jsonError(w, http.StatusNotFound, "job_not_found", "清理任务不存在")
+		return
+	}
+	if err != nil {
+		jsonError(w, http.StatusInternalServerError, "job_error", "读取清理任务失败")
+		return
+	}
+	writeJSON(w, http.StatusOK, job)
 }
 
 func validateGlobalSettings(settings domain.GlobalSettings) error {
@@ -459,6 +449,9 @@ func validateGlobalSettings(settings domain.GlobalSettings) error {
 	}
 	if settings.AggregateRetentionDays < 0 || settings.AggregateRetentionDays > 3650 {
 		return fmt.Errorf("聚合数据保存周期必须在 0 至 3650 天之间")
+	}
+	if settings.AggregateRetentionDays > 0 && settings.AggregateRetentionDays < settings.DetailRetentionDays {
+		return fmt.Errorf("有限的聚合数据保存周期不能短于会话明细周期")
 	}
 	if settings.VisitorRetentionDays < 0 || settings.VisitorRetentionDays > 3650 {
 		return fmt.Errorf("访客首次事实保存周期必须在 0 至 3650 天之间")
@@ -549,29 +542,70 @@ func (s *Server) export(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	loc, err := time.LoadLocation(site.Timezone)
+	filter, _, err := s.v2Filter(r, site)
 	if err != nil {
-		loc = time.UTC
-	}
-	rng, err := analytics.ParseRange(r.URL.Query().Get("start"), r.URL.Query().Get("end"), loc, time.Now())
-	if err != nil {
-		jsonError(w, http.StatusBadRequest, "invalid_range", "日期范围无效")
+		reportError(w, err)
 		return
 	}
-	metrics, err := s.Analytics.Metrics(r.Context(), site.ID, rng)
+	rng, err := exportRange(filter)
 	if err != nil {
+		reportError(w, err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	defer cancel()
+	metrics, err := s.Analytics.ReportSummary(ctx, filter)
+	if err != nil {
+		reportError(w, err)
+		return
+	}
+	if metrics.Coverage == nil {
 		jsonError(w, http.StatusInternalServerError, "export_error", "导出失败")
 		return
 	}
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="gostat-report.csv"`)
 	csvWriter := csv.NewWriter(w)
+	counts := []string{strconv.FormatInt(metrics.PV, 10), strconv.FormatInt(metrics.UV, 10), strconv.FormatInt(metrics.IP, 10), strconv.FormatInt(metrics.Visits, 10)}
+	if metrics.Coverage.Accuracy == "unavailable" {
+		counts = []string{"", "", "", ""}
+	}
 	_ = csvWriter.WriteAll([][]string{
-		{"site", "start", "end", "pv", "uv", "ip", "visits"},
-		{site.Name, rng.Start.Format(time.RFC3339), rng.End.Format(time.RFC3339),
-			strconv.FormatInt(metrics.PV, 10), strconv.FormatInt(metrics.UV, 10),
-			strconv.FormatInt(metrics.IP, 10), strconv.FormatInt(metrics.Visits, 10)},
+		{"site", "start", "end", "pv", "uv", "ip", "visits", "coverage_start", "coverage_end", "coverage_state", "accuracy_status"},
+		{csvSiteName(site.Name), rng.Start.Format(time.RFC3339), rng.End.Format(time.RFC3339),
+			counts[0], counts[1], counts[2], counts[3],
+			metrics.Coverage.Start.Format(time.RFC3339), metrics.Coverage.End.Format(time.RFC3339),
+			metrics.Coverage.State, metrics.Coverage.Accuracy},
 	})
+}
+
+func exportRange(filter analytics.Filter) (analytics.Range, error) {
+	loc, err := time.LoadLocation(filter.Timezone)
+	if err != nil {
+		return analytics.Range{}, analytics.ErrInvalidDateRange
+	}
+	start, err := time.ParseInLocation("2006-01-02", filter.Start, loc)
+	if err != nil {
+		return analytics.Range{}, analytics.ErrInvalidDateRange
+	}
+	end, err := time.ParseInLocation("2006-01-02", filter.End, loc)
+	if err != nil || end.Before(start) {
+		return analytics.Range{}, analytics.ErrInvalidDateRange
+	}
+	end = end.AddDate(0, 0, 1)
+	if end.After(start.AddDate(0, 0, analytics.MaxReportDays)) {
+		return analytics.Range{}, analytics.ErrDateRangeTooLong
+	}
+	return analytics.Range{Start: start, End: end}, nil
+}
+
+func csvSiteName(name string) string {
+	trimmed := strings.TrimLeftFunc(name, func(r rune) bool { return unicode.IsSpace(r) || r == '\uFEFF' })
+	if strings.ContainsAny(name[:len(name)-len(trimmed)], "\r\n\t") ||
+		strings.IndexAny(trimmed, "=+-@＝＋－＠") == 0 {
+		return "'" + name
+	}
+	return name
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
@@ -588,12 +622,24 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) collect(w http.ResponseWriter, r *http.Request) {
+	s.collectEvent(w, r, s.Store.SiteByPublicKey, s.Queue.Publish)
+}
+
+func (s *Server) collectEvent(w http.ResponseWriter, r *http.Request, lookup func(context.Context, string) (domain.Site, error), publish func(context.Context, map[string]any) (string, error)) {
+	collectCORS(w, r)
 	if r.Method == http.MethodOptions {
-		s.collectAllowed(w, r, domain.Site{})
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	if r.Method != http.MethodPost {
 		jsonError(w, http.StatusMethodNotAllowed, "method_not_allowed", "仅支持 POST")
+		return
+	}
+	identity := s.rateIdentity(r)
+	clientKey := identity.Addr.String()
+	// 即使调用方轮换站点密钥，外层限制仍会约束 SQL 工作量。
+	if !s.collectPeerLimiter.Allow(clientKey, s.CollectPeerRatePerMinute) {
+		collectRateLimited(w)
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
@@ -602,18 +648,45 @@ func (s *Server) collect(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, "invalid_event", "事件格式无效")
 		return
 	}
-	site, err := s.Store.SiteByPublicKey(r.Context(), r.Header.Get("X-Site-Key"))
-	if err != nil {
-		// The tracker also passes the public site key in the JSON body.
-		site, err = s.Store.SiteByPublicKey(r.Context(), ev.SiteKey)
+	key := ev.SiteKey
+	if header := r.Header.Get("X-Site-Key"); header != "" {
+		if key != "" && !strings.EqualFold(key, header) {
+			jsonError(w, http.StatusBadRequest, "conflicting_site_key", "站点标识不一致")
+			return
+		}
+		key = header
 	}
-	if !s.collectAllowed(w, r, site) {
+	if len(key) != 32 {
+		jsonError(w, http.StatusBadRequest, "invalid_site_key", "站点标识无效")
 		return
 	}
-	if err != nil {
-		jsonError(w, http.StatusNotFound, "site_not_found", "站点不存在")
+	if _, err := hex.DecodeString(key); err != nil {
+		jsonError(w, http.StatusBadRequest, "invalid_site_key", "站点标识无效")
 		return
 	}
+	key = strings.ToLower(key)
+	if ev.EventName != "page_view" && ev.EventName != "page_leave" {
+		jsonError(w, http.StatusBadRequest, "invalid_event", "不支持的事件类型")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	site, err := lookup(ctx, key)
+	if err != nil {
+		if mariadb.IsNotFound(err) {
+			jsonError(w, http.StatusNotFound, "site_not_found", "站点不存在")
+		} else {
+			w.Header().Set("Retry-After", "5")
+			jsonError(w, http.StatusServiceUnavailable, "site_lookup_unavailable", "站点配置暂时不可用")
+		}
+		return
+	}
+	// 只有已注册站点才能占用站点级限流器的槽位。
+	if !s.limiter.Allow(key+":"+clientKey, s.collectSiteLimit(identity)) {
+		collectRateLimited(w)
+		return
+	}
+	// 即使请求经过未列入清单的代理，归因方式仍遵循采集协议。
 	client := ingest.ResolveClientIP(r)
 	ev.IP = client.Addr.String()
 	ev.IPSource = client.Source
@@ -628,11 +701,17 @@ func (s *Server) collect(w http.ResponseWriter, r *http.Request) {
 		info := s.Geo.Lookup(client.Addr)
 		ev.GeoCountry, ev.GeoRegion, ev.GeoCity, ev.GeoDistrict, ev.GeoISP, ev.GeoStatus = info.Country, info.Region, info.City, info.District, info.ISP, info.Status
 	}
-	if _, err := s.Queue.Publish(r.Context(), ev.IngestMessage()); err != nil {
+	if _, err := publish(ctx, ev.IngestMessage()); err != nil {
+		w.Header().Set("Retry-After", "5")
 		jsonError(w, http.StatusServiceUnavailable, "queue_unavailable", "采集队列暂时不可用")
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func collectRateLimited(w http.ResponseWriter) {
+	w.Header().Set("Retry-After", "60")
+	jsonError(w, http.StatusTooManyRequests, "rate_limited", "采集请求过于频繁")
 }
 
 func (s *Server) recoverer(next http.Handler) http.Handler {
@@ -648,6 +727,10 @@ func (s *Server) recoverer(next http.Handler) http.Handler {
 
 func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/admin/") || strings.HasPrefix(r.URL.Path, "/api/auth/") {
+			w.Header().Set("Cache-Control", "no-store")
+			r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
+		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
@@ -674,7 +757,13 @@ func intQuery(r *http.Request, key string) (int64, error) {
 func decodeJSON(r *http.Request, out any) error {
 	dec := json.NewDecoder(r.Body)
 	dec.DisallowUnknownFields()
-	return dec.Decode(out)
+	if err := dec.Decode(out); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return errors.New("expected one JSON value")
+	}
+	return nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
@@ -686,6 +775,3 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 func jsonError(w http.ResponseWriter, status int, code, message string) {
 	writeJSON(w, status, map[string]string{"error": code, "message": message, "request_id": ""})
 }
-
-var _ = errors.Is
-var _ = redis.Nil

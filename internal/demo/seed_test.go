@@ -50,7 +50,7 @@ func TestDemoDataIsDeterministicAndBounded(t *testing.T) {
 	now := time.Date(2026, 12, 1, 10, 30, 0, 0, time.UTC)
 	makeSeeder := func() *seeder {
 		return &seeder{
-			siteID: 42, host: "demo.gostat.local", timezone: "Asia/Shanghai",
+			siteID: 42, host: "demo.gostat.local",
 			random: seedRandom(42),
 		}
 	}
@@ -83,8 +83,8 @@ func TestDemoDataIsDeterministicAndBounded(t *testing.T) {
 
 func TestRobotSessionPlanIsIsolatedFromRealProfiles(t *testing.T) {
 	seeder := &seeder{
-		siteID: 7, host: "demo.gostat.local", timezone: "Asia/Shanghai",
-		random: seedRandom(7), dimension: make(map[dimensionKey]int),
+		siteID: 7, host: "demo.gostat.local",
+		random: seedRandom(7),
 	}
 	at := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
 	plan := seeder.robotSessionPlan(at, 0, 0)
@@ -100,8 +100,8 @@ func TestGenerateAllModesProduceBoundedLocalDays(t *testing.T) {
 	now := time.Date(2026, 12, 1, 2, 30, 0, 0, time.UTC)
 	for _, include := range []bool{true, false} {
 		seeder := &seeder{
-			siteID: 7, host: "demo.gostat.local", timezone: "Asia/Shanghai",
-			now: now, random: seedRandom(7), dimension: make(map[dimensionKey]int),
+			siteID: 7, host: "demo.gostat.local",
+			now: now, random: seedRandom(7),
 		}
 		if err := seeder.visitorsForRange(3); err != nil {
 			t.Fatal(err)
@@ -114,7 +114,7 @@ func TestGenerateAllModesProduceBoundedLocalDays(t *testing.T) {
 				if len(plan) == 0 {
 					continue
 				}
-				if siteDay(plan[0].at, seeder.timezone) != siteDay(dayAt, seeder.timezone) {
+				if siteDay(plan[0].at, "Asia/Shanghai") != siteDay(dayAt, "Asia/Shanghai") {
 					t.Fatalf("include=%v day=%d plan escaped local day: %s", include, day, plan[0].at)
 				}
 			}
@@ -186,7 +186,7 @@ func TestDayStartPreservesSiteLocalMidnight(t *testing.T) {
 }
 
 func TestSiteHourKeepsLocalMidnightForDatabaseBuckets(t *testing.T) {
-	got := siteHour(time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC), "Asia/Shanghai")
+	got := utcHourStart(dayStart(time.Date(2026, 12, 1, 10, 30, 0, 0, time.UTC), "Asia/Shanghai"))
 	want := time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC)
 	if !got.Equal(want) {
 		t.Fatalf("siteHour = %s, want %s", got, want)

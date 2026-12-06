@@ -194,7 +194,11 @@ func TestIPRetentionClearsAddressAndDimension(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	source := string(body)
+	scrub, err := os.ReadFile("sketch.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(body) + string(scrub)
 	for _, want := range []string{
 		"SET ip_address=''",
 		"DELETE FROM ip_dimensions",
@@ -211,7 +215,7 @@ func TestRobotPageLeaveDoesNotUpdateRealAggregates(t *testing.T) {
 		t.Fatal(err)
 	}
 	source := string(body)
-	if !strings.Contains(source, "p.is_robot=0`, durationMS, siteID, pageViewID") {
+	if !strings.Contains(source, "p.left_at,p.is_robot") || !strings.Contains(source, "if !robot {") {
 		t.Fatal("page leave aggregation must exclude robot page views")
 	}
 }

@@ -69,6 +69,14 @@ func TestBuildDatabaseAndRedisAddress(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !strings.Contains(dsn, "interpolateParams=true") || !strings.Contains(dsn, "charset=utf8mb4") {
+		t.Fatal("missing UTF-8 driver defaults")
+	}
+	legacy := database
+	legacy.options = "gostat@tcp(db:3306)/gostat?parseTime=true&charset=utf8mb4&interpolateParams=false"
+	if saved, err := BuildDatabaseDSN(legacy); err != nil || strings.Contains(saved, "interpolateParams=true") {
+		t.Fatal("editing a legacy connection changed its parameter mode", err)
+	}
 	if database.Host != "127.0.0.1" || database.Port != 13306 || database.Password != "secret" {
 		t.Fatalf("database = %+v", database)
 	}

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -25,7 +26,7 @@ func (s *Server) v2Overview(w http.ResponseWriter, r *http.Request) {
 	store := analytics.NewReportStoreWithBaseURL(s.Store.DB(), s.publicBaseURL(r))
 	report, err := store.Overview(r.Context(), filter)
 	if err != nil {
-		jsonError(w, http.StatusInternalServerError, "report_error", err.Error())
+		reportError(w, err)
 		return
 	}
 	report.URLBase = s.publicBaseURL(r)
@@ -41,19 +42,53 @@ func (s *Server) v2Report(w http.ResponseWriter, r *http.Request) {
 	if reportType == "" {
 		reportType = strings.TrimPrefix(r.URL.Path, "/api/admin/v2/report/")
 	}
+	reportType, err = analytics.ParseReportType(reportType)
+	if err != nil {
+		jsonError(w, http.StatusNotFound, "unknown_report", "报表不存在")
+		return
+	}
 	filter, _, err := s.v2Filter(r, site)
 	if err != nil {
 		jsonError(w, http.StatusBadRequest, "invalid_filter", err.Error())
 		return
 	}
+	if reportType == analytics.ReportRealtime {
+		// 实时窗口始终以服务器时钟为准，即使跨越本地午夜也不例外。
+		filter.Start, filter.End = "", ""
+	}
 	store := analytics.NewReportStoreWithBaseURL(s.Store.DB(), s.publicBaseURL(r))
 	report, err := store.Report(r.Context(), reportType, filter)
 	if err != nil {
-		jsonError(w, http.StatusBadRequest, "report_error", err.Error())
+		reportError(w, err)
 		return
+	}
+	if report.Type == analytics.ReportVisits {
+		for i := range report.Rows {
+			report.Rows[i].IPDisplay = ""
+		}
+		// 报表列切片可能被并发请求共享。
+		columns := make([]analytics.Column, 0, len(report.Columns))
+		for _, c := range report.Columns {
+			if c.Key != "ip_display" {
+				columns = append(columns, c)
+			}
+		}
+		report.Columns = columns
 	}
 	report.URLBase = s.publicBaseURL(r)
 	writeJSON(w, http.StatusOK, report)
+}
+
+func reportError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, analytics.ErrDateRangeTooLong):
+		jsonError(w, http.StatusBadRequest, "date_range_too_large", "日期范围过大")
+	case errors.Is(err, analytics.ErrInvalidDateRange), errors.Is(err, analytics.ErrInvalidSort),
+		errors.Is(err, analytics.ErrPageOutOfRange), errors.Is(err, analytics.ErrInvalidFilter):
+		jsonError(w, http.StatusBadRequest, "invalid_filter", "报表筛选条件无效")
+	default:
+		jsonError(w, http.StatusInternalServerError, "report_error", "读取报表失败")
+	}
 }
 
 func (s *Server) v2Filter(r *http.Request, site domain.Site) (analytics.Filter, string, error) {
@@ -64,7 +99,10 @@ func (s *Server) v2Filter(r *http.Request, site domain.Site) (analytics.Filter, 
 	now := time.Now().UTC()
 	start := r.URL.Query().Get("start")
 	end := r.URL.Query().Get("end")
-	if start == "" || end == "" {
+	if (start == "") != (end == "") {
+		return analytics.Filter{}, "", analytics.ErrInvalidDateRange
+	}
+	if start == "" {
 		localNow := now.In(loc)
 		today := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, loc)
 		start = today.AddDate(0, 0, -6).Format("2006-01-02")

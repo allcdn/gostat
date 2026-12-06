@@ -81,7 +81,7 @@ func loadIPDB(path string) (loaded *loadedIPDB, err error) {
 	if _, err := io.ReadFull(file, data); err != nil {
 		return nil, err
 	}
-	// The IPDB reader can panic when a damaged file contains out-of-range offsets.
+	// IPDB 读取器遇到损坏文件中的越界偏移量时可能发生 panic。
 	defer func() {
 		if recover() != nil {
 			loaded, err = nil, errors.New("invalid IPDB structure")

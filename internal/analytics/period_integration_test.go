@@ -1,0 +1,555 @@
+//go:build integration
+
+package analytics
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"gostat/internal/repository/mariadb"
+)
+
+func TestReportIdentityPeriods(t *testing.T) {
+	dsn := os.Getenv("GOSTAT_TEST_DB_DSN")
+	if dsn == "" {
+		t.Skip("GOSTAT_TEST_DB_DSN is not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	repo, err := mariadb.Open(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { repo.Close() })
+	db := repo.DB()
+	if err := mariadb.Migrate(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := func(query string, args ...any) sql.Result {
+		t.Helper()
+		result, err := db.ExecContext(ctx, query, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	site := func() int64 {
+		t.Helper()
+		id, err := exec(`INSERT INTO sites(name,domain,timezone,public_key,created_at,updated_at)
+			VALUES('analytics-test','test.invalid',?,REPLACE(UUID(),'-',''),UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))`, loc.String()).LastInsertId()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			for _, table := range []string{"daily_metrics", "hourly_metrics", "dimension_daily", "metric_identity_days", "metric_identity_hours", "dimension_identity_days", "visitor_first_seen", "page_views", "sessions", "ip_dimensions", "ip_sketches"} {
+				if _, err := db.Exec("DELETE FROM "+table+" WHERE site_id=?", id); err != nil {
+					t.Error(err)
+				}
+			}
+			if _, err := db.Exec("DELETE FROM sites WHERE id=?", id); err != nil {
+				t.Error(err)
+			}
+		})
+		return id
+	}
+	id, other := site(), site()
+	store := NewWithBaseURL(db, "https://test.invalid")
+	applied, err := store.identityCutover(ctx)
+	if err != nil || !applied.Valid {
+		t.Fatalf("cutover %v: %v", applied, err)
+	}
+	day := dateAt(applied.Time, loc).AddDate(0, 0, 2)
+	n := 0
+	hit := func(siteID int64, at time.Time, visitor, ip, device, source, session string, robot bool) {
+		t.Helper()
+		n++
+		key := fmt.Sprintf("%064x", n)
+		if session == "" {
+			session = key
+		}
+		err := repo.ApplyPageView(ctx, mariadb.IngestEvent{SiteID: siteID, Timezone: at.Location().String(), Time: at.UTC(), EventID: key, PageViewID: key,
+			SessionKey: session, VisitorKey: visitor, IPHash: ip, IPAddress: "192.0.2.1", IPVersion: 4, Device: device, URL: "https://test.invalid/p",
+			Path: "https://test.invalid/p", Host: "test.invalid", SourceType: source, IsRobot: robot})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	view := func(at time.Time, visitor, ip, device string, robot bool) {
+		hit(id, at, visitor, ip, device, "direct", "", robot)
+	}
+	firstSeen := func(siteID int64, key string, at time.Time) {
+		exec("INSERT INTO visitor_first_seen(site_id,visitor_key,first_valid_at,first_bucket) VALUES(?,?,?,?)", siteID, key, at.UTC(), at.Format(dateLayout))
+	}
+	firstSeen(id, "b", day.AddDate(0, 0, -8))
+	firstSeen(id, "inactive", day.AddDate(0, 0, -8))
+	firstSeen(other, "d", day.AddDate(0, 0, -8))
+	view(day.Add(65*time.Second), "a", "x", "mobile", false)
+	view(day.Add(85*time.Second), "a", "x", "mobile", false)
+	view(day.Add(time.Hour+time.Minute), "a", "x", "mobile", false)
+	view(day.Add(time.Hour+2*time.Minute), "b", "y", "desktop", false)
+	view(day.Add(time.Hour+15*time.Minute), "c", "z", "desktop", false)
+	view(day.Add(3*time.Minute), "bot", "bot", "mobile", true)
+	next := day.AddDate(0, 0, 1)
+	view(next.Add(time.Minute), "c", "z", "desktop", false)
+	view(next.Add(2*time.Minute), "d", "w", "mobile", false)
+	filter := Filter{SiteID: id, Timezone: loc.String(), Start: day.Format(dateLayout), End: next.Format(dateLayout), Now: next.Add(time.Hour + 15*time.Minute), Granularity: "week"}
+	run := func(t *testing.T, kind string, f Filter) Report {
+		t.Helper()
+		report, err := store.V2Report(ctx, kind, f)
+		if err != nil {
+			t.Fatalf("%s: %v", kind, err)
+		}
+		return report
+	}
+	check := func(t *testing.T, s Summary, pv, uv, ip, visits int64) {
+		t.Helper()
+		if s.PV != pv || s.UV != uv || s.IP != ip || s.Visits != visits {
+			t.Errorf("got %+v, want PV/UV/IP/visits %d/%d/%d/%d", s, pv, uv, ip, visits)
+		}
+	}
+	t.Run("period and series", func(t *testing.T) {
+		for _, grain := range []string{"week", "month"} {
+			f := filter
+			f.Granularity = grain
+			r := run(t, ReportVisitor, f)
+			check(t, r.Summary, 7, 4, 4, 7)
+			if r.Coverage.State != "complete" || r.Coverage.Accuracy != "exact" || !r.Coverage.Start.Equal(day) || !r.Coverage.End.Equal(next.AddDate(0, 0, 1)) ||
+				r.Rows[0].UV != 3 || r.Rows[1].UV != 1 || len(r.Series) != 1 || r.Series[0].UV != 4 || r.Series[0].IP != 4 || r.Series[0].NewVisitors != 3 || r.Series[0].OldVisitors != 1 {
+				t.Fatalf("%s report %+v", grain, r)
+			}
+		}
+		f := filter
+		f.Granularity, f.Compare = "day", "previous"
+		r := run(t, ReportTrend, f)
+		if len(r.Series) != 2 || r.Series[0].UV != 3 || r.Series[1].UV != 2 || r.Summary.ComparePV != 0 || r.Summary.CompareCoverage == nil {
+			t.Fatal(r)
+		}
+	})
+	t.Run("dimension rank and filter", func(t *testing.T) {
+		f := filter
+		f.Sort = "uv"
+		r := run(t, ReportDevice, f)
+		if len(r.Rows) != 2 || r.Rows[0].Key != "desktop" || r.Rows[0].UV != 2 || r.Rows[0].IP != 2 || r.Rows[1].Key != "mobile" || r.Rows[1].UV != 2 {
+			t.Fatal(r.Rows)
+		}
+		f.Device = "mobile"
+		r = run(t, ReportTrend, f)
+		check(t, r.Summary, 4, 2, 2, 4)
+		if len(r.Series) != 1 || r.Series[0].UV != 2 || r.Series[0].PV != 4 {
+			t.Fatal(r.Series)
+		}
+	})
+	t.Run("overview cutoff and realtime", func(t *testing.T) {
+		r := run(t, ReportOverview, filter)
+		check(t, r.Overview.YesterdayAtNow, 4, 2, 2, 4)
+		if !r.Overview.YesterdayEnd.Equal(day.Add(time.Hour + 15*time.Minute)) {
+			t.Fatal(r.Overview.YesterdayEnd)
+		}
+		f := filter
+		f.Now = next.Add(2 * time.Minute)
+		check(t, run(t, ReportOverview, f).Overview.YesterdayAtNow, 2, 1, 1, 2)
+		f.Now, f.Window = day.Add(2*time.Minute), 1
+		live := run(t, ReportRealtime, f)
+		check(t, live.Summary, 2, 1, 1, 2)
+		if len(live.Series) != 1 || live.Series[0].PV != 2 || live.Series[0].Visits != 2 {
+			t.Fatal(live.Series)
+		}
+	})
+	t.Run("hourly cohorts and fractional UTC boundaries", func(t *testing.T) {
+		f := filter
+		f.End, f.Granularity = f.Start, "hour"
+		r := run(t, ReportTrend, f)
+		if len(r.Series) != 2 || r.Series[0].NewVisitors != 1 || r.Series[0].OldVisitors != 0 ||
+			r.Series[1].NewVisitors != 1 || r.Series[1].OldVisitors != 2 || r.Series[1].Coverage.Accuracy != "exact" {
+			t.Fatal(r.Series)
+		}
+		ktm, err := time.LoadLocation("Asia/Kathmandu")
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.SiteID, f.Timezone = site(), ktm.String()
+		exec("UPDATE sites SET timezone=? WHERE id=?", f.Timezone, f.SiteID)
+		start := civilDate(day, ktm)
+		end := start.AddDate(0, 0, 1)
+		for _, at := range []time.Time{start.Add(-time.Minute), start.Add(5 * time.Minute), start.Add(50 * time.Minute), end.Add(-time.Minute), end.Add(time.Minute)} {
+			hit(f.SiteID, at, "same", "same", "mobile", "direct", "", false)
+		}
+		r = run(t, ReportTrend, f)
+		check(t, r.Summary, 3, 1, 1, 3)
+		if len(r.Unavailable) != 0 || len(r.Series) != 3 || !r.Series[0].Start.Equal(start) || !r.Series[2].End.Equal(end) {
+			t.Fatal(r)
+		}
+		for _, p := range r.Series {
+			if p.PV != 1 || p.IP != 1 || p.OldVisitors != 1 || p.Coverage.Accuracy != "exact" {
+				t.Fatal(p)
+			}
+		}
+	})
+	t.Run("legacy metrics and overview", func(t *testing.T) {
+		m, err := store.Metrics(ctx, id, Range{Start: day, End: next.AddDate(0, 0, 1)})
+		if err != nil || m.UV != 4 || m.IP != 4 {
+			t.Fatalf("metrics %+v %v", m, err)
+		}
+		o, err := store.Overview(ctx, id, loc, filter.Now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if o.Rows[3].PV != 4 || o.Rows[3].UV != 2 || o.NewVisitors != 1 || o.OldVisitors != 1 || !o.Coverage.Start.Equal(day) {
+			t.Fatal(o)
+		}
+	})
+	t.Run("same hit intersection and component availability", func(t *testing.T) {
+		jointSite := site()
+		hit(jointSite, day, "v1", "shared", "mobile", "direct", "s1", false)
+		hit(jointSite, day.Add(time.Minute), "v2", "shared", "desktop", "search", "s2", false)
+		// s2 的第二次访问也符合移动设备/直接访问筛选条件，但没有开启新的访问。
+		hit(jointSite, day.Add(2*time.Minute), "v2", "shared", "mobile", "direct", "s2", false)
+		f := filter
+		f.SiteID, f.Start, f.End = jointSite, day.Format(dateLayout), day.Format(dateLayout)
+		f.Device, f.Source = "mobile", "search"
+		for _, kind := range []string{ReportTrend, ReportDevice, ReportVisitor} {
+			r := run(t, kind, f)
+			check(t, r.Summary, 0, 0, 0, 0)
+			if r.Unavailable["summary"] != "" || r.Coverage.Accuracy != "exact" || len(r.Series) != 1 || r.Series[0].PV != 0 {
+				t.Fatalf("disjoint %s: %+v", kind, r)
+			}
+			if kind == ReportDevice && len(r.Rows) != 0 {
+				t.Fatal(r.Rows)
+			}
+		}
+		f.Source = "direct"
+		r := run(t, ReportPage, f)
+		check(t, r.Summary, 2, 2, 1, 1)
+		if len(r.Rows) != 1 || r.Rows[0].Visits != 1 || r.Rows[0].UV != 2 || r.Rows[0].IP != 1 {
+			t.Fatal(r)
+		}
+		r = run(t, ReportLanding, f)
+		if len(r.Rows) != 1 || r.Rows[0].Visits != 1 || r.Rows[0].PV != 1 {
+			t.Fatal(r)
+		}
+		contract := func(r Report, want map[string]string) {
+			t.Helper()
+			data, err := json.Marshal(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var response struct {
+				Unavailable map[string]string `json:"unavailable"`
+				Rows        []json.RawMessage `json:"rows"`
+			}
+			if err = json.Unmarshal(data, &response); err != nil {
+				t.Fatal(err)
+			}
+			if !maps.Equal(response.Unavailable, want) || response.Rows == nil ||
+				(len(want) == 0 && strings.Contains(string(data), `"unavailable":`)) {
+				t.Fatalf("%s: unavailable=%v, rows=%v, want %v", r.Type, response.Unavailable, response.Rows, want)
+			}
+		}
+		contract(r, nil)
+		f.Compare = "previous"
+		r = run(t, ReportTrend, f)
+		contract(r, map[string]string{"summary.compare": "detail_coverage_unavailable", "series.compare": "detail_coverage_unavailable"})
+		if r.Summary.CompareCoverage.Accuracy != "unavailable" || r.Coverage.Accuracy != "exact" || r.Rows[0].PV != 2 {
+			t.Fatal(r)
+		}
+		f.Compare = ""
+		for _, kind := range []string{ReportJourney, ReportPath, ReportIP} {
+			r = run(t, kind, f)
+			contract(r, nil)
+			if len(r.Rows) == 0 {
+				t.Fatalf("%s lost matching rows", kind)
+			}
+			if kind == ReportIP && (r.Rows[0].PV != 2 || r.Rows[0].UV != 2 || *r.TotalRows != 1) {
+				t.Fatal(r)
+			}
+		}
+		for _, kind := range []string{ReportClickmap, ReportEvent, ReportConversion} {
+			r = run(t, kind, f)
+			contract(r, map[string]string{"rows": "joint_dimension_unavailable"})
+			if len(r.Rows) != 0 {
+				t.Fatal(r.Rows)
+			}
+		}
+		contract(run(t, ReportSpider, f), map[string]string{"rows": "joint_dimension_unavailable", "spider": "joint_dimension_unavailable"})
+		f.End = next.Format(dateLayout)
+		overviewFilter := f
+		overviewFilter.Now, overviewFilter.Compare = next.AddDate(0, 0, 3).Add(time.Hour), "previous"
+		want := map[string]string{}
+		for _, module := range []string{"summary", "series", "rows", "summary.compare", "series.compare", "overview.new_visitors", "overview.old_visitors",
+			"overview.top_sources", "overview.top_keywords", "overview.top_pages", "overview.top_landing", "overview.regions", "overview.top_isp", "overview.top_language", "overview.top_resolution"} {
+			want[module] = "joint_dimension_unavailable"
+		}
+		for _, module := range []string{"overview.today", "overview.yesterday", "overview.yesterday_at_now", "overview.forecast"} {
+			want[module] = "detail_coverage_unavailable"
+		}
+		contract(run(t, ReportOverview, overviewFilter), want)
+		for _, kind := range []string{ReportTrend, ReportVisitor, ReportPage, ReportExternal} {
+			g := f
+			if kind == ReportExternal {
+				g.Source = ""
+			}
+			r = run(t, kind, g)
+			if r.Unavailable["summary"] != "joint_dimension_unavailable" || r.Unavailable["rows"] != "joint_dimension_unavailable" ||
+				r.Unavailable["series"] != "joint_dimension_unavailable" || r.Coverage.Accuracy != "unavailable" || len(r.Series)+len(r.Rows) != 0 {
+				t.Fatalf("unsupported %s: %+v", kind, r)
+			}
+		}
+		f.Source = ""
+		r = run(t, ReportOverview, f)
+		check(t, r.Summary, 2, 2, 1, 1)
+		if r.Unavailable["summary"] != "" || len(r.Series) != 1 || len(r.Overview.TopPages) != 0 ||
+			r.Unavailable["overview.top_pages"] != "joint_dimension_unavailable" || r.Unavailable["overview.top_landing"] != "joint_dimension_unavailable" ||
+			r.Unavailable["rows"] != "joint_dimension_unavailable" {
+			t.Fatal(r)
+		}
+		r = run(t, ReportDevice, f)
+		if len(r.Rows) != 1 || r.Rows[0].Key != "mobile" || r.Rows[0].UV != 2 {
+			t.Fatal(r)
+		}
+		f.Device = ""
+		r = run(t, ReportExternal, f)
+		if r.Unavailable["summary"] != "" || r.Unavailable["rows"] != "joint_dimension_unavailable" || len(r.Rows) != 0 {
+			t.Fatal(r)
+		}
+		f.Device, f.Source, f.End = "mobile", "search", f.Start
+		view, rf, release, err := store.resolveReport(ctx, f, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer release()
+		if err = view.requireDetail(ctx, rf, rf.StartAt, rf.EndAt); err != nil {
+			t.Fatal(err)
+		}
+		exec("DELETE FROM page_views WHERE site_id=? AND visitor_key='v1'", jointSite)
+		snap, err := view.jointSummary(ctx, rf, rf.StartAt, rf.EndAt, []dimensionFilter{{"device", "mobile"}, {"source_type", "direct"}})
+		if err != nil || snap.PV != 2 {
+			t.Fatalf("snapshot changed under cleanup: %+v %v", snap, err)
+		}
+		r = run(t, ReportDevice, f)
+		if r.Unavailable["summary"] != "detail_coverage_unavailable" || len(r.Rows)+len(r.Series) != 0 {
+			t.Fatal(r)
+		}
+	})
+	t.Run("missing hourly buckets", func(t *testing.T) {
+		f := filter
+		f.SiteID, f.End, f.Granularity = site(), f.Start, "hour"
+		hit(f.SiteID, day.Add(time.Minute), "early", "one", "mobile", "direct", "", false)
+		hit(f.SiteID, day.Add(time.Hour+time.Minute), "late", "two", "mobile", "direct", "", false)
+		cutoff := day.Add(time.Hour + 30*time.Minute)
+		s, err := store.partialSummary(ctx, f.SiteID, day, cutoff, nil, true)
+		if err != nil || s.PV != 2 || s.Coverage.Accuracy != "exact" {
+			t.Fatalf("%+v %v", s, err)
+		}
+		exec("DELETE FROM hourly_metrics WHERE site_id=? AND bucket_hour=?", f.SiteID, day.UTC())
+		s, err = store.partialSummary(ctx, f.SiteID, day, cutoff, nil, true)
+		if err != nil || s.Coverage.State != "partial" || s.Coverage.Accuracy != "estimated" {
+			t.Fatalf("%+v %v", s, err)
+		}
+		r := run(t, ReportTrend, f)
+		if r.Summary.PV != 2 || len(r.Series) != 0 || r.Unavailable["series"] != "detail_coverage_unavailable" || r.Unavailable["rows"] != "detail_coverage_unavailable" {
+			t.Fatal(r)
+		}
+	})
+	t.Run("missing identities and aggregates only", func(t *testing.T) {
+		exec("DELETE FROM visitor_first_seen WHERE site_id=? AND visitor_key='d'", id)
+		r := run(t, ReportVisitor, filter)
+		if r.Rows[0].UV != 2 || r.Rows[1].UV != 1 || r.Coverage.State != "partial" || r.Coverage.Accuracy == "exact" {
+			t.Fatal(r)
+		}
+		exec("DELETE FROM metric_identity_days WHERE site_id=? AND kind='i' AND bucket_date=?", id, next.Format(dateLayout))
+		r = run(t, ReportTrend, filter)
+		if r.Summary.UV != 4 || r.Summary.IP != 3 || r.Coverage.State != "partial" || r.Coverage.Accuracy == "exact" {
+			t.Fatal(r.Summary, r.Coverage)
+		}
+		old := day.AddDate(0, 0, -10)
+		for i := 0; i < 2; i++ {
+			exec(`INSERT INTO daily_metrics(site_id,bucket_date,pv,uv,ip,visits,new_visitors,old_visitors,updated_at)
+				VALUES(?,?,12,8,4,10,3,5,UTC_TIMESTAMP(3))`, other, old.AddDate(0, 0, i).Format(dateLayout))
+		}
+		f := filter
+		f.SiteID, f.Start, f.End = other, old.AddDate(0, 0, -1).Format(dateLayout), old.AddDate(0, 0, 1).Format(dateLayout)
+		r = run(t, ReportVisitor, f)
+		check(t, r.Summary, 24, 8, 4, 20)
+		if r.Coverage.Accuracy != "estimated" || !r.Coverage.Start.Equal(old) || r.Rows[0].UV != 3 || r.Rows[1].UV != 5 {
+			t.Fatal(r)
+		}
+	})
+	t.Run("query plans", func(t *testing.T) { checkIdentityPlans(t, ctx, db) })
+	t.Run("address retention and same page IP selection", func(t *testing.T) {
+		privateSite := site()
+		cutoff, err := store.ipAddressCutoff(ctx, privateSite)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seed := func(at time.Time, session, addr string, bot bool) {
+			t.Helper()
+			n++
+			key := fmt.Sprintf("%064x", n)
+			if err := repo.ApplyPageView(ctx, mariadb.IngestEvent{
+				SiteID: privateSite, Timezone: loc.String(), Time: at.UTC(), EventID: key, PageViewID: key,
+				SessionKey: session, VisitorKey: session, IPHash: key, IPAddress: addr, IPVersion: 4, IsRobot: bot,
+				Device: "desktop", SourceType: "direct", URL: "https://test.invalid/p", Path: "/p", Host: "test.invalid",
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		const one, two = "192.0.2.1", "192.0.2.2"
+		before := cutoff.Add(-time.Millisecond)
+		seed(before, "expired", one, false)
+		seed(cutoff, "boundary", one, false)
+		seed(before, "bot1", one, true)
+		seed(cutoff, "bot2", two, true)
+		seed(cutoff, "bot3", "", true)
+		f := Filter{SiteID: privateSite, Timezone: loc.String(), Now: before, Start: before.In(loc).Format(dateLayout), End: cutoff.In(loc).Format(dateLayout)}
+		r := run(t, ReportIP, f)
+		if r.TotalRows == nil || *r.TotalRows != 1 || len(r.Rows) != 1 || r.Rows[0].PV != 1 {
+			t.Fatal("address used an expired PV or a caller-controlled retention clock")
+		}
+		f.Page, f.PageSize = 2, 1
+		r = run(t, ReportIP, f)
+		if r.TotalRows == nil || *r.TotalRows != 1 || len(r.Rows) != 0 {
+			t.Fatal("empty page count included expired PVs")
+		}
+		r = run(t, ReportSpider, f)
+		if r.Spider == nil || r.Spider.CrawlCount != 3 || r.Spider.CrawlerIPs != 1 || len(r.Rows) != 1 || r.Rows[0].CrawlerIPs != 1 {
+			t.Fatal("spider address count included expired or empty addresses")
+		}
+		f.Page = 1
+		r = run(t, ReportVisits, f)
+		if r.NextCursor == "" || len(r.Rows) != 1 {
+			t.Fatal("expected a second session page")
+		}
+		f.Cursor = r.NextCursor
+		for _, page := range []Report{r, run(t, ReportVisits, f)} {
+			data, err := json.Marshal(page)
+			if err != nil || len(page.Rows) != 1 || strings.Contains(string(data), "ip_display") || strings.Contains(string(data), one) {
+				t.Fatal("session history exposed an address or lost a cursor row")
+			}
+		}
+		now := dateAt(time.Now(), loc).Add(12 * time.Hour)
+		const earlier = "192.0.2.3"
+		seed(now.Add(-5*time.Minute-time.Millisecond), "moving", earlier, false)
+		seed(now.Add(-5*time.Minute), "moving", one, false)
+		seed(now.Add(-time.Minute), "moving", two, false)
+		f = Filter{SiteID: privateSite, Timezone: loc.String(), Now: now, Window: 5}
+		for _, tc := range []struct {
+			filter, displayed string
+			pv, sessions      int64
+		}{{"", two, 2, 1}, {one, one, 1, 1}, {two, two, 1, 1}, {earlier, "", 0, 0}} {
+			f.IP = tc.filter
+			r = run(t, ReportRealtime, f)
+			var seriesPV int64
+			for _, p := range r.Series {
+				seriesPV += p.PV
+			}
+			if r.TotalRows == nil || *r.TotalRows != tc.sessions || int64(len(r.Rows)) != tc.sessions ||
+				r.Summary.PV != tc.pv || seriesPV != tc.pv || (tc.sessions == 1 && r.Rows[0].IPDisplay != tc.displayed) {
+				t.Fatalf("address filter %q: got %d rows, summary PV %d, series PV %d; want %d rows, %d PV", tc.filter, len(r.Rows), r.Summary.PV, seriesPV, tc.sessions, tc.pv)
+			}
+		}
+	})
+}
+
+func checkIdentityPlans(t *testing.T, ctx context.Context, db *sql.DB) {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	exec := func(query string) {
+		t.Helper()
+		if _, err := conn.ExecContext(ctx, query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tables := []string{"metric_identity_days", "dimension_identity_days", "dimension_daily", "visitor_first_seen"}
+	var replacements []string
+	for _, table := range tables {
+		exec("CREATE TEMPORARY TABLE plan_" + table + " LIKE " + table)
+		defer exec("DROP TEMPORARY TABLE plan_" + table)
+		replacements = append(replacements, table, "plan_"+table)
+	}
+	exec(`INSERT INTO plan_metric_identity_days SELECT s.seq,DATE_ADD('2026-01-01',INTERVAL d.seq-1 DAY),
+		IF(n.seq%2=1,'v','i'),LPAD(HEX(n.seq),64,'0'),n.seq FROM seq_1_to_4 s CROSS JOIN seq_1_to_90 d CROSS JOIN seq_1_to_64 n`)
+	exec(`INSERT INTO plan_dimension_identity_days SELECT site_id,bucket_date,'device',
+		UNHEX(SHA2(CONCAT('device-',(first_page_id DIV 2)%16),256)),kind,identity_key,first_page_id FROM plan_metric_identity_days`)
+	exec(`INSERT INTO plan_dimension_daily(site_id,bucket_date,dimension,dimension_key,label,pv,uv,ip,visits,updated_at)
+		SELECT site_id,bucket_date,'device',CONCAT('device-',(first_page_id DIV 2)%16),'device',4,2,2,2,bucket_date FROM plan_metric_identity_days
+		GROUP BY site_id,bucket_date,(first_page_id DIV 2)%16`)
+	exec(`INSERT INTO plan_visitor_first_seen(site_id,visitor_key,first_valid_at,first_bucket)
+		SELECT site_id,identity_key,MIN(bucket_date),MIN(bucket_date) FROM plan_metric_identity_days WHERE kind='v' GROUP BY site_id,identity_key`)
+	rewrite := strings.NewReplacer(replacements...)
+	explain := func(name, query string, args []any) {
+		t.Helper()
+		// JSON 执行计划的条件中可能包含二进制维度哈希。
+		rows, err := conn.QueryContext(ctx, "ANALYZE "+rewrite.Replace(query), args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		columns, err := rows.Columns()
+		if err != nil {
+			t.Fatal(err)
+		}
+		values := make([]sql.NullString, len(columns))
+		dest := make([]any, len(columns))
+		plan := make(map[string]*sql.NullString, len(columns))
+		for i, column := range columns {
+			dest[i], plan[column] = &values[i], &values[i]
+		}
+		seen := map[string]bool{}
+		for rows.Next() {
+			if err := rows.Scan(dest...); err != nil {
+				t.Fatal(err)
+			}
+			table := plan["table"].String
+			if table != "i" && table != "d" && table != "f" {
+				continue
+			}
+			seen[table] = true
+			t.Logf("%s %s: %s %s len=%s refs=%s est=%s actual=%s %s", name, table,
+				plan["type"].String, plan["key"].String, plan["key_len"].String, plan["ref"].String,
+				plan["rows"].String, plan["r_rows"].String, plan["Extra"].String)
+			if !plan["key"].Valid {
+				t.Errorf("%s: unindexed base table %s", name, table)
+			}
+			if table == "f" && (plan["key"].String != "PRIMARY" || plan["type"].String != "eq_ref") {
+				t.Errorf("%s: first-seen lookup requires one visitor primary key", name)
+			}
+			if (name == "filtered" && table == "d" || name == "rank pv" && table == "i") && strings.Count(plan["ref"].String, ",") < 3 {
+				t.Errorf("%s: expected site, date, dimension and hash lookup", name)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		if !seen["d"] || (strings.HasPrefix(name, "rank") && !seen["i"]) || (!strings.HasPrefix(name, "rank") && !seen["f"]) {
+			t.Fatalf("%s: missing base table in plan: %v", name, seen)
+		}
+	}
+	start := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	end := start.AddDate(0, 0, 7)
+	r := resolvedFilter{Filter: Filter{SiteID: 2}, StartAt: start, EndAt: end}
+	for _, tc := range []struct {
+		name    string
+		filters []dimensionFilter
+	}{{"period", nil}, {"filtered", []dimensionFilter{{"device", "device-3"}}}} {
+		query, args := periodIdentityQuery(2, start, end, 0, tc.filters, true)
+		explain(tc.name, query, args)
+	}
+	for _, sort := range []string{"pv", "uv"} {
+		query, args := rankQuery(r, []string{"device"}, nil, sort, sort+" DESC,dimension,dimension_key", 10, 0, true)
+		explain("rank "+sort, query, args)
+	}
+}

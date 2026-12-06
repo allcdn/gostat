@@ -1,62 +1,76 @@
 package httpapi
 
 import (
+	"container/list"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"gostat/internal/domain"
+	"gostat/internal/config"
+	"gostat/internal/ingest"
 	redisrepo "gostat/internal/repository/redis"
 )
 
 const csrfCookieName = "gostat_csrf"
 
+const maxRateLimiterEntries = 100_000
+
 type rateWindow struct {
+	key   string
 	start time.Time
 	count int
 }
 
 type rateLimiter struct {
-	mu      sync.Mutex
-	windows map[string]rateWindow
+	mu       sync.Mutex
+	windows  map[string]*list.Element
+	byStart  list.List
+	capacity int
+	now      func() time.Time
 }
 
 func newRateLimiter() *rateLimiter {
-	return &rateLimiter{windows: make(map[string]rateWindow)}
+	return &rateLimiter{windows: make(map[string]*list.Element), capacity: maxRateLimiterEntries, now: time.Now}
 }
 
-func (l *rateLimiter) Allow(key string, limit int, window time.Duration) bool {
-	if limit <= 0 {
-		return true
-	}
-	now := time.Now()
+func (l *rateLimiter) Allow(key string, limit int) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	current := l.windows[key]
-	if current.start.IsZero() || now.Sub(current.start) >= window {
-		current = rateWindow{start: now}
+	now := l.now()
+	elem := l.windows[key]
+	if elem == nil {
+		// 长度相同的窗口按开始时间顺序过期。需要时复用一个已过期的槽位；
+		// 槽位已满时绝不能重置仍有效客户端的配额。
+		if oldest := l.byStart.Front(); oldest != nil && now.Sub(oldest.Value.(*rateWindow).start) >= time.Minute {
+			elem = oldest
+			delete(l.windows, elem.Value.(*rateWindow).key)
+		} else if len(l.windows) >= l.capacity {
+			return false
+		} else {
+			elem = l.byStart.PushBack(&rateWindow{})
+		}
+		*elem.Value.(*rateWindow) = rateWindow{key: key, start: now}
+		l.windows[key] = elem
+		l.byStart.MoveToBack(elem)
+	}
+	current := elem.Value.(*rateWindow)
+	if now.Sub(current.start) >= time.Minute {
+		current.start, current.count = now, 0
+		l.byStart.MoveToBack(elem)
 	}
 	if current.count >= limit {
-		l.windows[key] = current
 		return false
 	}
 	current.count++
-	l.windows[key] = current
-	if len(l.windows) > 100_000 {
-		for k, value := range l.windows {
-			if now.Sub(value.start) >= window {
-				delete(l.windows, k)
-			}
-		}
-	}
 	return true
 }
 
@@ -67,11 +81,26 @@ func (s *Server) ensureRuntimeDefaults() {
 	if s.loginLimiter == nil {
 		s.loginLimiter = newRateLimiter()
 	}
+	if s.collectPeerLimiter == nil {
+		s.collectPeerLimiter = newRateLimiter()
+	}
+	if s.adminReadLimiter == nil {
+		s.adminReadLimiter = newRateLimiter()
+	}
+	if s.CollectPeerRatePerMinute <= 0 {
+		s.CollectPeerRatePerMinute = config.DefaultCollectPeerRate
+	}
 	if s.CollectRatePerMinute <= 0 {
-		s.CollectRatePerMinute = 600
+		s.CollectRatePerMinute = config.DefaultCollectRate
 	}
 	if s.LoginRatePerMinute <= 0 {
-		s.LoginRatePerMinute = 20
+		s.LoginRatePerMinute = config.DefaultLoginRate
+	}
+	if s.QueryRatePerMinute <= 0 {
+		s.QueryRatePerMinute = config.DefaultQueryRate
+	}
+	if s.ExportRatePerMinute <= 0 {
+		s.ExportRatePerMinute = config.DefaultExportRate
 	}
 }
 
@@ -118,46 +147,82 @@ func (s *Server) requireCSRF(next http.Handler) http.Handler {
 	})
 }
 
-func (s *Server) clientKey(r *http.Request) string {
-	if s.TrustProxyHeaders {
-		if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
-			return strings.TrimSpace(strings.Split(forwarded, ",")[0])
-		}
-		if realIP := strings.TrimSpace(r.Header.Get("X-Real-IP")); realIP != "" {
-			return realIP
+func (s *Server) rateIdentity(r *http.Request) ingest.ClientIP {
+	peer := ingest.ResolveClientIP(&http.Request{RemoteAddr: r.RemoteAddr})
+	if !s.TrustProxyHeaders || !s.trustedPeer(peer.Addr) {
+		return peer
+	}
+	// 安全判断统一使用一个入口地址头。从传输层对端向客户端方向遍历，
+	// 遇到第一个不可信的代理节点时停止。
+	lines := r.Header.Values("X-Forwarded-For")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := lines[i]
+		for {
+			k := strings.LastIndexByte(line, ',')
+			addr, err := netip.ParseAddr(strings.TrimSpace(line[k+1:]))
+			if err != nil || addr.Zone() != "" || addr.IsUnspecified() || addr.IsMulticast() {
+				return peer
+			}
+			addr = addr.Unmap()
+			if !s.trustedPeer(addr) {
+				version := 6
+				if addr.Is4() {
+					version = 4
+				}
+				return ingest.ClientIP{Addr: addr, Source: "xff", Version: version}
+			}
+			if k < 0 {
+				break
+			}
+			line = line[:k]
 		}
 	}
-	host := r.RemoteAddr
-	if index := strings.LastIndex(host, ":"); index > 0 {
-		host = host[:index]
-	}
-	return host
+	return peer
 }
 
-func (s *Server) collectAllowed(w http.ResponseWriter, r *http.Request, site domain.Site) bool {
+func (s *Server) trustedPeer(addr netip.Addr) bool {
+	for _, prefix := range s.TrustedProxyCIDRs {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) collectSiteLimit(identity ingest.ClientIP) int {
+	if identity.Source == "tcp" && (identity.Addr.IsPrivate() || identity.Addr.IsLoopback() || s.trustedPeer(identity.Addr)) {
+		// Docker 网关可能代表整个站点的流量。配额仅由传输层对端决定，
+		// 绝不由调用方提供的请求头决定。
+		return s.CollectPeerRatePerMinute
+	}
+	return s.CollectRatePerMinute
+}
+
+func (s *Server) limitedRead(kind string, perMinute int, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		key := kind + ":" + strconv.FormatInt(userFrom(r).ID, 10)
+		if !s.adminReadLimiter.Allow(key, perMinute) {
+			w.Header().Set("Retry-After", "60")
+			jsonError(w, http.StatusTooManyRequests, "rate_limited", "请求过于频繁，请稍后重试")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func collectCORS(w http.ResponseWriter, r *http.Request) {
 	origin := r.Header.Get("Origin")
 	if origin != "" {
 		w.Header().Set("Access-Control-Allow-Origin", origin)
 		w.Header().Set("Vary", "Origin")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Site-Key")
 		w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
 	}
-	if r.Method == http.MethodOptions {
-		w.WriteHeader(http.StatusNoContent)
-		return false
-	}
-	key := fmt.Sprintf("%d:%s", site.ID, s.clientKey(r))
-	if !s.limiter.Allow(key, s.CollectRatePerMinute, time.Minute) {
-		w.Header().Set("Retry-After", "60")
-		jsonError(w, http.StatusTooManyRequests, "rate_limited", "采集请求过于频繁")
-		return false
-	}
-	return true
 }
 
 func (s *Server) loginAllowed(w http.ResponseWriter, r *http.Request) bool {
-	key := s.clientKey(r)
-	if !s.loginLimiter.Allow(key, s.LoginRatePerMinute, time.Minute) {
+	key := s.rateIdentity(r).Addr.String()
+	if !s.loginLimiter.Allow(key, s.LoginRatePerMinute) {
 		w.Header().Set("Retry-After", "60")
 		jsonError(w, http.StatusTooManyRequests, "rate_limited", "登录尝试过于频繁")
 		return false
@@ -165,28 +230,58 @@ func (s *Server) loginAllowed(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
+func (s *Server) requireDeploymentAdmin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		allowed, err := s.Store.IsDeploymentAdmin(r.Context(), userFrom(r).ID)
+		if err != nil {
+			jsonError(w, http.StatusServiceUnavailable, "authorization_unavailable", "无法读取管理员权限")
+			return
+		}
+		if !allowed {
+			jsonError(w, http.StatusForbidden, "deployment_admin_required", "需要部署管理员权限")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
-	if s.MetricsToken != "" && subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.MetricsToken)) != 1 {
+	if s.MetricsToken == "" {
+		http.NotFound(w, r)
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+s.MetricsToken)) != 1 {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
-	streamLen, _ := s.Queue.Client().XLen(r.Context(), redisrepo.StreamName).Result()
-	pendingInfo, _ := s.Queue.Client().XPending(r.Context(), redisrepo.StreamName, redisrepo.GroupName).Result()
-	var pending int64
-	if pendingInfo != nil {
-		pending = pendingInfo.Count
+	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+	defer cancel()
+	pipe := s.Queue.Client().Pipeline()
+	streamLen := pipe.XLen(ctx, redisrepo.StreamName)
+	pending := pipe.XPending(ctx, redisrepo.StreamName, redisrepo.GroupName)
+	dead := pipe.XLen(ctx, redisrepo.DeadLetterStream)
+	oldest := s.Queue.PipeOldestAgeMillis(ctx, pipe)
+	_, pipeErr := pipe.Exec(ctx)
+	ageMillis, ageErr := oldest.Int64()
+	if pipeErr != nil || ageErr != nil || pending.Val() == nil {
+		http.Error(w, "metrics unavailable", http.StatusServiceUnavailable)
+		return
 	}
 	var users, sites int64
-	_ = s.Store.DB().QueryRowContext(r.Context(), `SELECT COUNT(*) FROM users`).Scan(&users)
-	_ = s.Store.DB().QueryRowContext(r.Context(), `SELECT COUNT(*) FROM sites WHERE deleted_at IS NULL`).Scan(&sites)
+	err := s.Store.DB().QueryRowContext(ctx, `SELECT
+		(SELECT COUNT(*) FROM users),
+		(SELECT COUNT(*) FROM sites WHERE deleted_at IS NULL)`).Scan(&users, &sites)
+	if err != nil {
+		http.Error(w, "metrics unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-	_, _ = fmt.Fprintf(w, "# HELP gostat_stream_len Current Redis stream length.\n# TYPE gostat_stream_len gauge\ngostat_stream_len %d\n", streamLen)
-	_, _ = fmt.Fprintf(w, "# HELP gostat_stream_pending Pending consumer messages.\n# TYPE gostat_stream_pending gauge\ngostat_stream_pending %d\n", pending)
+	_, _ = fmt.Fprintf(w, "# HELP gostat_stream_len Current Redis stream length.\n# TYPE gostat_stream_len gauge\ngostat_stream_len %d\n", streamLen.Val())
+	_, _ = fmt.Fprintf(w, "# HELP gostat_stream_pending Pending consumer messages.\n# TYPE gostat_stream_pending gauge\ngostat_stream_pending %d\n", pending.Val().Count)
+	_, _ = fmt.Fprintf(w, "# HELP gostat_stream_oldest_age_seconds Time since Redis received the oldest entry in the ingestion stream.\n# TYPE gostat_stream_oldest_age_seconds gauge\ngostat_stream_oldest_age_seconds %g\n", float64(ageMillis)/1000)
 	_, _ = fmt.Fprintf(w, "# HELP gostat_users Total users.\n# TYPE gostat_users gauge\ngostat_users %d\n", users)
 	_, _ = fmt.Fprintf(w, "# HELP gostat_sites Active sites.\n# TYPE gostat_sites gauge\ngostat_sites %d\n", sites)
-	var dead int64
-	dead, _ = s.Queue.Client().XLen(r.Context(), redisrepo.DeadLetterStream).Result()
-	_, _ = fmt.Fprintf(w, "# HELP gostat_stream_dead Dead-letter messages.\n# TYPE gostat_stream_dead gauge\ngostat_stream_dead %d\n", dead)
+	_, _ = fmt.Fprintf(w, "# HELP gostat_stream_dead Dead-letter messages.\n# TYPE gostat_stream_dead gauge\ngostat_stream_dead %d\n", dead.Val())
 }
 
 func (s *Server) ready(w http.ResponseWriter, r *http.Request) {

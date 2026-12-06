@@ -1,42 +1,51 @@
 # gostat
 
-自托管网站访问统计系统。Go + MariaDB 10.11 + Redis Streams，提供爱站式左侧分析导航与报表工作区，支持 IPv4/IPv6、QQWry IPDB 标准版、四核心指标 PV / UV / IP / 访问次数，以及全局数据保存周期。
+自托管网站访问统计系统。Go + MariaDB 10.11 + Redis 8 Streams，提供爱站式左侧分析导航与报表工作区，支持 IPv4/IPv6、QQWry IPDB 标准版、四核心指标 PV / UV / IP / 访问次数，以及全局数据保存周期。
 
-## 快速启动
+## 生产安装（宝塔 Linux）
+
+生产服务器使用宝塔 Nginx、MariaDB 和 Redis 8 运行 Linux 原生安装包。无需 Docker、systemd 或安装/启动脚本；解压目录就是应用目录，配置与运行数据均保存在该目录中。管理界面、追踪脚本和数据库迁移都嵌入 `gostat`，服务器无需安装 Go、PHP 或 Node.js。安装指南也随包提供，文件名为 `INSTALL.md`。[宝塔安装指南](docs/baota-install.md)
+
+1. 按服务器架构取得 `gostat-linux-amd64.tar.gz` 或 `gostat-linux-arm64.tar.gz` 及配套的 `.tar.gz.sha256` 文件。从源码制包时，在构建机运行 `make package-native` 默认打当前架构。指定目标用 `make package-native GOARCH=amd64` 或 `make package-native GOARCH=arm64`，产物在 `dist/`。
+2. 在解压目录复制 `gostat.env.example` 为 `gostat.env`，设置权限 `0600`，填写数据库与 Redis 连接、HTTPS 域名及独立管理员密码；运行三次 `openssl rand -hex 32`，分别填写会话密钥、IP 指纹密钥和监控令牌。
+3. 由管理员在该目录运行 `./gostat --production`。程序会自动读取当前目录的 `gostat.env`，并在连库前校验域名、数据库配置和密钥。具体 Nginx、运行与升级步骤见[宝塔安装指南](docs/baota-install.md)和[运维手册](docs/operations.md)。
+
+## 开发与集成（Docker Compose）
+
+以下命令用于开发机和集成环境。
 
 ```bash
 cp .env.example .env
-# 修改 .env 中的密钥与管理员密码
+# 填写 .env 中的数据库密码、应用密钥、监控令牌与开发管理员密码
+# 如需预置 IP 库，可执行下一行，也可启动后从后台更新
 sh scripts/download-ipdb.sh data/qqwry.ipdb
 docker compose --env-file .env -f deploy/docker-compose.yml up -d --build
 ```
 
-打开 <http://localhost:8080>，使用 `.env` 或 Compose 中配置的管理员用户名和密码登录。默认账号为 `gostat`，默认密码为 `admin123`。
+在开发机打开 <http://localhost:8080>。已有账号使用数据库中保存的密码。
 
 默认 Compose 使用宿主端口：
 
-- 应用：`8080`
-- MariaDB：`13306`
-- Redis：`16379`
+- 应用仅绑定 `127.0.0.1:8080`
+- MariaDB 绑定 `127.0.0.1:13306`
+- Redis 仅通过 Compose 内网访问
 
-这样不会占用机器上已有的 `3306` / `6379` 服务。
+### 本地源码运行
 
-## 本地运行
+本地构建、CI 和容器使用 Go 1.26.11。
 
 ```bash
-docker compose --env-file .env -f deploy/docker-compose.yml up -d db redis
+docker compose --env-file .env -f deploy/docker-compose.yml -f deploy/docker-compose.local.yml up -d db redis
 sh scripts/download-ipdb.sh
-export GOSTAT_DB_DSN='gostat:gostat@tcp(127.0.0.1:13306)/gostat?parseTime=true&loc=UTC&charset=utf8mb4'
-export GOSTAT_REDIS_ADDR='127.0.0.1:16379'
-export GOSTAT_SESSION_SECRET='replace-with-a-32-character-secret'
-export GOSTAT_IP_HMAC_SECRET='replace-with-a-32-character-secret'
-export GOSTAT_ADMIN_PASSWORD='replace-admin-password'
+cp .env.example gostat.env
+# 填写 gostat.env 中的应用密钥、监控令牌与首次管理员密码。
+# 将数据库地址改为 127.0.0.1:13306，将 Redis 地址改为 127.0.0.1:16379。
 go run ./cmd/gostat
 ```
 
-首次启动（`GOSTAT_ADMIN_BOOTSTRAP_ENABLED=true`）会自动创建管理员、示例站点和数据库表。用户名可通过 `GOSTAT_ADMIN_USERNAME` 修改，默认 `gostat`。
+本地源码运行会自动读取当前目录的 `gostat.env`。已存在的进程环境变量优先于配置文件。首次启动（`GOSTAT_ADMIN_BOOTSTRAP_ENABLED=true`）会自动创建管理员、示例站点和数据库表。用户名可通过 `GOSTAT_ADMIN_USERNAME` 修改，默认 `gostat`。
 
-默认密码为 `admin123`。引导开启且默认用户名存在时，启动配置会校准该账号密码。上线后请立即通过账号设置修改密码，并关闭 `GOSTAT_ADMIN_BOOTSTRAP_ENABLED`。
+已有账号沿用数据库中的密码。完成首次初始化后可清空引导密码并关闭 `GOSTAT_ADMIN_BOOTSTRAP_ENABLED`。旧库升级时须核实部署管理员的用户 ID。[旧库绑定步骤](docs/operations.md#旧库管理员)
 
 ## 连接配置与时区
 
@@ -44,7 +53,7 @@ go run ./cmd/gostat
 
 “测试连接”分别检查 MariaDB、Redis 和支持 IPv4/IPv6 的 IP 库。“测试并保存”仅在三项检查均通过时写入文件。连接配置重启应用后生效，切换连接时需自行迁移 MariaDB 数据和 Redis 队列。
 
-配置文件由 `GOSTAT_RUNTIME_CONFIG_PATH` 指定，本地运行默认 `./data/runtime-config.json`。Compose 使用 `/app/config/runtime-config.json`，保存在 `runtime-config` 命名卷中，IP 库目录则挂载到 `/app/data`。文件包含连接凭据，权限为 `0600`。已保存的连接配置优先于环境变量。需要恢复环境变量中的连接时，可在服务器上将配置文件移出原路径并重启应用。
+配置文件由 `GOSTAT_RUNTIME_CONFIG_PATH` 指定。原生安装默认使用应用目录内的 `./data/runtime-config.json`，文件含连接凭据，权限为 `0600`。已保存的连接配置优先于环境变量。需要恢复环境变量中的连接时，将该文件移出当前应用目录中的 `data/` 并重启应用。本地源码运行也默认使用 `./data/runtime-config.json`，开发 Compose 使用 `runtime-config` 卷中的 `/app/config/runtime-config.json`。
 
 “网站配置”中的统计时区决定报表日期边界。新建网站默认使用中国标准时间（`Asia/Shanghai`），可从分组预设及浏览器提供的其他 IANA 时区中选择。
 
@@ -52,16 +61,16 @@ go run ./cmd/gostat
 
 打开“设置 → IP 库更新”，可立即下载 QQWry IPDB 标准版，也可设置每 24 小时、每 3 天或每 7 天更新，默认关闭定时更新。页面显示当前版本、最近检查结果和下次执行时间。文件通过 IPv4 与 IPv6 校验后自动生效。下载或验证失败时继续使用现有版本。
 
-配置的 IP 库目录须允许应用创建和替换文件。Compose 将项目 `data/` 兼作更新目录。定时设置和最近更新结果保存在 `/app/config` 的配置卷中，容器重建后仍可读取。
+原生安装默认将 IP 库保存到应用目录的 `./data/qqwry.ipdb`，运行用户须有权创建和替换该文件。缺库时仍可登录，公网 IP 的地域暂记为未知（`unknown`）。开发 Compose 将项目 `data/` 挂载到 `/app/data`，定时设置和最近更新结果保存在 `/app/config` 配置卷中。
 
 ## 接入网站
 
 ```html
-<script async src="http://localhost:8080/assets/tracker.js"
+<script async src="https://stats.example.com/assets/tracker.js"
   data-site-key="YOUR_SITE_PUBLIC_KEY"></script>
 ```
 
-管理端采用站点列表 + 报表工作区的统计产品结构。登录后在“网站列表”查看每个站点的今日/昨日指标，通过“统计代码”获取可复制的异步接入代码，通过“网站配置”修改名称、域名和时区。采集端支持 `Forwarded`、`X-Forwarded-For`、`X-Real-IP`，默认取第一个合法公网地址；私网和无法定位的地址仍计入 IP/PV。统计不限制来源域名，站点公开密钥是采集凭据。
+将示例域名换成实际的 HTTPS 统计域名。登录后在“网站列表”查看每个站点的今日/昨日指标，通过“统计代码”获取带本站公开密钥的异步接入代码，通过“网站配置”修改名称、域名和时区。采集端依次读取 `Forwarded`、`X-Forwarded-For`、`X-Real-IP` 中的首个合法公网地址。转发头均无公网地址时使用 TCP 对端，私网对端也计入 IP/PV。所有来源域名均可接入。站点公开密钥仅用于标识站点。
 
 ## 数据与保存周期
 
@@ -93,7 +102,7 @@ IP 地址报表展示 IP、国家/地区、省/州/邦、运营商、UV 和 PV�
 
 统计列表使用业务维度名称（如“外部来路域名”“搜索关键词”“页面语言”），图表统一显示当前指标、刻度、图例和空数据状态。
 
-管理端报表调用 `/api/admin/v2/*`。旧的 `/api/admin/dashboard` 仅保留兼容，不作为新页面依赖。
+管理端报表调用 `/api/admin/v2/*`。旧的 `/api/admin/dashboard` 向已登录用户返回 `410 Gone`。
 
 ## 验证
 
@@ -111,7 +120,7 @@ go build ./...
 make integration
 ```
 
-为指定站点写入可重复生成、可清理的完整测试数据：
+先用 `make demo-up` 启动独立演示库。下列命令默认连接本机 `13307` 端口的 `gostat_demo` 库，向指定站点写入可重复生成的测试数据。
 
 ```bash
 make test-data DEMO_SITE=1 DEMO_DAYS=35 DEMO_SESSIONS=720
@@ -120,7 +129,7 @@ make test-data DEMO_SITE=1 DEMO_DAYS=35 DEMO_SESSIONS=720
 大范围数据导入可通过 `-timeout` 延长生成器时限，例如：
 
 ```bash
-GOSTAT_DB_DSN='gostat:gostat@tcp(127.0.0.1:13306)/gostat?parseTime=true&loc=UTC&charset=utf8mb4' \
+GOSTAT_DB_DSN='gostat_demo:gostat-demo-password@tcp(127.0.0.1:13307)/gostat_demo?parseTime=true&loc=UTC&charset=utf8mb4' \
   go run ./cmd/gostat-demo seed -site 1 -days 35 -sessions 720 -include-today=true -timeout=15m
 ```
 
@@ -132,7 +141,7 @@ make test-data-clean DEMO_SITE=1
 make test-data-reset DEMO_SITE=1
 ```
 
-测试数据会覆盖指定站点名称、会话、页面浏览、离开事件、访客首次事实、日/小时聚合与维度数据，不会改动其他站点。默认覆盖截至当日的最近 `35` 个站点本地自然日，每天 `720` 个会话，`1` 次运行约产生 `35 × 720 = 25,200` 个会话和数万 PV；当日只生成到运行时刻。`make test-data` 适合当前本地库，执行前请确认 `DEMO_SITE` 指向测试站点；严禁对生产站点执行。
+生成器在一个事务内替换指定站点的统计数据。默认覆盖截至当日的最近 `35` 个站点本地自然日，每天 `720` 个会话，当日只生成到运行时刻。`status` 只读。首次演示管理员仅在库名以 `_demo` 结尾的空库引导。在其他开发库写入测试数据，须先创建测试站点，显式传入 `-confirm-target 库名:站点ID` 或设置 `GOSTAT_DEMO_CONFIRM_TARGET`。生产库应使用独立凭据并仅向演示工具提供演示库权限。
 
 需要完全隔离的演示库时：
 
@@ -140,19 +149,10 @@ make test-data-reset DEMO_SITE=1
 make demo-up
 ```
 
-该命令启动 `demo-db`（宿主端口 `13307`）并在其中生成测试站点。登录账号为 `gostat` / `admin123`，清理容器和演示卷使用：
+该命令在独立的 Compose 项目 `gostat-demo` 启动 `demo-db`（本机端口 `13307`）并生成测试站点。使用该库的应用可以用 `gostat` / `admin123` 登录。停止演示容器、保留演示卷使用：
 
 ```bash
-docker compose --env-file /dev/null -f deploy/docker-compose.yml --profile demo down -v
-```
-
-也可以直接使用命令：
-
-```bash
-GOSTAT_DB_DSN='gostat:gostat@tcp(127.0.0.1:13306)/gostat?parseTime=true&loc=UTC&charset=utf8mb4' \
-  go run ./cmd/gostat-demo seed -site 1 -days 35 -sessions 720
-GOSTAT_DB_DSN='gostat:gostat@tcp(127.0.0.1:13306)/gostat?parseTime=true&loc=UTC&charset=utf8mb4' \
-  go run ./cmd/gostat-demo clean -site 1
+make demo-down
 ```
 
 新增 `-include-today=false` 可只生成截至昨日的完整自然日，适合需要稳定历史报表的回归测试。
@@ -164,15 +164,13 @@ cmd/gostat/             服务入口
 internal/               采集、分析、存储、IPDB、API
 migrations/             MariaDB 迁移
 web/                    管理端界面与采集脚本，由 Go 直接嵌入
-deploy/                 Docker Compose 与 Dockerfile
+deploy/                 部署资源、开发与集成用 Docker 配置
 scripts/download-ipdb.sh
 PROGRESS.md             实现进度表
 ```
 
 ## 已知边界
 
-- `qqwry.ipdb` 约 40 MB，不纳入 Git；由脚本下载或部署挂载。
+- `qqwry.ipdb` 约 40 MB，不纳入 Git。生产管理员从后台立即更新或设置更新周期。
 - 当前版本具备每日 1000 万 PV 的代码设计约束，但仍需在目标硬件上执行压测并写入 `docs/performance.md`。
 - 报表是日/小时聚合，部分历史指标会明确标注估算状态。
-
-生产部署、密钥、备份恢复、监控、站点生命周期和故障处理见 [docs/operations.md](docs/operations.md)，上线前检查见 [docs/production-readiness.md](docs/production-readiness.md)。

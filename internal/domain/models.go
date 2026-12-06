@@ -6,6 +6,9 @@ import (
 	"time"
 )
 
+// IPArchiveAlgorithm 标识仅包含真实访客流量的站点本地日期。
+const IPArchiveAlgorithm = "hll-site-day-v2"
+
 type User struct {
 	ID        int64     `json:"id"`
 	Username  string    `json:"username"`
@@ -48,6 +51,7 @@ func DefaultGlobalSettings() GlobalSettings {
 }
 
 type Event struct {
+	SiteTimezone    string          `json:"-"`
 	SiteKey         string          `json:"site_id"`
 	SiteID          int64           `json:"-"`
 	EventID         string          `json:"event_id"`
@@ -102,6 +106,7 @@ type Event struct {
 func (e Event) IngestMessage() map[string]any {
 	return map[string]any{
 		"site_id":         strconv.FormatInt(e.SiteID, 10),
+		"timezone":        e.SiteTimezone,
 		"event_id":        e.EventID,
 		"page_view_id":    e.PageViewID,
 		"event_name":      e.EventName,

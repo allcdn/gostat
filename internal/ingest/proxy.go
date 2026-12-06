@@ -1,7 +1,6 @@
 package ingest
 
 import (
-	"net"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -14,95 +13,88 @@ type ClientIP struct {
 }
 
 func ResolveClientIP(r *http.Request) ClientIP {
-	candidates := []struct {
-		raw    string
-		source string
-	}{
-		{firstForwardedFor(r.Header.Values("Forwarded")), "forwarded"},
-		{firstXFF(r.Header.Values("X-Forwarded-For")), "xff"},
-		{strings.TrimSpace(r.Header.Get("X-Real-IP")), "x_real_ip"},
-	}
-	for _, candidate := range candidates {
-		addr, ok := parseIP(candidate.raw)
-		if ok {
-			return ClientIP{Addr: addr, Source: candidate.source, Version: version(addr)}
-		}
-	}
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		host = r.RemoteAddr
-	}
-	addr, _ := parseIP(host)
-	return ClientIP{Addr: addr, Source: "tcp", Version: version(addr)}
-}
-
-func firstForwardedFor(values []string) string {
-	for _, value := range values {
-		for _, element := range strings.Split(value, ",") {
-			for _, parameter := range strings.Split(element, ";") {
-				key, val, ok := strings.Cut(strings.TrimSpace(parameter), "=")
-				if !ok || !strings.EqualFold(strings.TrimSpace(key), "for") {
-					continue
-				}
-				raw := strings.Trim(strings.TrimSpace(val), `"`)
-				if raw == "" || strings.EqualFold(raw, "unknown") || strings.HasPrefix(raw, "_") {
-					continue
-				}
-				if strings.HasPrefix(raw, "[") {
-					if end := strings.Index(raw, "]"); end > 0 {
-						raw = raw[1:end]
-					}
-				} else if host, _, err := net.SplitHostPort(raw); err == nil {
-					raw = host
-				}
-				if addr, ok := parseIP(raw); ok {
-					return addr.String()
+	for _, line := range r.Header.Values("Forwarded") {
+		for line != "" {
+			field, rest := cutForwardedParam(line)
+			line = rest
+			key, value, ok := strings.Cut(field, "=")
+			if ok && strings.EqualFold(strings.TrimSpace(key), "for") {
+				if addr := publicHeaderIP(value); addr.IsValid() {
+					return clientIP(addr, "forwarded")
 				}
 			}
 		}
 	}
-	return ""
-}
-
-func firstXFF(values []string) string {
-	for _, value := range values {
-		for _, item := range strings.Split(value, ",") {
-			raw := strings.TrimSpace(item)
-			if addr, ok := parseIP(raw); ok {
-				return addr.String()
+	for _, line := range r.Header.Values("X-Forwarded-For") {
+		for value := range strings.SplitSeq(line, ",") {
+			if addr := publicHeaderIP(value); addr.IsValid() {
+				return clientIP(addr, "xff")
 			}
 		}
 	}
-	return ""
-}
-
-func parseIP(raw string) (netip.Addr, bool) {
-	raw = strings.TrimSpace(strings.Trim(raw, `"`))
-	if raw == "" || strings.EqualFold(raw, "unknown") || strings.HasPrefix(raw, "_") {
-		return netip.Addr{}, false
+	if values := r.Header.Values("X-Real-IP"); len(values) == 1 {
+		if addr := publicHeaderIP(values[0]); addr.IsValid() {
+			return clientIP(addr, "x_real_ip")
+		}
 	}
-	if host, _, err := net.SplitHostPort(raw); err == nil {
-		raw = host
-	}
-	addr, err := netip.ParseAddr(raw)
+	// 私网 TCP 对端仍是有效的 IP 事实。接口区域标识仅在本机有效。
+	endpoint, err := netip.ParseAddrPort(r.RemoteAddr)
+	peer := endpoint.Addr()
 	if err != nil {
-		return netip.Addr{}, false
+		peer, _ = netip.ParseAddr(r.RemoteAddr)
 	}
-	if addr.Is4In6() {
-		addr = addr.Unmap()
+	peer = peer.WithZone("").Unmap()
+	if peer.IsUnspecified() {
+		peer = netip.Addr{}
 	}
-	if addr.IsUnspecified() || addr.IsLinkLocalUnicast() {
-		return netip.Addr{}, false
-	}
-	return addr, true
+	return clientIP(peer, "tcp")
 }
 
-func version(addr netip.Addr) int {
-	if !addr.IsValid() {
-		return 0
+// 带引号的 Forwarded 参数本身可能包含逗号、分号和转义引号。
+func cutForwardedParam(line string) (field, rest string) {
+	quoted := false
+	for i := 0; i < len(line); i++ {
+		switch line[i] {
+		case '"':
+			quoted = !quoted
+		case '\\':
+			if quoted {
+				i++
+			}
+		case ',', ';':
+			if !quoted {
+				return line[:i], line[i+1:]
+			}
+		}
 	}
+	return line, ""
+}
+
+func parseNodeIP(raw string) netip.Addr {
+	raw = strings.TrimSpace(raw)
+	if len(raw) >= 2 && raw[0] == '"' && raw[len(raw)-1] == '"' {
+		raw = raw[1 : len(raw)-1]
+	}
+	if len(raw) >= 2 && raw[0] == '[' && raw[len(raw)-1] == ']' {
+		addr, _ := netip.ParseAddr(raw[1 : len(raw)-1])
+		if addr.Is6() {
+			return addr
+		}
+		return netip.Addr{}
+	}
+	if addr, err := netip.ParseAddr(raw); err == nil {
+		return addr
+	}
+	endpoint, _ := netip.ParseAddrPort(raw)
+	return endpoint.Addr()
+}
+
+func clientIP(addr netip.Addr, source string) ClientIP {
+	version := 0
 	if addr.Is4() {
-		return 4
+		version = 4
+	} else if addr.Is6() {
+		version = 6
 	}
-	return 6
+	return ClientIP{Addr: addr, Source: source, Version: version}
 }

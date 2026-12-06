@@ -60,7 +60,7 @@ const (
 	ReportSpider      = "spider"
 )
 
-// ParseReportType validates and canonicalizes a report type.
+// ParseReportType 校验并规范化报表类型。
 func ParseReportType(raw string) (string, error) {
 	canonical := strings.ToLower(strings.TrimSpace(raw))
 	switch canonical {
@@ -76,8 +76,8 @@ func ParseReportType(raw string) (string, error) {
 	}
 }
 
-// Filter is shared by all v2 reports. Start and End are inclusive local dates.
-// An empty pair defaults to the latest seven local natural days.
+// Filter 由所有 v2 报表共用。Start 和 End 是包含首尾的本地日期。
+// 两者都为空时，默认查询最近七个本地自然日。
 type Filter struct {
 	SiteID      int64     `json:"site_id"`
 	Start       string    `json:"start,omitempty"`
@@ -95,7 +95,7 @@ type Filter struct {
 	Cursor      string    `json:"cursor,omitempty"`
 	Now         time.Time `json:"-"`
 
-	// Query filters accepted by the dashboard API. An empty value means all.
+	// 控制台 API 接受的查询筛选条件。值为空表示全部。
 	Source      string `json:"source,omitempty"`
 	Device      string `json:"device,omitempty"`
 	Region      string `json:"region,omitempty"`
@@ -110,41 +110,51 @@ type Filter struct {
 	Window      int    `json:"window,omitempty"`
 }
 
-// Summary is the common metric contract returned by every report.
-// AvgDuration is expressed in seconds and BounceRate is in the [0,1] range.
+// Summary 是所有报表共同返回的指标结构。
+// AvgDuration 的单位为秒，BounceRate 的取值范围为 [0,1]。
 type Summary struct {
-	PV                 int64   `json:"pv"`
-	UV                 int64   `json:"uv"`
-	IP                 int64   `json:"ip"`
-	Visits             int64   `json:"visits"`
-	Sessions           int64   `json:"sessions"`
-	BounceRate         float64 `json:"bounce_rate"`
-	AvgDuration        float64 `json:"avg_duration"`
-	Conversions        int64   `json:"conversions"`
-	ComparePV          int64   `json:"compare_pv,omitempty"`
-	CompareUV          int64   `json:"compare_uv,omitempty"`
-	CompareIP          int64   `json:"compare_ip,omitempty"`
-	CompareVisits      int64   `json:"compare_visits,omitempty"`
-	CompareBounceRate  float64 `json:"compare_bounce_rate,omitempty"`
-	CompareAvgDuration float64 `json:"compare_avg_duration,omitempty"`
-	CompareConversions int64   `json:"compare_conversions,omitempty"`
+	NewVisitors         int64     `json:"new_visitors"`
+	OldVisitors         int64     `json:"old_visitors"`
+	Coverage            *Coverage `json:"coverage,omitempty"`
+	CompareCoverage     *Coverage `json:"compare_coverage,omitempty"`
+	BounceRateAvailable bool      `json:"bounce_rate_available"`
+	PV                  int64     `json:"pv"`
+	UV                  int64     `json:"uv"`
+	IP                  int64     `json:"ip"`
+	Visits              int64     `json:"visits"`
+	Sessions            int64     `json:"sessions"`
+	BounceRate          float64   `json:"bounce_rate"`
+	AvgDuration         float64   `json:"avg_duration"`
+	Conversions         int64     `json:"conversions"`
+	ComparePV           int64     `json:"compare_pv,omitempty"`
+	CompareUV           int64     `json:"compare_uv,omitempty"`
+	CompareIP           int64     `json:"compare_ip,omitempty"`
+	CompareVisits       int64     `json:"compare_visits,omitempty"`
+	CompareBounceRate   float64   `json:"compare_bounce_rate,omitempty"`
+	CompareAvgDuration  float64   `json:"compare_avg_duration,omitempty"`
+	CompareConversions  int64     `json:"compare_conversions,omitempty"`
 }
 
 type SeriesPoint struct {
-	Start         time.Time `json:"start"`
-	End           time.Time `json:"end"`
-	PV            int64     `json:"pv"`
-	UV            int64     `json:"uv"`
-	IP            int64     `json:"ip"`
-	Visits        int64     `json:"visits"`
-	Conversions   int64     `json:"conversions"`
-	ComparePV     int64     `json:"compare_pv,omitempty"`
-	CompareUV     int64     `json:"compare_uv,omitempty"`
-	CompareIP     int64     `json:"compare_ip,omitempty"`
-	CompareVisits int64     `json:"compare_visits,omitempty"`
+	Coverage        *Coverage `json:"coverage,omitempty"`
+	CompareCoverage *Coverage `json:"compare_coverage,omitempty"`
+	NewVisitors     int64     `json:"new_visitors,omitempty"`
+	OldVisitors     int64     `json:"old_visitors,omitempty"`
+	Start           time.Time `json:"start"`
+	End             time.Time `json:"end"`
+	PV              int64     `json:"pv"`
+	UV              int64     `json:"uv"`
+	IP              int64     `json:"ip"`
+	Visits          int64     `json:"visits"`
+	Conversions     int64     `json:"conversions"`
+	ComparePV       int64     `json:"compare_pv,omitempty"`
+	CompareUV       int64     `json:"compare_uv,omitempty"`
+	CompareIP       int64     `json:"compare_ip,omitempty"`
+	CompareVisits   int64     `json:"compare_visits,omitempty"`
 }
 
 type ReportRow struct {
+	Accuracy     string  `json:"accuracy,omitempty"`
 	Rank         int     `json:"rank"`
 	Key          string  `json:"key"`
 	Label        string  `json:"label"`
@@ -207,21 +217,23 @@ type OverviewBlock struct {
 }
 
 type Report struct {
-	Type       string         `json:"type"`
-	Summary    Summary        `json:"summary"`
-	Series     []SeriesPoint  `json:"series"`
-	Rows       []ReportRow    `json:"rows"`
-	Columns    []Column       `json:"columns"`
-	Overview   *OverviewBlock `json:"overview,omitempty"`
-	Compare    string         `json:"compare,omitempty"`
-	UpdatedAt  time.Time      `json:"updated_at"`
-	Coverage   Coverage       `json:"coverage"`
-	Warnings   []string       `json:"warnings,omitempty"`
-	Window     int            `json:"window,omitempty"`
-	TotalRows  *int64         `json:"total,omitempty"`
-	NextCursor string         `json:"next_cursor,omitempty"`
-	URLBase    string         `json:"url_base,omitempty"`
-	Spider     *SpiderSummary `json:"spider,omitempty"`
+	Type        string            `json:"type"`
+	Unavailable map[string]string `json:"unavailable,omitempty"`
+	Granularity string            `json:"granularity,omitempty"`
+	Summary     Summary           `json:"summary"`
+	Series      []SeriesPoint     `json:"series"`
+	Rows        []ReportRow       `json:"rows"`
+	Columns     []Column          `json:"columns"`
+	Overview    *OverviewBlock    `json:"overview,omitempty"`
+	Compare     string            `json:"compare,omitempty"`
+	UpdatedAt   time.Time         `json:"updated_at"`
+	Coverage    Coverage          `json:"coverage"`
+	Warnings    []string          `json:"warnings,omitempty"`
+	Window      int               `json:"window,omitempty"`
+	TotalRows   *int64            `json:"total,omitempty"`
+	NextCursor  string            `json:"next_cursor,omitempty"`
+	URLBase     string            `json:"url_base,omitempty"`
+	Spider      *SpiderSummary    `json:"spider,omitempty"`
 }
 
 type SpiderSummary struct {
@@ -236,10 +248,10 @@ type Coverage struct {
 	End      time.Time `json:"end"`
 	State    string    `json:"state"`
 	Accuracy string    `json:"accuracy"`
+	Reason   string    `json:"reason,omitempty"`
 }
 
-// ReportStore is the v2 reporting facade. It shares the same database handle as
-// Store but exposes the newer method signatures without changing legacy callers.
+// ReportStore 是 v2 报表访问层。它与 Store 共用同一个数据库连接，同时提供新版方法签名而不影响旧调用方。
 type ReportStore struct {
 	db      *sql.DB
 	baseURL string
@@ -358,11 +370,13 @@ func (s *ReportStore) Pages(ctx context.Context, filter Filter) (Report, error) 
 
 type resolvedFilter struct {
 	Filter
-	StartAt time.Time
-	EndAt   time.Time
-	EndDate time.Time
-	Loc     *time.Location
-	Now     time.Time
+	StartAt    time.Time
+	EndAt      time.Time
+	EndDate    time.Time
+	Loc        *time.Location
+	Now        time.Time
+	detailDays map[time.Time]bool
+	summaries  map[summaryKey]Summary
 }
 
 func resolveFilter(filter Filter, now time.Time) (resolvedFilter, error) {
@@ -414,12 +428,14 @@ func resolveFilter(filter Filter, now time.Time) (resolvedFilter, error) {
 	}
 	endAt := endDate.AddDate(0, 0, 1)
 	return resolvedFilter{
-		Filter:  filter,
-		StartAt: startDate,
-		EndAt:   endAt,
-		EndDate: endDate,
-		Loc:     loc,
-		Now:     filter.Now.In(loc),
+		Filter:     filter,
+		StartAt:    startDate,
+		EndAt:      endAt,
+		EndDate:    endDate,
+		Loc:        loc,
+		Now:        filter.Now.In(loc),
+		detailDays: make(map[time.Time]bool),
+		summaries:  make(map[summaryKey]Summary),
 	}, nil
 }
 
@@ -429,11 +445,7 @@ func dateAt(t time.Time, loc *time.Location) time.Time {
 }
 
 func naturalDays(start, end time.Time) int {
-	days := 0
-	for cursor := start; !cursor.After(end); cursor = cursor.AddDate(0, 0, 1) {
-		days++
-	}
-	return days
+	return int((civilDate(end, time.UTC).Unix()-civilDate(start, time.UTC).Unix())/86400) + 1
 }
 
 func normalizePagination(filter Filter) (limit, offset int, err error) {
@@ -513,8 +525,26 @@ func activeDimensionFilters(filter Filter) ([]dimensionFilter, error) {
 	if err := add("region", filter.Region, 255); err != nil {
 		return nil, err
 	}
-	if err := add("visitor_type", filter.Visitor, 32); err != nil {
+	visitor := strings.TrimSpace(filter.Visitor)
+	if alias := strings.TrimSpace(filter.VisitorType); alias != "" {
+		if visitor != "" && visitor != alias {
+			return nil, fmt.Errorf("%w: conflicting visitor types", ErrInvalidFilter)
+		}
+		visitor = alias
+	}
+	if visitor != "" && visitor != "old" && visitor != "new" {
+		return nil, fmt.Errorf("%w: invalid visitor type", ErrInvalidFilter)
+	}
+	if err := add("visitor_type", visitor, 32); err != nil {
 		return nil, err
+	}
+	for _, f := range []dimensionFilter{{"browser", filter.Browser}, {"os", filter.OS}, {"search_keyword", filter.Keyword}} {
+		if err := add(f.Dimension, f.Value, 255); err != nil {
+			return nil, err
+		}
+	}
+	if filter.Host != "" || filter.EntryPath != "" || (filter.IP != "" && filter.ReportType != ReportIP) {
+		return nil, fmt.Errorf("%w: unsupported detail filter for this report", ErrInvalidFilter)
 	}
 	return filters, nil
 }
@@ -526,6 +556,8 @@ func newReport(reportType string, filter Filter) Report {
 	}
 	return Report{
 		Type:      reportType,
+		Rows:      []ReportRow{},
+		Series:    []SeriesPoint{},
 		Compare:   strings.TrimSpace(filter.Compare),
 		UpdatedAt: now.UTC(),
 	}
@@ -638,6 +670,8 @@ func scaleSummary(value Summary, factor float64) Summary {
 		return Summary{}
 	}
 	return Summary{
+		NewVisitors: int64(math.Round(float64(value.NewVisitors) * factor)),
+		OldVisitors: int64(math.Round(float64(value.OldVisitors) * factor)),
 		PV:          int64(math.Round(float64(value.PV) * factor)),
 		UV:          int64(math.Round(float64(value.UV) * factor)),
 		IP:          int64(math.Round(float64(value.IP) * factor)),
@@ -649,54 +683,66 @@ func scaleSummary(value Summary, factor float64) Summary {
 	}
 }
 
-// Overview implements the overview report. It resolves dates in the site
-// timezone and never queries data outside the normalized range.
+// Overview 实现概况报表。它按站点时区解析日期，查询范围不会超出规范化后的日期区间。
 func (s *Store) V2Overview(ctx context.Context, filter Filter) (Report, error) {
 	if s == nil || s.db == nil {
 		return Report{}, ErrNilDatabase
 	}
-	resolved, err := resolveFilter(filter, time.Now().UTC())
+	s, resolved, release, err := s.resolveReport(ctx, filter, true)
 	if err != nil {
 		return Report{}, err
 	}
+	defer release()
 	report := s.newReport(ReportOverview, filter)
 	report.UpdatedAt = resolved.Now.UTC()
-	report.Coverage = newCoverage(resolved)
 	report.Columns = reportColumns
 
-	report.Summary, err = s.loadSummary(ctx, resolved)
-	if err != nil {
+	if err := s.fillSummary(ctx, &report, resolved); err != nil {
 		return Report{}, err
 	}
-	report.Series, err = s.loadSeries(ctx, resolved)
-	if err != nil {
+	if err := s.fillSeries(ctx, &report, resolved); err != nil {
 		return Report{}, err
 	}
 
 	todayStart := dateAt(resolved.Now, resolved.Loc)
-	nowEnd := resolved.Now.Add(time.Second)
-	if nowEnd.After(todayStart.AddDate(0, 0, 1)) {
-		nowEnd = todayStart.AddDate(0, 0, 1)
-	}
+	nowEnd := resolved.Now
 	yesterdayStart := todayStart.AddDate(0, 0, -1)
-	today, err := s.loadSummaryWindow(ctx, filter.SiteID, todayStart, nowEnd)
+	filters, err := activeDimensionFilters(filter)
 	if err != nil {
 		return Report{}, err
 	}
-	yesterday, err := s.loadSummaryWindow(ctx, filter.SiteID, yesterdayStart, todayStart)
+	report.Overview = &OverviewBlock{}
+	card := func(module string, start, end time.Time) (Summary, error) {
+		if len(filters) == 0 {
+			return s.cardSummary(ctx, filter.SiteID, start, end)
+		}
+		value, err := s.scopedSummary(ctx, resolved, start, end, filters, true)
+		if err == nil && value.Coverage.Accuracy == "unavailable" {
+			report.markUnavailable(value.Coverage.Reason, module)
+		}
+		return value, err
+	}
+	report.Overview.Today, err = card("overview.today", todayStart, nowEnd)
+	if err != nil {
+		return Report{}, err
+	}
+	report.Overview.Yesterday, err = card("overview.yesterday", yesterdayStart, todayStart)
 	if err != nil {
 		return Report{}, err
 	}
 	elapsed := resolved.Now.Sub(todayStart)
-	report.Overview = &OverviewBlock{Today: today, Yesterday: yesterday}
-	if elapsed >= time.Hour {
-		yesterdayEnd := yesterdayStart.Add(min(elapsed.Truncate(time.Hour), todayStart.Sub(yesterdayStart)))
-		report.Overview.YesterdayAtNow, err = s.loadSummaryWindow(ctx, filter.SiteID, yesterdayStart, yesterdayEnd)
-		if err != nil {
-			return Report{}, err
+	yesterdayEnd := yesterdayAtNow(nowEnd)
+	report.Overview.YesterdayAtNow, err = card("overview.yesterday_at_now", yesterdayStart, yesterdayEnd)
+	if err != nil {
+		return Report{}, err
+	}
+	report.Overview.YesterdayEnd = &yesterdayEnd
+	if elapsed > 0 {
+		if reason := report.Unavailable["overview.today"]; reason != "" {
+			report.markUnavailable(reason, "overview.forecast")
+		} else {
+			report.Overview.Forecast = scaleSummary(report.Overview.Today, float64(todayStart.AddDate(0, 0, 1).Sub(todayStart))/float64(elapsed))
 		}
-		report.Overview.YesterdayEnd = &yesterdayEnd
-		report.Overview.Forecast = scaleSummary(today, float64(todayStart.AddDate(0, 0, 1).Sub(todayStart))/float64(elapsed))
 	}
 
 	topFilter := filter
@@ -709,60 +755,49 @@ func (s *Store) V2Overview(ctx context.Context, filter Filter) (Report, error) {
 	topFilter.End = resolved.EndDate.Format(dateLayout)
 	topFilter.Now = resolved.Now
 
-	sourceTypeFilter := topFilter
-	sourceTypeFilter.Dimension = "source_domain"
-	sourceTypeFilter.Metric = "visits"
-	report.Overview.TopSources, _, err = s.dimensionRows(ctx, ReportDomain, sourceTypeFilter, resolved, report.Summary, []string{"source_domain"}, "", "", "visits")
-	if err != nil {
+	o := report.Overview
+	for _, ranking := range []struct {
+		module, dim, metric string
+		rows                *[]ReportRow
+	}{
+		{"overview.top_sources", "source_domain", "visits", &o.TopSources},
+		{"overview.top_keywords", "search_keyword", "visits", &o.TopKeywords},
+		{"overview.top_pages", "page", "pv", &o.TopPages},
+		{"overview.regions", "region", "pv", &o.Regions},
+		{"overview.top_isp", "isp", "pv", &o.TopISP},
+		{"overview.top_language", "language", "pv", &o.TopLanguage},
+		{"overview.top_resolution", "resolution", "pv", &o.TopResolution},
+	} {
+		topFilter.Metric = ranking.metric
+		*ranking.rows, _, err = s.dimensionRows(ctx, ranking.dim, topFilter, resolved, report.Summary, []string{ranking.dim}, ranking.metric)
+		if err := report.rowsError(ranking.module, err); err != nil {
+			return Report{}, err
+		}
+		if *ranking.rows == nil {
+			*ranking.rows = []ReportRow{}
+		}
+	}
+	topFilter.Metric = "visits"
+	o.TopLanding, err = s.landingRows(ctx, topFilter, resolved)
+	if err := report.rowsError("overview.top_landing", err); err != nil {
 		return Report{}, err
 	}
-	keywordFilter := topFilter
-	keywordFilter.Dimension = "search_keyword"
-	keywordFilter.Metric = "visits"
-	report.Overview.TopKeywords, _, err = s.dimensionRows(ctx, ReportKeyword, keywordFilter, resolved, report.Summary, []string{"search_keyword"}, "", "", "visits")
-	if err != nil {
-		return Report{}, err
+	if o.TopLanding == nil {
+		o.TopLanding = []ReportRow{}
 	}
-	pageFilter := topFilter
-	pageFilter.Dimension = "page"
-	report.Overview.TopPages, _, err = s.dimensionRows(ctx, ReportPage, pageFilter, resolved, report.Summary, []string{"page"}, "", "", "pv")
-	if err != nil {
-		return Report{}, err
+	if reason := report.Unavailable["overview.top_pages"]; reason != "" {
+		report.markUnavailable(reason, "rows")
 	}
-	landingFilter := topFilter
-	report.Overview.TopLanding, err = s.landingRows(ctx, landingFilter, resolved)
-	if err != nil {
-		return Report{}, err
+	if reason := report.Unavailable["summary"]; reason != "" {
+		report.markUnavailable(reason, "overview.new_visitors", "overview.old_visitors")
 	}
-	regionFilter := topFilter
-	regionFilter.Dimension = "region"
-	report.Overview.Regions, _, err = s.dimensionRows(ctx, ReportRegion, regionFilter, resolved, report.Summary, []string{"region"}, "", "", "pv")
-	if err != nil {
-		return Report{}, err
-	}
-	report.Overview.TopISP, _, err = s.dimensionRows(ctx, ReportISP, topFilter, resolved, report.Summary, []string{"isp"}, "", "", "pv")
-	if err != nil {
-		return Report{}, err
-	}
-	report.Overview.TopLanguage, _, err = s.dimensionRows(ctx, ReportLanguage, topFilter, resolved, report.Summary, []string{"language"}, "", "", "pv")
-	if err != nil {
-		return Report{}, err
-	}
-	report.Overview.TopResolution, _, err = s.dimensionRows(ctx, ReportResolution, topFilter, resolved, report.Summary, []string{"resolution"}, "", "", "pv")
-	if err != nil {
-		return Report{}, err
-	}
-	newVisitors, oldVisitors, err := s.reportVisitorSplit(ctx, filter.SiteID, resolved.StartAt, resolved.EndAt)
-	if err != nil {
-		return Report{}, err
-	}
-	report.Overview.NewVisitors = newVisitors
-	report.Overview.OldVisitors = oldVisitors
+	report.Overview.NewVisitors = report.Summary.NewVisitors
+	report.Overview.OldVisitors = report.Summary.OldVisitors
 	report.Rows = report.Overview.TopPages
 	return report, nil
 }
 
-// Report dispatches a canonical report type through one common entry point.
+// Report 通过统一入口分派规范化后的报表类型。
 func (s *Store) V2Report(ctx context.Context, reportType string, filter Filter) (Report, error) {
 	kind, err := ParseReportType(reportType)
 	if err != nil {
@@ -818,7 +853,7 @@ func newCoverage(filter resolvedFilter) Coverage {
 		Start:    filter.StartAt,
 		End:      filter.EndAt,
 		State:    "partial",
-		Accuracy: "exact",
+		Accuracy: "estimated",
 	}
 }
 
@@ -863,7 +898,6 @@ var visitsColumns = []Column{
 	{Key: "started_at", Label: "访问时间", Type: "datetime"},
 	{Key: "visitor_type", Label: "访客类型", Type: "text"},
 	{Key: "host", Label: "受访域名", Type: "text"},
-	{Key: "ip_display", Label: "IP 地址", Type: "text"},
 	{Key: "city", Label: "地区", Type: "text"},
 	{Key: "os", Label: "操作系统", Type: "text"},
 	{Key: "browser", Label: "浏览器", Type: "text"},

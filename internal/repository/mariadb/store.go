@@ -23,6 +23,7 @@ type Store struct {
 
 type IngestEvent struct {
 	SiteID          int64
+	Timezone        string
 	EventID         string
 	PageViewID      string
 	EventName       string
@@ -86,19 +87,35 @@ func (s *Store) Close() error { return s.db.Close() }
 func (s *Store) DB() *sql.DB  { return s.db }
 
 func (s *Store) BootstrapAdmin(ctx context.Context, username, password, name string) error {
-	username = strings.TrimSpace(username)
-	if username == "" {
-		return fmt.Errorf("admin username is required")
+	return s.bootstrapFirstAdmin(ctx, username, password, name, "示例网站", "localhost")
+}
+
+func (s *Store) BootstrapDemoAdmin(ctx context.Context, username, password string) error {
+	return s.bootstrapFirstAdmin(ctx, username, password, "测试管理员", "测试站点[demo]", "demo.gostat.local")
+}
+
+func (s *Store) bootstrapFirstAdmin(ctx context.Context, username, password, name, siteName, siteDomain string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
 	}
-	var count int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM users`).Scan(&count); err != nil {
-		return fmt.Errorf("count users: %w", err)
+	defer tx.Rollback()
+	// 此单例在迁移 008 后即存在，即使尚未创建任何用户也是如此。
+	// 建立事务读取快照前，先对该行加锁。
+	var lock string
+	if err := tx.QueryRowContext(ctx, `SELECT setting_value FROM app_settings WHERE setting_key='raw_event_retention_days' FOR UPDATE`).Scan(&lock); err != nil {
+		return fmt.Errorf("lock admin bootstrap: %w", err)
 	}
-	if count > 0 {
-		if err := s.ensureDefaultAdmin(ctx, username, password); err != nil {
-			return err
-		}
+	var initialized bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM users) OR EXISTS(SELECT 1 FROM app_settings WHERE setting_key='deployment_admin_user_id')`).Scan(&initialized); err != nil {
+		return fmt.Errorf("check admin bootstrap: %w", err)
+	}
+	if initialized {
 		return nil
+	}
+	username = strings.TrimSpace(username)
+	if username == "" || password == "" || len(password) > 72 {
+		return errors.New("initial admin requires a username and a nonempty password of at most 72 bytes")
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
@@ -109,79 +126,35 @@ func (s *Store) BootstrapAdmin(ctx context.Context, username, password, name str
 		return err
 	}
 	now := time.Now().UTC()
-	tx, err := s.db.BeginTx(ctx, nil)
+	res, err := tx.ExecContext(ctx, `INSERT INTO users(username,name,password_hash,created_at,updated_at) VALUES(?,?,?,?,?)`, username, name, hash, now, now)
+	if err != nil {
+		return fmt.Errorf("insert admin: %w", err)
+	}
+	userID, err := res.LastInsertId()
 	if err != nil {
 		return err
 	}
-	res, err := tx.ExecContext(ctx, `INSERT INTO users(username,name,password_hash,created_at,updated_at) VALUES(?,?,?,?,?)`, username, name, hash, now, now)
+	res, err = tx.ExecContext(ctx, `INSERT INTO sites(name,domain,timezone,public_key,created_at,updated_at) VALUES(?,?,?,?,?,?)`, siteName, siteDomain, "Asia/Shanghai", key, now, now)
 	if err != nil {
-		_ = tx.Rollback()
-		return fmt.Errorf("insert admin: %w", err)
-	}
-	userID, _ := res.LastInsertId()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO sites(name,domain,timezone,public_key,created_at,updated_at) VALUES(?,?,?,?,?,?)`, "示例网站", "localhost", "Asia/Shanghai", key, now, now); err != nil {
-		_ = tx.Rollback()
 		return fmt.Errorf("insert demo site: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO site_members(site_id,user_id,role,created_at) VALUES(1,?,?,?)`, userID, "owner", now); err != nil {
-		_ = tx.Rollback()
+	siteID, err := res.LastInsertId()
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO site_members(site_id,user_id,role,created_at) VALUES(?,?,'owner',?)`, siteID, userID, now); err != nil {
 		return fmt.Errorf("insert demo membership: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO app_settings(setting_key,setting_value,updated_at) VALUES('deployment_admin_user_id',?,?)`, userID, now); err != nil {
+		return fmt.Errorf("record deployment admin: %w", err)
 	}
 	return tx.Commit()
 }
 
-func (s *Store) ensureDefaultAdmin(ctx context.Context, username, password string) error {
-	var id int64
-	var hash []byte
-	err := s.db.QueryRowContext(ctx, `SELECT id,password_hash FROM users WHERE username=?`, username).Scan(&id, &hash)
-	if errors.Is(err, sql.ErrNoRows) {
-		return s.createDefaultAdmin(ctx, username, password)
-	}
-	if err != nil {
-		return fmt.Errorf("load bootstrap admin: %w", err)
-	}
-	if bcrypt.CompareHashAndPassword(hash, []byte(password)) == nil {
-		return nil
-	}
-	next, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-	if err != nil {
-		return fmt.Errorf("hash bootstrap password: %w", err)
-	}
-	if _, err := s.db.ExecContext(ctx, `UPDATE users SET password_hash=?,password_changed_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3) WHERE id=?`, next, id); err != nil {
-		return fmt.Errorf("reset bootstrap password: %w", err)
-	}
-	return nil
-}
-
-func (s *Store) createDefaultAdmin(ctx context.Context, username, password string) error {
-	var userID int64
-	if err := s.db.QueryRowContext(ctx, `SELECT id FROM users ORDER BY id LIMIT 1`).Scan(&userID); err != nil {
-		return fmt.Errorf("find existing admin: %w", err)
-	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
-	if err != nil {
-		return fmt.Errorf("hash default admin password: %w", err)
-	}
-	now := time.Now().UTC()
-	res, err := s.db.ExecContext(ctx, `INSERT INTO users(username,name,password_hash,created_at,updated_at)
-		VALUES(?,?,?,?,?)`, username, "管理员", hash, now, now)
-	if err != nil {
-		return fmt.Errorf("create default admin: %w", err)
-	}
-	newUserID, err := res.LastInsertId()
-	if err != nil {
-		return fmt.Errorf("read default admin id: %w", err)
-	}
-	var siteID int64
-	if err := s.db.QueryRowContext(ctx, `SELECT site_id FROM site_members WHERE user_id=? ORDER BY site_id LIMIT 1`, userID).Scan(&siteID); err != nil {
-		return fmt.Errorf("find default admin site: %w", err)
-	}
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO site_members(site_id,user_id,role,created_at)
-		SELECT site_id,?,role,UTC_TIMESTAMP(3) FROM site_members WHERE user_id=? AND site_id=?
-		ON DUPLICATE KEY UPDATE role=VALUES(role)`, newUserID, userID, siteID); err != nil {
-		return fmt.Errorf("grant default admin site: %w", err)
-	}
-	return nil
+func (s *Store) IsDeploymentAdmin(ctx context.Context, userID int64) (bool, error) {
+	var allowed bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM app_settings WHERE setting_key='deployment_admin_user_id' AND setting_value=?)`, strconv.FormatInt(userID, 10)).Scan(&allowed)
+	return allowed, err
 }
 
 func (s *Store) FindUser(ctx context.Context, username string) (domain.User, []byte, error) {
@@ -198,14 +171,23 @@ func (s *Store) FindUserByID(ctx context.Context, userID int64) (domain.User, []
 	return u, hash, err
 }
 
-func (s *Store) CreateAuthSession(ctx context.Context, userID int64) (string, error) {
+func (s *Store) CreateAuthSession(ctx context.Context, userID int64, verifiedHash []byte) (string, error) {
 	key, err := randomHex(32)
 	if err != nil {
 		return "", err
 	}
 	now := time.Now().UTC()
-	if _, err := s.db.ExecContext(ctx, `INSERT INTO auth_sessions(id,user_id,expires_at,created_at) VALUES(?,?,?,?)`, key, userID, now.Add(7*24*time.Hour), now); err != nil {
+	// 将会话签发与密码轮换串行化，包括在密码修改前刚完成 bcrypt 校验的登录请求。
+	result, err := s.db.ExecContext(ctx, `INSERT INTO auth_sessions(id,user_id,expires_at,created_at)
+		SELECT ?,id,?,? FROM users WHERE id=? AND password_hash=? LOCK IN SHARE MODE`, key, now.Add(7*24*time.Hour), now, userID, verifiedHash)
+	if err != nil {
 		return "", err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		if err != nil {
+			return "", err
+		}
+		return "", sql.ErrNoRows
 	}
 	return key, nil
 }
@@ -289,7 +271,13 @@ func (s *Store) CreateSite(ctx context.Context, userID int64, name, domainName, 
 }
 
 func (s *Store) GlobalSettings(ctx context.Context) (domain.GlobalSettings, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT setting_key,setting_value,updated_at FROM app_settings
+	return readGlobalSettings(ctx, s.db)
+}
+
+func readGlobalSettings(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}) (domain.GlobalSettings, error) {
+	rows, err := q.QueryContext(ctx, `SELECT setting_key,setting_value,updated_at FROM app_settings
 		WHERE setting_key IN ('raw_event_retention_days','detail_retention_days','aggregate_retention_days','ip_fact_retention_days','visitor_retention_days')
 		ORDER BY setting_key`)
 	if err != nil {
@@ -337,30 +325,8 @@ func (s *Store) GlobalSettings(ctx context.Context) (domain.GlobalSettings, erro
 }
 
 func (s *Store) UpdateGlobalSettings(ctx context.Context, settings domain.GlobalSettings) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	values := map[string]int{
-		"raw_event_retention_days": settings.RawEventRetentionDays,
-		"detail_retention_days":    settings.DetailRetentionDays,
-		"aggregate_retention_days": settings.AggregateRetentionDays,
-		"ip_fact_retention_days":   settings.IPFactRetentionDays,
-		"visitor_retention_days":   settings.VisitorRetentionDays,
-	}
-	for key, value := range values {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO app_settings(setting_key,setting_value,updated_at)
-			VALUES(?,?,UTC_TIMESTAMP(3)) ON DUPLICATE KEY UPDATE setting_value=VALUES(setting_value),updated_at=VALUES(updated_at)`,
-			key, strconv.Itoa(value)); err != nil {
-			return err
-		}
-	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO retention_runs(site_id,category,cutoff,status,started_at)
-		VALUES(0,'config',UTC_TIMESTAMP(3),'scheduled',UTC_TIMESTAMP(3))`); err != nil {
-		return err
-	}
-	return tx.Commit()
+	_, err := s.ScheduleGlobalSettings(ctx, settings)
+	return err
 }
 
 func (s *Store) UpdateSite(ctx context.Context, userID, siteID int64, name, domainName, timezone string) (domain.Site, error) {
@@ -405,14 +371,27 @@ func (s *Store) SoftDeleteSite(ctx context.Context, userID, siteID int64) error 
 	return nil
 }
 
-func (s *Store) UpdatePassword(ctx context.Context, userID int64, hash []byte) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE users SET password_hash=?,password_changed_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3) WHERE id=?`, hash, userID)
-	return err
-}
-
-func (s *Store) DeleteOtherAuthSessions(ctx context.Context, userID int64, keep string) error {
-	_, err := s.db.ExecContext(ctx, `DELETE FROM auth_sessions WHERE user_id=? AND id<>?`, userID, keep)
-	return err
+func (s *Store) UpdatePassword(ctx context.Context, userID int64, previous, hash []byte) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `UPDATE users SET password_hash=?,password_changed_at=UTC_TIMESTAMP(3),updated_at=UTC_TIMESTAMP(3) WHERE id=? AND password_hash=?`, hash, userID, previous)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return sql.ErrNoRows
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM auth_sessions WHERE user_id=?`, userID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) Audit(ctx context.Context, userID int64, action, targetType string, targetID int64, metadata string) {

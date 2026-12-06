@@ -7,28 +7,40 @@ import (
 	"io/fs"
 	"sort"
 	"strings"
+	"time"
 
 	"gostat/migrations"
 )
 
 func Migrate(ctx context.Context, db *sql.DB) error {
-	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
+	return migrateFiles(ctx, db, migrations.Files)
+}
+
+func migrateFiles(ctx context.Context, db *sql.DB, files fs.FS) error {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
 		version VARCHAR(128) NOT NULL PRIMARY KEY,
 		applied_at DATETIME(3) NOT NULL
 	) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`); err != nil {
 		return fmt.Errorf("create schema_migrations: %w", err)
 	}
 	var lock sql.NullInt64
-	if err := db.QueryRowContext(ctx, `SELECT GET_LOCK('gostat_schema_migrations', 15)`).Scan(&lock); err != nil {
+	if err := conn.QueryRowContext(ctx, `SELECT GET_LOCK('gostat_schema_migrations', 15)`).Scan(&lock); err != nil {
 		return fmt.Errorf("acquire migration lock: %w", err)
 	}
 	if !lock.Valid || lock.Int64 != 1 {
 		return fmt.Errorf("acquire migration lock: timeout")
 	}
 	defer func() {
-		_, _ = db.ExecContext(context.Background(), `SELECT RELEASE_LOCK('gostat_schema_migrations')`)
+		release, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_, _ = conn.ExecContext(release, `SELECT RELEASE_LOCK('gostat_schema_migrations')`)
 	}()
-	entries, err := fs.Glob(migrations.Files, "*.sql")
+	entries, err := fs.Glob(files, "*.sql")
 	if err != nil {
 		return fmt.Errorf("glob migrations: %w", err)
 	}
@@ -36,17 +48,17 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 	for _, name := range entries {
 		version := strings.TrimSuffix(name, ".sql")
 		var exists int
-		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, version).Scan(&exists); err != nil {
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = ?`, version).Scan(&exists); err != nil {
 			return fmt.Errorf("check migration %s: %w", version, err)
 		}
 		if exists > 0 {
 			continue
 		}
-		body, err := migrations.Files.ReadFile(name)
+		body, err := fs.ReadFile(files, name)
 		if err != nil {
 			return fmt.Errorf("read migration %s: %w", version, err)
 		}
-		tx, err := db.BeginTx(ctx, nil)
+		tx, err := conn.BeginTx(ctx, nil)
 		if err != nil {
 			return fmt.Errorf("begin migration %s: %w", version, err)
 		}

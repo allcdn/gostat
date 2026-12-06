@@ -76,6 +76,7 @@ const state = {
   site: null,
   siteSearch: "",
   account: null,
+  deploymentAdmin: false,
   route: "sites",
   preset: "today",
   range: { start: "", end: "" },
@@ -100,9 +101,11 @@ const state = {
   configSiteID: null,
   baseURL: window.location.origin,
   globalSettings: null,
+  retentionJob: null,
   runtimeSettings: null,
   ipdbUpdate: null,
   ipdbTimer: null,
+  settingsSuspended: false,
 };
 
 const TIMEZONE_GROUPS = [
@@ -120,9 +123,18 @@ document.addEventListener("DOMContentLoaded", () => {
   init();
 });
 window.addEventListener("popstate", route);
-window.addEventListener("pagehide", stopRealtime);
+window.addEventListener("pagehide", () => {
+  state.settingsSuspended = true;
+  stopRealtime();
+  clearTimeout(state.ipdbTimer);
+});
 window.addEventListener("pageshow", (event) => {
+  state.settingsSuspended = false;
   if (event.persisted && state.route === "realtime") loadReport();
+  if (event.persisted && state.route === "settings") {
+    refreshIPDBStatus(document.getElementById("ipdb-update-panel"), state.ipdbUpdate);
+    return showRetentionJob();
+  }
 });
 
 const REPORT_PAGE_SIZE = 20;
@@ -136,6 +148,12 @@ async function init() {
     const bootstrap = await api("/api/admin/bootstrap");
     state.sites = Array.isArray(bootstrap.sites) ? bootstrap.sites : [];
     state.account = bootstrap.user || null;
+    state.deploymentAdmin = bootstrap.deployment_admin === true;
+    const settingsLink = document.getElementById("settings-link");
+    const settingsRoute = state.deploymentAdmin ? "settings" : "account";
+    settingsLink.href = routeURL(settingsRoute);
+    settingsLink.dataset.route = settingsRoute;
+    settingsLink.title = state.deploymentAdmin ? "打开全局设置" : "打开账号设置";
     state.baseURL = bootstrap.base_url || window.location.origin;
     let saved;
     try { saved = Number(localStorage.getItem("gostat.site")); } catch (_) {}
@@ -209,7 +227,6 @@ function bindChrome() {
   document.getElementById("rotate-site-key").addEventListener("click", rotateSiteKey);
   document.getElementById("delete-site").addEventListener("click", deleteSite);
   document.getElementById("account-name").title = "打开账号设置";
-  document.getElementById("settings-link").title = "打开全局设置";
   document.getElementById("content").addEventListener("click", handleWorkspaceClick);
   document.getElementById("content").addEventListener("submit", handleWorkspaceSubmit);
   document.getElementById("content").addEventListener("change", handleTrendControlChange);
@@ -260,6 +277,10 @@ async function route(options = {}) {
   if (["retention", "filterip", "filterkw"].includes(key)) {
     history.replaceState(null, "", `/settings/general${window.location.search}${window.location.hash}`);
     key = "settings";
+  }
+  if (key === "settings" && !state.deploymentAdmin) {
+    key = "account";
+    history.replaceState(null, "", routeURL(key));
   }
   const available = Object.hasOwn(ROUTES, key);
   const previousRoute = state.route;
@@ -493,7 +514,7 @@ function updateChrome() {
 function renderNavigation() {
   const root = document.getElementById("report-nav");
   if (!root) return;
-  const productLinks = ["sites", "settings"].map((key) => {
+  const productLinks = ["sites", state.deploymentAdmin ? "settings" : "account"].map((key) => {
     const current = state.route === key;
     return `<a class="nav-section direct${current ? " active" : ""}" href="${escapeAttr(routeURL(key))}" data-nav-key="${key}"${current ? ' aria-current="page"' : ""}>${ROUTES[key].label}</a>`;
   }).join("");
@@ -728,33 +749,37 @@ function renderReport(payload, refreshing = false) {
 }
 
 function renderOverview(payload) {
-  const summary = payload.summary || {};
+  const missing = payload.unavailable || {};
+  const summary = missing.summary ? {} : payload.summary || {};
   const overview = payload.overview || {};
-  const today = overview.today || {};
-  const yesterday = overview.yesterday || {};
-  const forecast = overview.yesterday_at_now_end ? { ...overview.forecast, bounce_rate: null, avg_duration: null } : {};
-  const yesterdayAtNow = overview.yesterday_at_now_end ? { ...overview.yesterday_at_now, pv: null, uv: null, ip: null } : {};
+  const card = (key) => missing[`overview.${key}`] ? {} : overview[key] || {};
+  const today = card("today");
+  const yesterday = card("yesterday");
+  const forecast = overview.yesterday_at_now_end ? { ...card("forecast"), bounce_rate: null, avg_duration: null } : {};
+  const yesterdayAtNow = overview.yesterday_at_now_end ? card("yesterday_at_now") : {};
   const comparisonTime = formatDateTime(overview.yesterday_at_now_end);
   const series = payload.series || [];
+  const rank = (key, title, dimension, metric, chart) => rankingCard(title, overview[key] || [], dimension, metric, chart, missing[`overview.${key}`]);
   return `<div class="report-page">
     ${reportHeader("网站概况", "查看今日流量、趋势变化与主要来源")}
     ${filterBar()}
     <section class="metric-highlight"><span>${escapeHtml(metricLabel(state.metric))}</span><strong>${number(summary[state.metric])}</strong><small>${escapeHtml(rangeLabel())} · ${escapeHtml(visitorLabel())}</small></section>
-    ${periodCountNote()}
+    ${periodCountNote(summary.coverage || payload.coverage)}
     <section class="panel traffic-panel today-traffic-panel">
-      <div class="panel-title"><div><h2>实时概况</h2><span>全部访客 · 按网站时区统计</span></div><div class="traffic-panel-meta"><span>查询时间 ${payloadTime()}</span><button class="text-button" type="button" data-action="refresh-overview">刷新概况</button></div></div>
+      <div class="panel-title"><div><h2>实时概况</h2><span>${escapeHtml(visitorLabel())} · 按网站时区统计</span></div><div class="traffic-panel-meta"><span>查询时间 ${payloadTime()}</span><button class="text-button" type="button" data-action="refresh-overview">刷新概况</button></div></div>
       ${todayTrafficTable({today, yesterday, forecast, yesterdayAtNow})}
-      <p class="traffic-note">${comparisonTime ? `昨日同期截至 ${escapeHtml(comparisonTime)}，PV、UV、IP 暂无同口径数据。预计今日为按当前进度推算。` : "统计满 1 小时后显示今日预计值和昨日同期。"}</p>
+      ${unavailableNote(["today", "yesterday", "forecast", "yesterday_at_now"].map(key => missing[`overview.${key}`]).find(Boolean))}
+      <p class="traffic-note">${comparisonTime ? `昨日同期截至 ${escapeHtml(comparisonTime)}。预计今日按今日已过时段推算。` : "暂无昨日同期数据。"}</p>
     </section>
     <div class="report-grid overview-grid">
-      ${chartCard("流量趋势", series, true, false)}
-      ${rankingCard("搜索词 Top 10", overview.top_keywords || [], "search_keyword", "visits")}
-      ${rankingCard("来路域名 Top 10", overview.top_sources || [], "source_domain", "visits")}
-      ${rankingCard("热门页面 Top 10", overview.top_pages || [], "page")}
-      ${rankingCard("运营商分布 Top 10", overview.top_isp || [], "isp")}
-      ${rankingCard("地区分布 Top 10", overview.regions || [], "region", "pv", true)}
-      ${rankingCard("页面语言 Top 10", overview.top_language || [], "language")}
-      ${rankingCard("屏幕分辨率 Top 10", overview.top_resolution || [], "resolution")}
+      ${chartCard("流量趋势", series, true, false, missing.series)}
+      ${rank("top_keywords", "搜索词 Top 10", "search_keyword", "visits")}
+      ${rank("top_sources", "来路域名 Top 10", "source_domain", "visits")}
+      ${rank("top_pages", "热门页面 Top 10", "page")}
+      ${rank("top_isp", "运营商分布 Top 10", "isp")}
+      ${rank("regions", "地区分布 Top 10", "region", "pv", true)}
+      ${rank("top_language", "页面语言 Top 10", "language")}
+      ${rank("top_resolution", "屏幕分辨率 Top 10", "resolution")}
     </div>
   </div>`;
 }
@@ -762,7 +787,8 @@ function renderOverview(payload) {
 function renderReportPage(payload, route) {
   if (route.report === "realtime") return renderRealtimePage(payload);
   if (route.report === "visits") return renderVisitsPage(payload);
-  const summary = payload.summary || {};
+  const missing = payload.unavailable || {};
+  const summary = missing.summary ? {} : payload.summary || {};
   const rows = Array.isArray(payload.rows) ? payload.rows : [];
   const presentation = REPORT_PRESENTATION[state.route] || {};
   const dimension = presentation.dimension || dimensionLabel(route.report);
@@ -773,14 +799,14 @@ function renderReportPage(payload, route) {
     ${reportHeader(route.label, reportDescription(route) || `${rangeLabel()} · ${visitorLabel()}`)}
     ${filterBar(visitorFilter)}
       ${route.report === "ip" ? ipReportFilter() : ""}
-      ${route.report === "spider" ? spiderSummaryStrip(payload.spider || {}) : summaryStrip(summary, { source, sortable: sortable || route.report === "landing" })}
-      ${route.report === "spider" ? "" : periodCountNote()}
+      ${route.report === "spider" ? spiderSummaryStrip(payload.spider || {}, missing.spider) : summaryStrip(summary, { source, sortable: sortable || route.report === "landing" })}
+      ${route.report === "spider" ? "" : periodCountNote(summary.coverage || payload.coverage, payload.rows)}
       ${route.report === "spider" ? '<p class="report-scope-note">蜘蛛与爬虫只在本页展示，不纳入真实流量、访客和 IP 统计。</p>' : ""}
     <section class="panel report-list-panel">
-        ${reportVisual(payload, route)}
+        ${missing.rows ? "" : reportVisual(payload, route)}
       ${panelHeading(presentation.panel || route.label, presentation.description || dimension)}
-        ${route.report === "visitor" ? visitorTable(payload) : reportTable(rows, route.report)}
-      ${reportPagination(rows.length, route, payload.total)}
+        ${missing.rows ? unavailableNote(missing.rows) : route.report === "visitor" ? visitorTable(payload) : reportTable(rows, route.report)}
+      ${missing.rows ? "" : reportPagination(rows.length, route, payload.total)}
     </section>
   </div>`;
 }
@@ -860,8 +886,9 @@ function renderTrendPage(payload, route) {
     ${reportHeader(route.label, `${rangeLabel()} · ${visitorLabel()}`)}
     ${filterBar()}
     <section class="trend-controls" aria-label="趋势设置">${granularityControl()}${compareControl()}</section>
-    ${summaryStrip(summary)}
-    ${periodCountNote()}
+    ${summaryStrip(payload.unavailable?.summary ? {} : summary)}
+    ${periodCountNote(summary.coverage || payload.coverage)}
+    ${summary.compare_coverage && summary.compare_coverage.accuracy !== "exact" ? periodCountNote(summary.compare_coverage, null, "对比周期") : ""}
     ${trendPanel(payload)}
   </div>`;
 }
@@ -907,15 +934,17 @@ function trendPanel(payload) {
   const summary = payload.summary || {};
   const series = payload.series || [];
   const rows = payload.rows || [];
+  const missing = payload.unavailable || {};
+  const compare = Boolean(state.compare) && !missing["series.compare"];
   return `<section class="panel trend-panel">${panelHeading("流量趋势", state.compare ? compareLabel(state.compare) : rangeLabel())}
     <div class="panel-body">
-      ${renderTrend(series, state.metric, state.compare !== "")}
-      ${trendComparisonSummary(summary, state.metric)}
+      ${missing.series ? unavailableNote(missing.series) : renderTrend(series, state.metric, compare)}
+      ${missing.summary || missing["summary.compare"] ? "" : trendComparisonSummary(summary, state.metric)}
     </div>
   </section>
   <section class="panel">
     ${panelHeading("趋势明细", `${rangeLabel()} · 时间粒度：${granularityLabel(trendGranularity())}`)}
-    ${trendDetailTable(rows, series)}
+    ${missing.rows ? unavailableNote(missing.rows) : trendDetailTable(rows, series, compare)}
   </section>`;
 }
 
@@ -1144,7 +1173,7 @@ function realtimeDetailTable(rows, realtimeWindow) {
       <td>${realtimeCellText(row.keyword)}</td>
       <td>${realtimeCellText(sourceLabel(row))}</td>
       <td>${realtimeCellText(fullURL(row.entry_path))}</td>
-    </tr>${realtimeDetailRow(row, detailID, expanded)}`;
+    </tr>${realtimeDetailRow(row, detailID, expanded, 14, true)}`;
     }).join("")}</tbody>
   </table></div>`;
 }
@@ -1189,13 +1218,13 @@ function fullURL(value, host = state.site?.domain) {
   return "";
 }
 
-function realtimeDetailRow(row, id, expanded, columnSpan = 14) {
+function realtimeDetailRow(row, id, expanded, columnSpan, showIP = false) {
   const fields = [
     ["访问开始", formatDateTime(row.started_at)], ["最近活动", formatDateTime(row.ended_at)],
     ["访问页数", `${number(row.page_views)} 页`], ["访问时长", realtimeDuration(row)],
     ["访客类型", row.visitor_type === "new" ? "新访客" : "老访客"],
-    ["IP 地址", row.ip_display],
   ];
+  if (showIP) fields.push(["IP 地址", row.ip_display]);
   const detail = [
     ["地区 / 运营商", realtimeRegion(row)], ["客户端", [deviceLabel(row.device), row.os, row.browser].filter(Boolean).join(" · ")],
     ["受访域名", fullURL(row.host)], ["入口页", fullURL(row.entry_path)], ["出口页", fullURL(row.exit_path)],
@@ -1237,7 +1266,7 @@ function reportHeader(title, subtitle) {
 function filterBar(showVisitor = true, showDevice = false) {
   return `<section class="filter-bar">
     <div class="date-tabs" role="group" aria-label="日期范围">${[["today", "今天"], ["yesterday", "昨天"], ["7d", "近 7 天"], ["30d", "近 30 天"]].map(([key, label]) => `<button type="button" data-preset="${key}" aria-pressed="${state.preset === key}" class="${state.preset === key ? "active" : ""}">${label}</button>`).join("")}</div>
-    ${showVisitor ? `<div class="visitor-tabs" role="group" aria-label="按访客到访日期筛选">${[["all", "全部日期"], ["new", "有新访客的日期"], ["old", "有老访客的日期"]].map(([key, label]) => `<button type="button" data-visitor="${key}" aria-pressed="${state.visitor === key}" class="${state.visitor === key ? "active" : ""}">${label}</button>`).join("")}</div>` : ""}
+    ${showVisitor ? `<div class="visitor-tabs" role="group" aria-label="访客类型">${[["all", "全部访客"], ["new", "新访客"], ["old", "老访客"]].map(([key, label]) => `<button type="button" data-visitor="${key}" aria-pressed="${state.visitor === key}" class="${state.visitor === key ? "active" : ""}">${label}</button>`).join("")}</div>` : ""}
     ${showDevice ? visitsDeviceTabs() : ""}
     <form class="date-range" id="date-range-form"><label>开始日期<input id="range-start" type="date" value="${escapeAttr(state.range.start)}" required></label><span aria-hidden="true">至</span><label>结束日期<input id="range-end" type="date" value="${escapeAttr(state.range.end)}" required></label><button class="solid-button" type="submit">应用</button></form>
   </section>`;
@@ -1271,7 +1300,8 @@ function summaryStrip(summary, { source = false, sortable = true } = {}) {
   return `<section class="summary-strip${metrics.length === 3 ? " three" : ""}">${metrics.map((metric) => summaryCell(metricLabel(metric), summary[metric], sortable ? metric : "")).join("")}</section>`;
 }
 
-function spiderSummaryStrip(summary) {
+function spiderSummaryStrip(summary, reason) {
+  if (reason) return unavailableNote(reason, "蜘蛛统计");
   return `<section class="summary-strip spider-summary-strip">
     ${summaryCell("蜘蛛/爬虫种类", summary.crawler_types)}
     ${summaryCell("爬取次数", summary.crawl_count)}
@@ -1288,11 +1318,12 @@ function summaryCell(label, value, metric = "") {
   return `<button class="summary-cell${active ? " active" : ""}" type="button" data-summary-metric="${metric}" aria-pressed="${active}" title="${action}">${body}</button>`;
 }
 
-function chartCard(title, series, large = false, showComparison = false) {
-  return `<section class="panel chart-card ${large ? "wide" : ""}">${panelHeading(title, `${metricLabel(state.metric)} · ${rangeLabel()} · 可切换指标`)}<div class="panel-body">${renderTrend(series, state.metric, showComparison)}</div></section>`;
+function chartCard(title, series, large = false, showComparison = false, reason) {
+  return `<section class="panel chart-card ${large ? "wide" : ""}">${panelHeading(title, `${metricLabel(state.metric)} · ${rangeLabel()} · 可切换指标`)}<div class="panel-body">${reason ? unavailableNote(reason) : renderTrend(series, state.metric, showComparison)}</div></section>`;
 }
 
-function rankingCard(title, rows, dimension, metric = "pv", chart = false) {
+function rankingCard(title, rows, dimension, metric = "pv", chart = false, reason) {
+  if (reason) return `<section class="panel ranking-card ${chart ? "wide" : ""}">${panelHeading(title, "当前日期范围")}${unavailableNote(reason)}</section>`;
   if (!rows.length) return `<section class="panel ranking-card ${chart ? "wide" : ""}">${panelHeading(title, "当前日期范围")}<div class="table-empty-state"><strong>当前周期没有数据</strong><span>调整时间范围或等待新的访问后再查看。</span></div></section>`;
   const labelOf = (row) => {
     if (dimension === "page") return row.label && row.label !== row.key ? row.label : fullURL(row.key || row.label) || "未记录标题";
@@ -1490,9 +1521,8 @@ function comparisonRate(current, previous) {
   return `${change > 0 ? "+" : ""}${change.toFixed(2)}%`;
 }
 
-function trendDetailTable(rows, series) {
+function trendDetailTable(rows, series, showComparison = state.compare !== "") {
   if (!rows.length) return `<div class="table-empty-state"><strong>当前周期没有趋势数据</strong><span>调整日期范围或时间粒度后再试。</span></div>`;
-  const showComparison = state.compare !== "";
   const rowLabel = (row, index) => {
     const point = series[index];
     return point && trendGranularity() === "hour" && state.range.start !== state.range.end ? trendBucketLabel(point.start, point.end) : row.label;
@@ -1536,7 +1566,10 @@ function globalSettingsPage() {
       <label><span>访客首次事实</span><small>用于新访客与老访客判断</small><span class="input-with-unit"><input id="global-retention-visitor" type="number" min="0" max="3650" value="${escapeAttr(settings.visitor_retention_days ?? 0)}" required><b>天</b></span></label>
       <div class="retention-form-foot"><div class="form-actions"><button class="solid-button" type="submit">保存全局周期</button></div></div>
     </form>
-    <div class="notice-box"><strong>保存规则</strong><span>聚合数据和访客首次事实填 0 表示不自动清理；原始事件、会话明细和 IP 指纹为 1 至 3650 天，会话明细不能短于原始事件。</span></div>
+    <div class="notice-box"><strong>保存规则</strong><span>聚合数据和访客首次事实填 0 表示不自动清理。原始事件、会话明细和 IP 指纹为 1 至 3650 天。会话明细不能短于原始事件，有限的聚合周期不能短于会话明细。</span></div>
+    <div class="panel-title"><h2 id="retention-job-title">清理任务</h2><button class="text-icon-button" id="retention-job-refresh" type="button" aria-label="刷新清理任务" title="刷新清理任务" hidden>${refreshIcon()}</button></div>
+    <div id="retention-job-details" aria-live="polite"></div>
+    <p id="retention-job-message" class="metric-data-note" role="status"></p>
   </section>
   <section class="panel settings-panel global-settings-panel connection-settings-panel"><div class="settings-panel-head"><div><h2>连接配置</h2><p>保存前测试 MariaDB、Redis 和 QQWry IPDB，重启服务后应用。</p></div><span id="runtime-restart-status" class="settings-scope" role="status"${connections.restart_required ? "" : " hidden"}>已保存，等待重启</span></div>
     <form id="runtime-settings-form" class="runtime-form">
@@ -1568,7 +1601,8 @@ function globalSettingsPage() {
       <div><span>采集 worker</span><strong>${number(runtime.workers || 0)} 个</strong></div>
       <div><span>采集限流</span><strong>${number(runtime.collect_rate_per_minute || 0)} 次 / 分钟</strong></div>
       <div><span>登录限流</span><strong>${number(runtime.login_rate_per_minute || 0)} 次 / 分钟</strong></div>
-      <div><span>转发头</span><strong>${runtime.trust_proxy_headers ? "已信任" : "未信任"}</strong></div>
+      <div><span>限流身份</span><strong>${runtime.trust_proxy_headers ? "指定代理的 XFF 或 TCP 对端" : "TCP 对端"}</strong></div>
+      <div><span>采集跨站限流</span><strong>${number(runtime.collect_peer_rate_per_minute || 0)} 次 / 分钟</strong></div>
       <div><span>安全 Cookie</span><strong>${runtime.secure_cookies ? "已开启" : "未开启"}</strong></div>
       <div><span>Prometheus</span><strong>${runtime.metrics_enabled ? "已启用" : "未配置"}</strong></div>
       <div><span>IP 库</span><strong id="runtime-geo-ready">${state.ipdbUpdate?.build_time ? "已加载" : "未加载"}</strong></div>
@@ -1585,12 +1619,15 @@ function ipdbUpdatePanel(status) {
   </section>`;
 }
 
+function settingsDateTime(value) {
+  return value ? new Date(value).toLocaleString("zh-CN", { hour12: false }) : "—";
+}
+
 function ipdbStatusDetails(status) {
-  const date = (value) => value ? new Date(value).toLocaleString("zh-CN", { hour12: false }) : "—";
   const results = { updated: "已更新", unchanged: "已是最新版本", failed: "更新失败" };
-  const version = status.version || (status.build_time ? date(status.build_time) : "未加载");
+  const version = status.version || (status.build_time ? settingsDateTime(status.build_time) : "未加载");
   const result = status.running ? "正在下载和校验" : (results[status.result] || "尚未检查");
-  return `<dl class="ipdb-status-grid"><div><dt>当前版本</dt><dd>${escapeHtml(version)}</dd></div><div><dt>最近成功更新</dt><dd>${escapeHtml(date(status.last_updated_at))}</dd></div><div><dt>最近检查</dt><dd>${escapeHtml(date(status.last_checked_at))}</dd></div><div><dt>下次更新</dt><dd>${status.interval_hours ? escapeHtml(date(status.next_update_at)) : "已关闭"}</dd></div></dl>
+  return `<dl class="ipdb-status-grid"><div><dt>当前版本</dt><dd>${escapeHtml(version)}</dd></div><div><dt>最近成功更新</dt><dd>${escapeHtml(settingsDateTime(status.last_updated_at))}</dd></div><div><dt>最近检查</dt><dd>${escapeHtml(settingsDateTime(status.last_checked_at))}</dd></div><div><dt>下次更新</dt><dd>${status.interval_hours ? escapeHtml(settingsDateTime(status.next_update_at)) : "已关闭"}</dd></div></dl>
     <p class="ipdb-result${status.result === "failed" && !status.running ? " error" : ""}">${escapeHtml(result)}${status.error && !status.running ? ` · ${escapeHtml(status.error)}` : ""}<span>${escapeHtml(status.path)}</span></p>`;
 }
 
@@ -1601,7 +1638,7 @@ function runtimePasswordField(service) {
 
 function accountSetting() {
   return `<section class="panel settings-panel"><div class="settings-panel-head"><div><h2>账户信息</h2><p>当前登录的管理员账户。</p></div></div><div class="key-value-list"><div><span>用户名</span><strong>${escapeHtml(state.account?.username || "gostat")}</strong></div><div><span>显示名称</span><strong>${escapeHtml(state.account?.name || "管理员")}</strong></div><div><span>网站数量</span><strong>${number(state.sites.length)}</strong></div></div></section>
-    <section class="panel settings-panel"><div class="settings-panel-head"><div><h2>修改密码</h2><p>新密码至少 12 个字符。修改成功后需要重新登录。</p></div></div><form id="account-password-form" class="form-stack"><label>当前密码<input id="password-current" type="password" autocomplete="current-password" required></label><label>新密码<input id="password-new" type="password" autocomplete="new-password" minlength="12" required></label><label>确认新密码<input id="password-confirm" type="password" autocomplete="new-password" minlength="12" required></label><div class="form-actions"><button class="solid-button" type="submit">更新密码</button></div></form></section>
+    <section class="panel settings-panel"><div class="settings-panel-head"><div><h2>修改密码</h2><p>新密码的 UTF-8 长度须为 12 至 72 字节。修改成功后需要重新登录。</p></div></div><form id="account-password-form" class="form-stack"><label>当前密码<input id="password-current" type="password" autocomplete="current-password" required></label><label>新密码<input id="password-new" type="password" autocomplete="new-password" required></label><label>确认新密码<input id="password-confirm" type="password" autocomplete="new-password" required></label><div class="form-actions"><button class="solid-button" type="submit">更新密码</button></div></form></section>
     <section class="panel settings-panel"><div class="settings-panel-head"><div><h2>操作记录</h2><p>最近 100 条网站与账户操作。</p></div></div><div class="audit-list" id="account-audit"><span class="muted">正在读取操作记录</span></div></section>`;
 }
 
@@ -1624,7 +1661,9 @@ function renderExportView() {
 }
 
 function exportQuery() {
-  return new URLSearchParams({ site_id: String(state.site.id), start: state.range.start, end: state.range.end }).toString();
+  const params = new URLSearchParams({ site_id: String(state.site.id), start: state.range.start, end: state.range.end });
+  if (state.visitor !== "all") params.set("visitor", state.visitor);
+  return params.toString();
 }
 
 async function downloadReport(button) {
@@ -1907,6 +1946,7 @@ function hideChartTooltip(root) {
 }
 
 function handleWorkspaceClick(event) {
+  if (event.target.closest("#retention-job-refresh")) return refreshRetentionJob();
   const updateIPDB = event.target.closest('[data-action="update-ipdb"]');
   if (updateIPDB) {
     changeIPDBUpdates(updateIPDB, "POST");
@@ -2078,7 +2118,10 @@ async function loadGlobalSettings() {
     state.globalSettings = settings;
     state.runtimeSettings = runtime;
     state.ipdbUpdate = ipdb;
-    if (state.route === "settings") renderSettingsView();
+    if (state.route === "settings") {
+      renderSettingsView();
+      await showRetentionJob(settings.config_version);
+    }
   } catch (error) {
     if (!error.auth && requestID === state.requestID && state.route === "settings") {
       renderPageState("error", "设置加载失败", error.message, "重新加载", loadGlobalSettings);
@@ -2086,8 +2129,64 @@ async function loadGlobalSettings() {
   }
 }
 
+function showRetentionJob(id) {
+  state.retentionJob = { id, loading: false };
+  return refreshRetentionJob();
+}
+
+async function refreshRetentionJob() {
+  const task = state.retentionJob;
+  const button = document.getElementById("retention-job-refresh");
+  if (!button?.isConnected || state.settingsSuspended || !task || task.loading) return;
+  const details = document.getElementById("retention-job-details");
+  const message = document.getElementById("retention-job-message");
+  task.loading = true;
+  button.hidden = false;
+  button.disabled = true;
+  message.textContent = "正在读取任务进度";
+  const current = () => button.isConnected && !state.settingsSuspended && state.retentionJob === task;
+  try {
+    if (task.id == null) {
+      // 恢复的浏览器页面可能早于在其他标签页中保存的策略。
+      const settings = await api("/api/admin/global-settings");
+      if (!current()) return;
+      task.id = settings.config_version;
+    }
+    if (button.dataset.jobId !== String(task.id)) {
+      button.dataset.jobId = String(task.id);
+      details.innerHTML = "";
+      document.getElementById("retention-job-title").textContent = task.id ? `清理任务 #${task.id}` : "清理任务";
+    }
+    if (!task.id) {
+      button.hidden = task.id === 0;
+      message.textContent = task.id === 0 ? "暂无配置清理任务" : "服务端未提供清理任务编号";
+      return;
+    }
+    const job = await api(`/api/admin/retention-jobs/${encodeURIComponent(task.id)}`);
+    if (!current()) return;
+    details.innerHTML = retentionJobDetails(job);
+    message.textContent = "";
+  } catch (error) {
+    if (current() && !error.auth) {
+      const stale = details.innerHTML ? "，仍显示上次结果" : "";
+      message.textContent = `任务进度读取失败${stale}。${error.message}`;
+    }
+  } finally {
+    task.loading = false;
+    if (current()) button.disabled = false;
+  }
+}
+
+function retentionJobDetails(job) {
+  const labels = { scheduled: "等待执行", running: "正在清理", complete: "已完成", failed: "清理失败", superseded: "已被新配置替换" };
+  const status = Object.hasOwn(labels, job.status) ? labels[job.status] : "未知状态";
+  return `<dl class="ipdb-status-grid"><div><dt>任务状态</dt><dd>${status}</dd></div><div><dt>已删除行数</dt><dd>${number(job.deleted_rows)}</dd></div>
+    <div><dt>计划时间</dt><dd>${settingsDateTime(job.scheduled_at)}</dd></div><div><dt>结束时间</dt><dd>${settingsDateTime(job.finished_at)}</dd></div></dl>
+    ${job.error ? `<p class="form-error">错误摘要：${escapeHtml(job.error)}</p>` : ""}`;
+}
+
 function refreshIPDBStatus(panel, status) {
-  if (!panel?.isConnected) return;
+  if (!panel?.isConnected || state.settingsSuspended) return;
   clearTimeout(state.ipdbTimer);
   state.ipdbUpdate = status;
   const details = panel.querySelector("#ipdb-update-status");
@@ -2098,7 +2197,7 @@ function refreshIPDBStatus(panel, status) {
   button.textContent = status.running ? "正在更新" : "立即更新";
   document.getElementById("runtime-geo-ready").textContent = status.build_time ? "已加载" : "未加载";
   state.ipdbTimer = setTimeout(async () => {
-    if (!panel.isConnected) return;
+    if (!panel.isConnected || state.settingsSuspended) return;
     try {
       refreshIPDBStatus(panel, await api("/api/admin/ipdb-updates"));
     } catch (error) {
@@ -2189,7 +2288,7 @@ function renderRuntimeChecks(checks) {
 
 async function deleteSiteFromList(id, button) {
   const site = state.sites.find((item) => Number(item.id) === id);
-  if (!site || button?.disabled || !window.confirm(`确定删除“${site.name}”吗？删除后将停止采集，并进入后台清理流程。`)) return;
+  if (!site || button?.disabled || !window.confirm(`确定删除“${site.name}”吗？网站将停止采集并移出列表。已有数据仍按全局保存周期保留。`)) return;
   if (button) button.disabled = true;
   try {
     await api(`/api/admin/sites/${site.id}`, { method: "DELETE" });
@@ -2283,8 +2382,9 @@ async function changePassword(event) {
     toast("两次新密码输入不一致", true);
     return;
   }
-  if (new TextEncoder().encode(next).length > 72) {
-    toast("新密码不能超过 72 字节", true);
+  const byteLength = new TextEncoder().encode(next).length;
+  if (byteLength < 12 || byteLength > 72) {
+    toast("新密码的 UTF-8 长度须为 12 至 72 字节", true);
     return;
   }
   const button = event.target.querySelector('button[type="submit"]');
@@ -2302,13 +2402,7 @@ async function changePassword(event) {
     toast(error.message, true);
     return;
   }
-  try {
-    await api("/api/auth/logout", { method: "POST" });
-    window.location.replace("/login");
-  } catch (error) {
-    button.textContent = "密码已更新";
-    toast("密码已更新，但当前会话退出失败，请使用顶栏退出登录。", true);
-  }
+  window.location.replace("/login");
 }
 
 async function saveGlobalRetention(event) {
@@ -2326,6 +2420,10 @@ async function saveGlobalRetention(event) {
     toast("会话明细不能短于原始事件周期", true);
     return;
   }
+  if (payload.aggregate_retention_days > 0 && payload.aggregate_retention_days < payload.detail_retention_days) {
+    toast("有限的聚合数据保存周期不能短于会话明细周期", true);
+    return;
+  }
   const current = state.globalSettings.retention;
   const changed = Object.entries(payload).filter(([key, days]) => days !== current[key]);
   if (!changed.length) {
@@ -2338,10 +2436,12 @@ async function saveGlobalRetention(event) {
   button.textContent = "正在保存";
   try {
     const response = await api("/api/admin/global-settings", { method: "PUT", body: JSON.stringify(payload) });
-    state.globalSettings.retention = response.retention;
+    if (!form.isConnected) return;
+    Object.assign(state.globalSettings, response);
     toast("全局保存周期已更新");
+    return showRetentionJob(response.job_id ?? response.config_version);
   } catch (error) {
-    toast(error.message, true);
+    if (form.isConnected && !error.auth) toast(error.message, true);
   } finally {
     button.disabled = false;
     button.textContent = "保存全局周期";
@@ -2614,20 +2714,16 @@ function todayTrafficTable(values) {
     ["bounce_rate", "跳出率", "percent"],
     ["avg_duration", "平均访问时长", "duration"],
   ];
-  const baseline = values.yesterdayAtNow || {};
   return `<div class="today-traffic-grid"><div class="today-traffic-grid-head"><span>时间</span>${columns.map(([, label, , short]) => `<span>${escapeHtml(short || label)}</span>`).join("")}</div>
-    ${rows.map(([key, label, data]) => `<div class="today-traffic-grid-row" data-traffic-row="${key}"><span class="today-traffic-period">${escapeHtml(label)}</span>${columns.map(([field, label, type]) => `<div class="today-traffic-value" data-field="${field}"><span>${escapeHtml(label)}</span><strong>${trafficValue(data?.[field], type, key === "today" ? baseline?.[field] : null)}</strong></div>`).join("")}</div>`).join("")}
+    ${rows.map(([key, label, data]) => `<div class="today-traffic-grid-row" data-traffic-row="${key}"><span class="today-traffic-period">${escapeHtml(label)}</span>${columns.map(([field, label, type]) => `<div class="today-traffic-value" data-field="${field}"><span>${escapeHtml(label)}</span><strong>${trafficValue(field === "bounce_rate" && !data?.bounce_rate_available ? null : data?.[field], type)}</strong></div>`).join("")}</div>`).join("")}
   </div>`;
 }
 
-function trafficValue(value, type, baseline) {
+function trafficValue(value, type) {
   if (value == null || !Number.isFinite(Number(value))) return "—";
   if (type === "percent") return `${(Number(value || 0) * 100).toFixed(0)}%`;
   if (type === "duration") return durationClock(value);
-  const current = Number(value || 0);
-  const previous = baseline === null || baseline === undefined ? null : Number(baseline || 0);
-  const delta = previous === null ? "" : current === previous ? "" : `<small class="${current > previous ? "up" : "down"}">${current > previous ? "↑" : "↓"}</small>`;
-  return `${number(current)}${delta}`;
+  return number(value);
 }
 
 function durationClock(seconds) {
@@ -2666,16 +2762,32 @@ function metricLabel(key) {
 }
 
 function visitorLabel() {
-  return { all: "全部访客", new: "有新访客的日期", old: "有老访客的日期" }[state.visitor];
+  return { all: "全部访客", new: "新访客", old: "老访客" }[state.visitor];
 }
 
 function rangeLabel() {
   return state.range.start === state.range.end ? state.range.start : `${state.range.start} 至 ${state.range.end}`;
 }
 
-function periodCountNote() {
-  if (state.range.start === state.range.end) return "";
-  return '<p class="metric-data-note">周期汇总的 UV 和 IP 按日累计，同一访客或 IP 跨天会重复计入。</p>';
+function unavailableNote(reason, label = "当前筛选") {
+  if (!reason) return "";
+  const detail = reason === "detail_coverage_unavailable" ? "该时段的明细覆盖不足" :
+    reason === "joint_dimension_unavailable" ? "所选周期缺少该筛选组合的统计，可缩短日期范围或减少筛选条件" : "该时段缺少所需统计";
+  return `<p class="metric-data-note" role="status">${escapeHtml(label)}的数据不可用。${detail}。</p>`;
+}
+
+function periodCountNote(coverage, rows, label = "所选周期") {
+  if (!coverage) return "";
+  if (coverage.accuracy === "unavailable") return unavailableNote(coverage.reason || "unavailable", label);
+  const notes = [];
+  if (coverage.state === "partial") notes.push("仅覆盖可追溯的数据");
+  if (coverage.reason === "archived_ip") notes.push("独立 IP 包含历史归档估算");
+  else if (coverage.accuracy === "estimated") notes.push("去重指标为估算值");
+  if (rows?.some((row) => row.accuracy === "estimated")) notes.push("部分明细为估算值");
+  if (!notes.length) return "";
+  const range = coverage.start && coverage.end && coverage.start !== coverage.end
+    ? `（${formatDateTime(coverage.start)} 至 ${formatDateTime(coverage.end)} 前）` : "";
+  return `<p class="metric-data-note">${escapeHtml(label + range)}：${notes.join("，")}。</p>`;
 }
 
 function bucketLabel(value) {

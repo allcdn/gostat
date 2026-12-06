@@ -1,0 +1,202 @@
+# gostat BenchmarkCollectionPipeline。终端输出按运行顺序收集。
+# 资源占用时间：2026-12-02 23:13:36 至 23:30:09，Asia/Shanghai（UTC+08:00）。
+# MariaDB 10.11.19-MariaDB-ubu2204，REPEATABLE-READ，innodb_flush_log_at_trx_commit=1。
+# Redis 测试 Compose 项目 gostat-audit-20261202，DB13，appendonly=yes，appendfsync=everysec。
+# Go 1.26.11。每轮测试包含 16 个 HTTP 客户端、4 个消费者、116 PV/s 和 2320 对页面浏览/离开事件。
+# 基线 DSN 查询参数为 parseTime=true&loc=UTC&charset=utf8mb4。启用插值后增加 &interpolateParams=true。
+# 命令（第 1 轮）
+# GOSTAT_TEST_PIPELINE_PV_PER_SEC=116 GOSTAT_TEST_REDIS_ADDR=172.23.0.4:6379 go test -tags=integration ./cmd/gostat -run '^$' -bench '^BenchmarkCollectionPipeline$' -benchtime=2320x -count=1 -timeout=5m
+# 第 2 至第 7 轮使用 go test -c -tags=integration ./cmd/gostat 构建的二进制，并沿用相同测试参数。
+# 二进制参数：-test.run '^$' -test.bench '^BenchmarkCollectionPipeline$' -test.benchtime=2320x -test.count=1 -test.timeout=5m
+# drain-s = 从最后一个 HTTP 响应到确认源 Stream 为空的耗时（每 100 毫秒轮询一次）。
+# drained-PV/s = 实测 PV /（流量开始至源 Stream 为空的耗时）。end-to-end-s 表示该时间区间。
+# 下方的 real/user/sys 是 shell time -p 对整个测试二进制的计时结果，包括预热和测试夹具清理。
+
+
+# 1  原始锁顺序，驱动插值关闭，使用 go test（增加计数器和 MariaDB 测试夹具清理前）
+goos: linux
+goarch: amd64
+pkg: gostat/cmd/gostat
+cpu: AMD Ryzen 9 PRO 8945HS w/ Radeon 780M Graphics
+BenchmarkCollectionPipeline-16    	    2320	  11182431 ns/op	       116.0 HTTP-PV/s	         4.000 HTTP-p95-ms	         6.000 HTTP-p99-ms	       405.5 bytes/event	         5.946 drain-s	        89.43 drained-PV/s	       584.0 max-sampled-backlog	        19.00 store-p95-ms	        31.00 store-p99-ms	      1499 store-retries
+PASS
+ok  	gostat/cmd/gostat	33.137s
+
+# 2  原始锁顺序，驱动插值关闭，使用带测量代码的二进制
+goos: linux
+goarch: amd64
+pkg: gostat/cmd/gostat
+cpu: AMD Ryzen 9 PRO 8945HS w/ Radeon 780M Graphics
+BenchmarkCollectionPipeline-16    	    2320	  10837212 ns/op	       116.0 HTTP-PV/s	         3.000 HTTP-p95-ms	         4.000 HTTP-p99-ms	       405.5 bytes/event	         5.147 drain-s	        92.27 drained-PV/s	        25.14 end-to-end-s	      1749 leave-before-view	       687.0 max-sampled-backlog	        15.00 store-p95-ms	        20.00 store-p99-ms	      1749 store-retries
+PASS
+
+# 3  原始锁顺序，驱动插值开启
+goos: linux
+goarch: amd64
+pkg: gostat/cmd/gostat
+cpu: AMD Ryzen 9 PRO 8945HS w/ Radeon 780M Graphics
+BenchmarkCollectionPipeline-16    	    2320	  11184097 ns/op	       116.0 HTTP-PV/s	         3.000 HTTP-p95-ms	         4.000 HTTP-p99-ms	       405.5 bytes/event	         5.952 drain-s	        89.41 drained-PV/s	        25.95 end-to-end-s	      1943 leave-before-view	       689.0 max-sampled-backlog	         9.000 store-p95-ms	        11.00 store-p99-ms	      1943 store-retries
+PASS
+
+# 4  先锁定会话再读取页面，驱动插值关闭
+goos: linux
+goarch: amd64
+pkg: gostat/cmd/gostat
+cpu: AMD Ryzen 9 PRO 8945HS w/ Radeon 780M Graphics
+BenchmarkCollectionPipeline-16    	    2320	  10401256 ns/op	       116.0 HTTP-PV/s	         3.000 HTTP-p95-ms	         4.000 HTTP-p99-ms	       405.5 bytes/event	         4.136 drain-s	        96.14 drained-PV/s	        24.13 end-to-end-s	        31.00 leave-before-view	        15.00 max-sampled-backlog	        20.00 store-p95-ms	        24.00 store-p99-ms	        31.00 store-retries
+PASS
+
+# 5  先锁定会话再读取页面，驱动插值开启
+goos: linux
+goarch: amd64
+pkg: gostat/cmd/gostat
+cpu: AMD Ryzen 9 PRO 8945HS w/ Radeon 780M Graphics
+BenchmarkCollectionPipeline-16    	    2320	   8663035 ns/op	       116.0 HTTP-PV/s	         3.000 HTTP-p95-ms	         4.000 HTTP-p99-ms	       405.5 bytes/event	         0.1025 drain-s	       115.4 drained-PV/s	        20.10 end-to-end-s	         3.000 leave-before-view	         4.000 max-sampled-backlog	        10.00 store-p95-ms	        12.00 store-p99-ms	         3.000 store-retries
+PASS
+real 22.49
+user 7.04
+sys 12.24
+
+# 6  先锁定会话再读取页面，驱动插值开启，重复测试
+goos: linux
+goarch: amd64
+pkg: gostat/cmd/gostat
+cpu: AMD Ryzen 9 PRO 8945HS w/ Radeon 780M Graphics
+BenchmarkCollectionPipeline-16    	    2320	   8662416 ns/op	       116.0 HTTP-PV/s	         3.000 HTTP-p95-ms	         4.000 HTTP-p99-ms	       405.5 bytes/event	         0.1012 drain-s	       115.4 drained-PV/s	        20.10 end-to-end-s	         2.000 leave-before-view	         3.000 max-sampled-backlog	        10.00 store-p95-ms	        12.00 store-p99-ms	         2.000 store-retries
+PASS
+real 22.39
+user 7.21
+sys 12.08
+
+# 7  先锁定会话再读取页面，驱动插值关闭，重复测试
+goos: linux
+goarch: amd64
+pkg: gostat/cmd/gostat
+cpu: AMD Ryzen 9 PRO 8945HS w/ Radeon 780M Graphics
+BenchmarkCollectionPipeline-16    	    2320	  10838407 ns/op	       116.0 HTTP-PV/s	         3.000 HTTP-p95-ms	         4.000 HTTP-p99-ms	       405.5 bytes/event	         5.149 drain-s	        92.26 drained-PV/s	        25.15 end-to-end-s	        14.00 leave-before-view	        13.00 max-sampled-backlog	        20.00 store-p95-ms	        23.00 store-p99-ms	        14.00 store-retries
+PASS
+real 27.61
+user 8.87
+sys 18.61
+BenchmarkCollectionPipeline
+Source main at 59edb1051ad1232d03e5ccbfcc2981f8410d0aff with the working tree as built.
+Binary SHA-256 21a273ad2413ff975f9393d6303dfbd7612f8ae65eea674e2233c57efb256d92
+Go 1.26.11 linux/amd64, AMD Ryzen 9 PRO 8945HS w/ Radeon 780M Graphics
+Linked driver github.com/go-sql-driver/mysql v1.10.2 (verified by go version -m).
+Compose project gostat-audit-20261202
+MariaDB 10.11.19-MariaDB-ubu2204, 172.23.0.3:3306/gostat_test, REPEATABLE-READ, innodb_flush_log_at_trx_commit=1
+Redis 7.4.12, 172.23.0.4:6379 DB13, appendonly=yes, appendfsync=everysec
+DSN options parseTime=true&loc=UTC&charset=utf8mb4&interpolateParams=true
+Traffic 116 PV/s, 2320 page_view/page_leave pairs per measured run, 16 HTTP clients, 4 consumers.
+Build: go test -mod=readonly -c -tags=integration -o pipeline.test ./cmd/gostat
+Run: time -p ./pipeline.test -test.run '^$' -test.bench '^BenchmarkCollectionPipeline$' -test.benchtime=2320x -test.count=1 -test.timeout=5m
+Environment variables GOSTAT_TEST_PIPELINE_PV_PER_SEC=116, GOSTAT_TEST_REDIS_ADDR=172.23.0.4:6379, GOSTAT_TEST_DB_DSN points to the MariaDB target and options above.
+DB13 exclusive from 2026-12-02 23:47:16 +0800 until 2026-12-02 23:49:34 +0800. DBSIZE=0 before and after.
+Cleanup verified for site IDs 26 through 29 (warm-up and measured runs). Site rows=0, rows across all 11 associated tables=0.
+drain-s is measured from the last completed HTTP request until the stream is observed empty, polled every 100 ms.
+end-to-end-s is measured from the start of traffic until the stream is observed empty. drained-PV/s equals 2320 divided by that interval.
+real is wall time of the full test binary, including warm-up, assertions and cleanup.
+
+Run 1, launched 2026-12-02 23:47:29.761 +0800
+goos: linux
+goarch: amd64
+pkg: gostat/cmd/gostat
+cpu: AMD Ryzen 9 PRO 8945HS w/ Radeon 780M Graphics
+BenchmarkCollectionPipeline-16    	    2320	  10837260 ns/op	       116.0 HTTP-PV/s	         3.000 HTTP-p95-ms	         4.000 HTTP-p99-ms	       405.5 bytes/event	         5.147 drain-s	        92.27 drained-PV/s	        25.14 end-to-end-s	         2.000 leave-before-view	         3.000 max-sampled-backlog	        10.00 store-p95-ms	        16.00 store-p99-ms	         2.000 store-retries
+PASS
+real 27.49
+user 7.21
+sys 12.20
+
+Run 2, launched 2026-12-02 23:48:33.157 +0800
+goos: linux
+goarch: amd64
+pkg: gostat/cmd/gostat
+cpu: AMD Ryzen 9 PRO 8945HS w/ Radeon 780M Graphics
+BenchmarkCollectionPipeline-16    	    2320	  10402228 ns/op	       116.0 HTTP-PV/s	         3.000 HTTP-p95-ms	         4.000 HTTP-p99-ms	       405.5 bytes/event	         4.139 drain-s	        96.13 drained-PV/s	        24.13 end-to-end-s	        33.00 leave-before-view	        31.00 max-sampled-backlog	        12.00 store-p95-ms	        20.00 store-p99-ms	        33.00 store-retries
+PASS
+real 26.45
+user 7.14
+sys 12.53
+
+MariaDB ANALYZE FORMAT=JSON (scripts/bench-first-visit.sql)
+Table	Op	Msg_type	Msg_text
+gostat_test.bench_views	analyze	status	OK
+gostat_test.bench_first	analyze	status	OK
+COUNT(*)
+5
+first_bucket
+2026-11-01
+ANALYZE
+{
+  "query_optimization": {
+    "r_total_time_ms": 0.179818858
+  },
+  "query_block": {
+    "select_id": 1,
+    "r_loops": 1,
+    "r_total_time_ms": 22.3156187,
+    "nested_loop": [
+      {
+        "table": {
+          "table_name": "bench_views",
+          "access_type": "ALL",
+          "possible_keys": [
+            "uq_page_views_event",
+            "uq_page_views_view",
+            "idx_page_views_site_time",
+            "idx_page_views_site_path",
+            "idx_page_views_site_host",
+            "idx_page_views_site_ip",
+            "idx_page_views_site_session",
+            "idx_page_views_site_ip_address",
+            "idx_page_ip_expiry"
+          ],
+          "r_loops": 1,
+          "rows": 50046,
+          "r_rows": 50000,
+          "r_table_time_ms": 17.45148897,
+          "r_other_time_ms": 4.860003927,
+          "r_engine_stats": {
+            "pages_accessed": 1285
+          },
+          "filtered": 50,
+          "r_filtered": 0.01,
+          "attached_condition": "bench_views.site_id = 1 and bench_views.visitor_key = '5000'"
+        }
+      }
+    ]
+  }
+}
+ANALYZE
+{
+  "query_optimization": {
+    "r_total_time_ms": 0.096750637
+  },
+  "query_block": {
+    "select_id": 1,
+    "r_loops": 1,
+    "r_total_time_ms": 0.002810768,
+    "nested_loop": [
+      {
+        "table": {
+          "table_name": "bench_first",
+          "access_type": "const",
+          "possible_keys": ["PRIMARY", "idx_first_seen_site_time"],
+          "key": "PRIMARY",
+          "key_length": "264",
+          "used_key_parts": ["site_id", "visitor_key"],
+          "ref": ["const", "const"],
+          "r_loops": 0,
+          "rows": 1,
+          "r_rows": null,
+          "r_engine_stats": {
+            "pages_accessed": 2
+          },
+          "filtered": 100,
+          "r_filtered": null
+        }
+      }
+    ]
+  }
+}

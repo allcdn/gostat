@@ -12,10 +12,21 @@
     }
   }
   if (!script) return;
+  function optedOut() {
+    return window.gostatOptOut === true || script.getAttribute("data-opt-out") === "true" ||
+      navigator.globalPrivacyControl === true || navigator.doNotTrack === "1" ||
+      navigator.doNotTrack === "yes" || window.doNotTrack === "1" || navigator.msDoNotTrack === "1";
+  }
+  if (optedOut()) return;
   var siteKey = script.getAttribute("data-site-key");
   var siteHost = script.getAttribute("data-site-host");
-  var endpoint = (script.getAttribute("data-endpoint") || new URL(script.src).origin) + "/api/collect";
   if (!siteKey) return;
+  var endpoint;
+  try {
+    var base = new URL(script.getAttribute("data-endpoint") || new URL(script.src).origin, location.href);
+    if (!/^https?:$/.test(base.protocol) || base.username || base.password) return;
+    endpoint = base.origin + base.pathname.replace(/\/$/, "") + "/api/collect";
+  } catch (_) { return; }
 
   var storageKey = "gostat:visitor:" + siteKey;
   var visitorId = null;
@@ -42,6 +53,7 @@
   var sentLeave = false;
 
   function send(name, extra) {
+    if (optedOut()) return;
     var collectedHost = siteHost || location.hostname;
     if (!siteHost && collectedHost.indexOf(".") === -1) {
       try { collectedHost = localStorage.getItem("gostat:site-domain:" + siteKey) || collectedHost; } catch (_) {}
@@ -51,10 +63,10 @@
       event_id: randomID(),
       page_view_id: pageViewId,
       event_name: name,
-      url: location.href,
+      url: location.origin + location.pathname,
       path: location.pathname,
       host: collectedHost,
-      referrer: document.referrer,
+      referrer: cleanReferrer(document.referrer),
       title: document.title,
       client_time: new Date().toISOString(),
       visitor_id: visitorId,
@@ -64,17 +76,38 @@
       event_type: name
     };
     if (extra) Object.assign(payload, extra);
-    if (name === "custom_event" || name === "conversion") {
-      payload.event_key = payload.event_key || (extra && extra.event_key) || "";
-      payload.properties = payload.properties || (extra && extra.properties) || {};
-    }
     var body = JSON.stringify(payload);
-    fetch(endpoint, {
-      method: "POST",
-      body: body,
-      keepalive: true,
-      headers: { "Content-Type": "application/json" }
-    }).catch(function () {});
+    // Beacon 会遵循宿主页面的 Referer 策略，无法覆盖该策略。
+    var safeReferer = !location.search || ["no-referrer", "origin", "strict-origin"].indexOf(document.referrerPolicy) !== -1;
+    try {
+      if (safeReferer && navigator.sendBeacon && navigator.sendBeacon(endpoint, body)) return;
+    } catch (_) {}
+    try {
+      if (typeof fetch === "function") fetch(endpoint, {
+        method: "POST", body: body, keepalive: true, credentials: "omit", referrerPolicy: "no-referrer"
+      }).catch(function () {});
+    } catch (_) {}
+  }
+
+  function cleanReferrer(raw) {
+    if (!raw) return "";
+    try {
+      var url = new URL(raw);
+      if (!/^https?:$/.test(url.protocol)) return "";
+      var clean = new URL(url.origin + url.pathname);
+      var host = url.hostname.toLowerCase();
+      var keys = /(^|\.)baidu\.com$/.test(host) ? ["wd"] :
+        /(^|\.)sogou\.com$/.test(host) ? ["query", "q"] :
+        /(^|\.)(google\.com|bing\.com|so\.com)$/.test(host) ? ["q"] : [];
+      for (var i = 0; i < keys.length; i++) {
+        var term = url.searchParams.get(keys[i]);
+        if (term && term.length <= 255 && !/[@\r\n]|\d{7,}/.test(term)) {
+          clean.searchParams.set(keys[i], term);
+          break;
+        }
+      }
+      return clean.href;
+    } catch (_) { return ""; }
   }
 
   function leave() {
@@ -101,27 +134,5 @@
   document.addEventListener("visibilitychange", function () {
     if (document.visibilityState === "hidden") leave();
   });
-  document.addEventListener("click", function (event) {
-    if (!event.isTrusted) return;
-    var target = event.target && event.target.closest ? event.target.closest("[data-gostat-click]") : null;
-    if (!target) return;
-    var rect = target.getBoundingClientRect();
-    send("click", {
-      event_key: target.getAttribute("data-gostat-click") || "click",
-      click_x_percent: ((rect.left + rect.width / 2) / Math.max(1, document.documentElement.scrollWidth)) * 100,
-      click_y_percent: ((rect.top + rect.height / 2 + window.scrollY) / Math.max(1, document.documentElement.scrollHeight)) * 100,
-      viewport_width: window.innerWidth,
-      viewport_height: window.innerHeight,
-      target_selector: target.getAttribute("data-gostat-click") || ""
-    });
-  }, { passive: true });
-  window.gostat = {
-    event: function (key, properties) {
-      send("custom_event", { event_key: key, properties: properties || {} });
-    },
-    conversion: function (key, step) {
-      send("conversion", { conversion_key: key, conversion_step: step || 1 });
-    }
-  };
 })();
 

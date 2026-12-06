@@ -3,6 +3,7 @@ package retention
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 
@@ -14,108 +15,164 @@ type Service struct {
 	Store *mariadb.Store
 }
 
-func (s Service) Run(ctx context.Context) error {
-	ticker := time.NewTicker(6 * time.Hour)
-	defer ticker.Stop()
-	if err := s.Cleanup(ctx); err != nil {
+type siteFailure struct {
+	siteID   int64
+	category string
+	cause    error
+}
+
+func (e *siteFailure) Error() string { return fmt.Sprintf("site %d: %s failed", e.siteID, e.category) }
+func (e *siteFailure) Unwrap() error { return e.cause }
+
+func (p cleanupPass) cleanSites(ctx context.Context) error {
+	rows, err := p.conn.QueryContext(ctx, `SELECT id,timezone FROM sites ORDER BY id`)
+	if err != nil {
 		return err
 	}
-	for {
-		select {
-		case <-ctx.Done():
+	type site struct {
+		id   int64
+		zone string
+	}
+	var sites []site
+	for rows.Next() {
+		var v site
+		if err := rows.Scan(&v.id, &v.zone); err != nil {
+			rows.Close()
+			return err
+		}
+		sites = append(sites, v)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	var failures []error
+	now := time.Now()
+	for _, v := range sites {
+		if ctx.Err() != nil {
 			return ctx.Err()
-		case <-ticker.C:
-			if err := s.Cleanup(ctx); err != nil {
+		}
+		loc, err := time.LoadLocation(v.zone)
+		if err != nil {
+			failures = append(failures, &siteFailure{v.id, "timezone", err})
+			continue
+		}
+		local := now.In(loc)
+		start := time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, loc)
+		if err := p.cleanupSite(ctx, v.id, start); err != nil {
+			if errors.Is(err, errSuperseded) {
 				return err
 			}
+			failures = append(failures, err)
 		}
 	}
+	return errors.Join(failures...)
 }
 
-func (s Service) Cleanup(ctx context.Context) error {
-	settings, err := s.Store.GlobalSettings(ctx)
-	if err != nil {
-		return fmt.Errorf("load global settings: %w", err)
-	}
-	rows, err := s.DB.QueryContext(ctx, `SELECT id FROM sites`)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	var siteIDs []int64
-	for rows.Next() {
-		var siteID int64
-		if err := rows.Scan(&siteID); err != nil {
-			return err
+type task struct {
+	category string
+	until    time.Time
+	batch    func(*sql.Tx) (int64, error)
+}
+
+func (p cleanupPass) cleanupSite(ctx context.Context, siteID int64, today time.Time) error {
+	settings := p.settings
+	cutoff := func(days int) time.Time { return today.AddDate(0, 0, -days) }
+	var tasks []task
+	addSQL := func(category string, days int, query string, dateOnly bool) {
+		if days <= 0 {
+			return
 		}
-		siteIDs = append(siteIDs, siteID)
+		until := cutoff(days)
+		var boundary any = until.UTC()
+		if dateOnly {
+			boundary = until.Format(time.DateOnly)
+		}
+		tasks = append(tasks, task{category, until, func(tx *sql.Tx) (int64, error) {
+			result, err := tx.ExecContext(ctx, query, siteID, boundary)
+			if err != nil {
+				return 0, err
+			}
+			return result.RowsAffected()
+		}})
 	}
-	if err := rows.Err(); err != nil {
-		return err
+	ipDays := settings.IPFactRetentionDays
+	if ipDays > 0 {
+		pageCutoff := cutoff(ipDays)
+		if settings.DetailRetentionDays > 0 && cutoff(settings.DetailRetentionDays).After(pageCutoff) {
+			pageCutoff = cutoff(settings.DetailRetentionDays)
+		}
+		tasks = append(tasks, task{"ip_archive", cutoff(ipDays), func(tx *sql.Tx) (int64, error) {
+			return mariadb.ExpireIPBatchTx(ctx, tx, siteID, today.Location(), pageCutoff, cutoff(ipDays))
+		}})
+		addSQL("ip_session", ipDays, `UPDATE sessions SET ip_hash='' WHERE site_id=? AND last_seen_at<? AND ip_hash<>'' LIMIT 5000`, false)
+		addSQL("ip_dimension", ipDays, `DELETE FROM ip_dimensions WHERE site_id=? AND updated_at<? LIMIT 5000`, false)
+		for _, table := range []string{"metric_identity_hours", "dimension_identity_days"} {
+			addSQL("ip_"+table, ipDays, "DELETE FROM "+table+" WHERE site_id=? AND kind='i' AND bucket_date<? LIMIT 5000", true)
+		}
 	}
-	for _, siteID := range siteIDs {
-		if err := s.cleanupPolicy(ctx, siteID, settings.RawEventRetentionDays, settings.DetailRetentionDays, settings.AggregateRetentionDays, settings.IPFactRetentionDays, settings.VisitorRetentionDays); err != nil {
-			return err
+	for _, entry := range []struct{ table, column string }{
+		{"page_leave_events", "received_at"}, {"event_facts", "event_time"}, {"click_facts", "clicked_at"}, {"conversion_facts", "completed_at"},
+	} {
+		addSQL(entry.table, settings.RawEventRetentionDays, "DELETE FROM "+entry.table+" WHERE site_id=? AND "+entry.column+"<? LIMIT 5000", false)
+	}
+	addSQL("page_views", settings.DetailRetentionDays, `DELETE FROM page_views WHERE site_id=? AND event_time<? AND has_ip_fact=0 LIMIT 5000`, false)
+	addSQL("sessions", settings.DetailRetentionDays, `DELETE FROM sessions WHERE site_id=? AND last_seen_at<? LIMIT 5000`, false)
+	aggregate := settings.AggregateRetentionDays
+	for _, table := range []string{"daily_metrics", "dimension_daily", "ip_sketches"} {
+		addSQL(table, aggregate, "DELETE FROM "+table+" WHERE site_id=? AND bucket_date<? LIMIT 5000", true)
+	}
+	addSQL("hourly_metrics", aggregate, `DELETE FROM hourly_metrics WHERE site_id=? AND bucket_hour<? LIMIT 5000`, false)
+	visitorDays := settings.VisitorRetentionDays
+	addSQL("visitor_first_seen", visitorDays, `DELETE FROM visitor_first_seen WHERE site_id=? AND first_valid_at<? LIMIT 5000`, false)
+	if aggregate > 0 && (visitorDays == 0 || aggregate < visitorDays) {
+		visitorDays = aggregate
+	}
+	for _, table := range []string{"metric_identity_hours", "metric_identity_days", "dimension_identity_days"} {
+		addSQL("uv_"+table, visitorDays, "DELETE FROM "+table+" WHERE site_id=? AND kind='v' AND bucket_date<? LIMIT 5000", true)
+	}
+	for _, job := range tasks {
+		for {
+			n, err := p.runBatch(ctx, siteID, job)
+			if err != nil {
+				if errors.Is(err, errSuperseded) || ctx.Err() != nil {
+					return err
+				}
+				_, logErr := p.conn.ExecContext(ctx, `INSERT INTO retention_runs(site_id,category,cutoff,status,error_text,started_at,finished_at)
+					VALUES(?,?,?,'failed','batch failed',UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))`, siteID, job.category, job.until.UTC())
+				return &siteFailure{siteID, job.category, errors.Join(err, logErr)}
+			}
+			if n == 0 {
+				break
+			}
 		}
 	}
 	return nil
 }
 
-func (s Service) cleanupPolicy(ctx context.Context, siteID int64, raw, detail, aggregate, ip, visitor int) error {
-	if ip > 0 && s.Store != nil {
-		archiveDay := time.Now().UTC().AddDate(0, 0, -(ip + 1))
-		if err := s.Store.ArchiveIPSketch(ctx, siteID, archiveDay); err != nil {
-			return fmt.Errorf("archive ip sketch: %w", err)
-		}
-		if _, err := s.DB.ExecContext(ctx, `INSERT INTO retention_runs(site_id,category,cutoff,status,started_at,finished_at) VALUES(?,?,?,?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))`, siteID, "ip_sketch", archiveDay.UTC(), "complete"); err != nil {
-			return fmt.Errorf("record ip sketch: %w", err)
+func (p cleanupPass) runBatch(ctx context.Context, siteID int64, job task) (int64, error) {
+	tx, err := p.conn.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if err := p.checkVersion(ctx, tx); err != nil {
+		return 0, err
+	}
+	started := time.Now().UTC()
+	n, err := job.batch(tx)
+	if err != nil || n == 0 {
+		return 0, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO retention_runs(site_id,category,cutoff,deleted_rows,status,started_at,finished_at)
+		VALUES(?,?,?,?,'complete',?,UTC_TIMESTAMP(3))`, siteID, job.category, job.until.UTC(), n, started); err != nil {
+		return 0, err
+	}
+	if p.jobID != 0 {
+		if _, err := tx.ExecContext(ctx, `UPDATE retention_runs SET deleted_rows=deleted_rows+? WHERE id=?`, n, p.jobID); err != nil {
+			return 0, err
 		}
 	}
-	if raw > 0 {
-		if _, err := s.DB.ExecContext(ctx, `DELETE FROM page_leave_events WHERE site_id=? AND received_at < UTC_TIMESTAMP(3) - INTERVAL ? DAY LIMIT 5000`, siteID, raw); err != nil {
-			return fmt.Errorf("clean page leaves: %w", err)
-		}
-	}
-	if detail > 0 {
-		if _, err := s.DB.ExecContext(ctx, `DELETE FROM page_views WHERE site_id=? AND event_time < UTC_TIMESTAMP(3) - INTERVAL ? DAY LIMIT 5000`, siteID, detail); err != nil {
-			return fmt.Errorf("clean page views: %w", err)
-		}
-	}
-	if ip > 0 {
-		if _, err := s.DB.ExecContext(ctx, `UPDATE page_views SET ip_hash='' WHERE site_id=? AND ip_hash<>'' AND event_time < UTC_TIMESTAMP(3) - INTERVAL ? DAY LIMIT 5000`, siteID, ip); err != nil {
-			return fmt.Errorf("clean ip facts: %w", err)
-		}
-		if _, err := s.DB.ExecContext(ctx, `UPDATE page_views SET ip_address='' WHERE site_id=? AND ip_address<>'' AND event_time < UTC_TIMESTAMP(3) - INTERVAL ? DAY LIMIT 5000`, siteID, ip); err != nil {
-			return fmt.Errorf("clean IP addresses: %w", err)
-		}
-		if _, err := s.DB.ExecContext(ctx, `DELETE FROM ip_dimensions WHERE site_id=? AND updated_at < UTC_TIMESTAMP(3) - INTERVAL ? DAY LIMIT 5000`, siteID, ip); err != nil {
-			return fmt.Errorf("clean IP dimensions: %w", err)
-		}
-		if _, err := s.DB.ExecContext(ctx, `INSERT INTO retention_runs(site_id,category,cutoff,status,started_at,finished_at) VALUES(?,?,UTC_TIMESTAMP(3)-INTERVAL ? DAY,'complete',UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))`, siteID, "ip_fact", ip); err != nil {
-			return fmt.Errorf("record ip retention: %w", err)
-		}
-	}
-	if detail > 0 {
-		if _, err := s.DB.ExecContext(ctx, `DELETE FROM sessions WHERE site_id=? AND last_seen_at < UTC_TIMESTAMP(3) - INTERVAL ? DAY LIMIT 5000`, siteID, detail); err != nil {
-			return fmt.Errorf("clean sessions: %w", err)
-		}
-	}
-	if aggregate > 0 {
-		for _, table := range []string{"daily_metrics", "hourly_metrics", "dimension_daily", "ip_sketches"} {
-			column := "bucket_date"
-			if table == "hourly_metrics" {
-				column = "bucket_hour"
-			}
-			query := fmt.Sprintf(`DELETE FROM %s WHERE site_id=? AND %s < UTC_TIMESTAMP(3) - INTERVAL ? DAY LIMIT 5000`, table, column)
-			if _, err := s.DB.ExecContext(ctx, query, siteID, aggregate); err != nil {
-				return fmt.Errorf("clean %s: %w", table, err)
-			}
-		}
-	}
-	if visitor > 0 {
-		if _, err := s.DB.ExecContext(ctx, `DELETE FROM visitor_first_seen WHERE site_id=? AND first_valid_at < UTC_TIMESTAMP(3) - INTERVAL ? DAY LIMIT 5000`, siteID, visitor); err != nil {
-			return fmt.Errorf("clean visitor first facts: %w", err)
-		}
-	}
-	return nil
+	return n, tx.Commit()
 }

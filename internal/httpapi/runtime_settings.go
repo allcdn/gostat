@@ -24,7 +24,11 @@ func (s *Server) configuredConnections() (config.RuntimeSettings, bool, error) {
 		return config.RuntimeSettings{}, false, err
 	}
 	settings, err := config.RuntimeSettingsFromConfig(saved)
-	return settings, active != saved, err
+	if err != nil {
+		return config.RuntimeSettings{}, false, err
+	}
+	current, err := config.RuntimeSettingsFromConfig(active)
+	return settings, current != settings, err
 }
 
 func (s *Server) runtimeSettings(w http.ResponseWriter, r *http.Request) {
@@ -172,15 +176,19 @@ func decodeRuntimeSettings(r *http.Request, current config.RuntimeSettings) (con
 		},
 		GeoIPDBPath: body.GeoIPDBPath,
 	}
-	settings.Database.KeepConnectionOptions(current.Database)
+	sameDatabase := settings.Database.Host == current.Database.Host && settings.Database.Port == current.Database.Port &&
+		settings.Database.User == current.Database.User && settings.Database.Name == current.Database.Name
+	if sameDatabase {
+		settings.Database.KeepConnectionOptions(current.Database)
+	}
 	if body.Database.ClearPassword {
 		settings.Database.Password = ""
-	} else if settings.Database.Password == "" {
+	} else if sameDatabase && settings.Database.Password == "" {
 		settings.Database.Password = current.Database.Password
 	}
 	if body.Redis.ClearPassword {
 		settings.Redis.Password = ""
-	} else if settings.Redis.Password == "" {
+	} else if settings.Redis.Host == current.Redis.Host && settings.Redis.Port == current.Redis.Port && settings.Redis.Password == "" {
 		settings.Redis.Password = current.Redis.Password
 	}
 	return settings, nil

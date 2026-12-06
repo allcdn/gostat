@@ -290,12 +290,11 @@ func TestRealtimeFiltersAreBoundedAndEscaped(t *testing.T) {
 		Keyword:     "统计",
 		Source:      "google.com",
 		EntryPath:   "/pricing",
-		IP:          "2001:db8::1",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, want := len(filters), 8; got != want {
+	if got, want := len(filters), 7; got != want {
 		t.Fatalf("filter count = %d, want %d", got, want)
 	}
 	for _, item := range filters {
@@ -303,17 +302,22 @@ func TestRealtimeFiltersAreBoundedAndEscaped(t *testing.T) {
 			t.Fatal("filter SQL contains NUL")
 		}
 	}
-	if got, want := filters[2].Value, "%Chrome\\_100\\%%"; got != want {
+	if got, want := filters[2].Args[0], "%Chrome\\_100\\%%"; got != want {
 		t.Fatalf("browser filter = %q, want %q", got, want)
 	}
-	if got, want := filters[3].Value, "mobile"; got != want {
+	if got, want := filters[3].Args[0], "mobile"; got != want {
 		t.Fatalf("device filter = %q, want %q", got, want)
 	}
-	if got, want := filters[7].Value, "%2001:db8::1%"; got != want {
+	window := Range{Start: time.Unix(1000, 0).UTC(), End: time.Unix(2000, 0).UTC()}
+	address, sessions, hits := realtimeAddressConditions(window, window.Start.Add(-time.Hour), "2001:db8::1", filters)
+	if got, want := sessions[7].Args[2], "%2001:db8::1%"; got != want {
 		t.Fatalf("IP filter = %q, want %q", got, want)
 	}
-	if !strings.Contains(filters[7].SQL, "ip_view.ip_address") || strings.Contains(filters[7].SQL, "ip_hash") {
-		t.Fatalf("IP filter does not match the full IP address: %q", filters[7].SQL)
+	for _, condition := range []realtimeFilter{address, sessions[7], hits[7]} {
+		if !strings.Contains(condition.SQL, "ip_address") || !strings.Contains(condition.SQL, "event_time>=?") ||
+			strings.Contains(condition.SQL, "ip_hash") || condition.Args[0] != window.Start {
+			t.Fatalf("unbounded address expression: %q", condition.SQL)
+		}
 	}
 
 	if _, err := realtimeFilters(Filter{VisitorType: "returning"}); !errors.Is(err, ErrInvalidFilter) {
@@ -322,7 +326,7 @@ func TestRealtimeFiltersAreBoundedAndEscaped(t *testing.T) {
 	if _, err := realtimeFilters(Filter{Host: strings.Repeat("a", 256)}); !errors.Is(err, ErrInvalidFilter) {
 		t.Fatalf("oversized host error = %v, want ErrInvalidFilter", err)
 	}
-	if _, err := realtimeFilters(Filter{IP: strings.Repeat("1", 46)}); !errors.Is(err, ErrInvalidFilter) {
+	if _, err := validateIPReportFilter(strings.Repeat("1", 46)); !errors.Is(err, ErrInvalidFilter) {
 		t.Fatalf("oversized IP filter error = %v, want ErrInvalidFilter", err)
 	}
 }

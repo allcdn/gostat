@@ -1,3 +1,4 @@
+# 本地开发使用此配置。生产环境使用 deploy/native 中的原生安装包。
 services:
   db:
     image: mariadb:10.11
@@ -8,7 +9,7 @@ services:
       MARIADB_ROOT_PASSWORD: ${MARIADB_ROOT_PASSWORD:?set MARIADB_ROOT_PASSWORD in .env}
     command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
     ports:
-      - "13306:3306"
+      - "127.0.0.1:13306:3306"
     volumes:
       - mariadb-data:/var/lib/mysql
     healthcheck:
@@ -18,30 +19,15 @@ services:
       retries: 20
 
   redis:
-    image: redis:7.4-alpine
-    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "allkeys-lru"]
+    image: redis:8.0-alpine
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory-policy", "noeviction"]
     volumes:
       - redis-data:/data
-    ports:
-      - "16379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
       retries: 20
-
-  seed:
-    profiles: ["tools"]
-    build:
-      context: ..
-      dockerfile: deploy/Dockerfile
-    entrypoint: ["/app/gostat-demo"]
-    environment:
-      GOSTAT_DB_DSN: "${MARIADB_USER:-gostat}:${MARIADB_PASSWORD:?set MARIADB_PASSWORD in .env}@tcp(db:3306)/${MARIADB_DATABASE:-gostat}?parseTime=true&loc=UTC&charset=utf8mb4"
-    command: ["seed", "-site", "1", "-days", "35", "-sessions", "720"]
-    depends_on:
-      db:
-        condition: service_healthy
 
   demo-db:
     profiles: ["demo"]
@@ -53,7 +39,7 @@ services:
       MARIADB_ROOT_PASSWORD: ${DEMO_MARIADB_ROOT_PASSWORD:-gostat-demo-root}
     command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_unicode_ci"]
     ports:
-      - "${DEMO_DB_PORT:-13307}:3306"
+      - "127.0.0.1:${DEMO_DB_PORT:-13307}:3306"
     volumes:
       - demo-mariadb-data:/var/lib/mysql
     healthcheck:
@@ -82,7 +68,7 @@ services:
     environment:
       GOSTAT_ADDR: ":8080"
       GOSTAT_BASE_URL: ${GOSTAT_BASE_URL:-http://localhost:8080}
-      GOSTAT_DB_DSN: "${MARIADB_USER:-gostat}:${MARIADB_PASSWORD:?set MARIADB_PASSWORD in .env}@tcp(db:3306)/${MARIADB_DATABASE:-gostat}?parseTime=true&loc=UTC&charset=utf8mb4"
+      GOSTAT_DB_DSN: "${MARIADB_USER:-gostat}:${MARIADB_PASSWORD:?set MARIADB_PASSWORD in .env}@tcp(db:3306)/${MARIADB_DATABASE:-gostat}?parseTime=true&loc=UTC&charset=utf8mb4&interpolateParams=${GOSTAT_DB_INTERPOLATE_PARAMS:-true}"
       GOSTAT_REDIS_ADDR: "redis:6379"
       GOSTAT_REDIS_DB: ${GOSTAT_REDIS_DB:-0}
       GOSTAT_SESSION_SECRET: ${GOSTAT_SESSION_SECRET:?set GOSTAT_SESSION_SECRET in .env}
@@ -91,15 +77,20 @@ services:
       GOSTAT_GEO_IPDB_PATH: "/app/data/qqwry.ipdb"
       GOSTAT_RUNTIME_CONFIG_PATH: "/app/config/runtime-config.json"
       GOSTAT_ADMIN_USERNAME: ${GOSTAT_ADMIN_USERNAME:-gostat}
-      GOSTAT_ADMIN_PASSWORD: ${GOSTAT_ADMIN_PASSWORD:-admin123}
+      GOSTAT_ADMIN_PASSWORD: ${GOSTAT_ADMIN_PASSWORD:-}
       GOSTAT_ADMIN_BOOTSTRAP_ENABLED: ${GOSTAT_ADMIN_BOOTSTRAP_ENABLED:-true}
       GOSTAT_METRICS_TOKEN: ${GOSTAT_METRICS_TOKEN:?set GOSTAT_METRICS_TOKEN in .env}
       GOSTAT_TRUST_PROXY_HEADERS: ${GOSTAT_TRUST_PROXY_HEADERS:-true}
+      GOSTAT_TRUSTED_PROXY_CIDRS: "${GOSTAT_TRUSTED_PROXY_CIDRS:-}"
       GOSTAT_COLLECT_RATE_PER_MINUTE: ${GOSTAT_COLLECT_RATE_PER_MINUTE:-600}
+      GOSTAT_COLLECT_PEER_RATE_PER_MINUTE: ${GOSTAT_COLLECT_PEER_RATE_PER_MINUTE:-240000}
       GOSTAT_LOGIN_RATE_PER_MINUTE: ${GOSTAT_LOGIN_RATE_PER_MINUTE:-20}
+      GOSTAT_QUERY_RATE_PER_MINUTE: ${GOSTAT_QUERY_RATE_PER_MINUTE:-240}
+      GOSTAT_EXPORT_RATE_PER_MINUTE: ${GOSTAT_EXPORT_RATE_PER_MINUTE:-12}
       GOSTAT_WORKERS: ${GOSTAT_WORKERS:-4}
+      GOSTAT_MIGRATION_TIMEOUT: ${GOSTAT_MIGRATION_TIMEOUT:-30m}
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     volumes:
       - ../data:/app/data
       - runtime-config:/app/config
@@ -109,7 +100,7 @@ services:
       redis:
         condition: service_healthy
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:8080/api/health"]
+      test: ["CMD", "wget", "-q", "-O", "-", "http://127.0.0.1:8080/api/ready"]
       interval: 10s
       timeout: 5s
       retries: 10

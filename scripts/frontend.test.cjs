@@ -10,12 +10,13 @@ function frontEnd() {
     addEventListener() {},
     getElementById(id) { return id === "report-nav" ? reportNavigation : null; },
   };
+  const windowEvents = {};
   const window = {
-    addEventListener() {},
+    addEventListener(name, handler) { windowEvents[name] = handler; },
     location: new URL("https://stats.example.com/"),
     matchMedia() { return { matches: false }; },
   };
-  const context = createContext({ document, window, URL, URLSearchParams });
+  const context = createContext({ document, window, URL, URLSearchParams, TextEncoder });
   runInContext(readFileSync(resolve(__dirname, "../web/app.js"), "utf8"), context);
   const evaluate = (source) => runInContext(source, context);
   evaluate(`Object.assign(state, {
@@ -23,18 +24,292 @@ function frontEnd() {
     range: { start: "2026-11-01", end: "2026-11-07" }
   })`);
   evaluate.reportNavigation = reportNavigation;
+  evaluate.windowEvents = windowEvents;
   return evaluate;
 }
 
 test("report navigation shows workspace links and the active report group", () => {
   const evaluate = frontEnd();
-  evaluate(`state.route = "visits"; state.expanded.add("traffic"); renderNavigation()`);
+  evaluate(`state.route = "visits"; state.deploymentAdmin = true; state.expanded.add("traffic"); renderNavigation()`);
   const navigation = evaluate.reportNavigation.innerHTML;
   assert.match(navigation, /工作台/);
   assert.match(navigation, /网站列表/);
   assert.match(navigation, /设置/);
   assert.match(navigation, /nav-section expanded active/);
   assert.match(navigation, /aria-current="page">访问明细/);
+});
+
+test("an ordinary owner opening general settings gets their account and audit only", async () => {
+  const evaluate = frontEnd();
+  await evaluate(`
+    const elements = {"settings-link": {dataset: {}}, content: {removeAttribute() {}}, "account-audit": {}};
+    const originalGet = document.getElementById;
+    document.getElementById = id => elements[id] || originalGet(id);
+    const requests = [];
+    api = async (path) => {
+      requests.push(path);
+      return path.endsWith("/bootstrap") ? {user: {username: "owner"}, deployment_admin: false} : {items: []};
+    };
+    window.location = new URL("https://stats.example.com/settings/general");
+    const history = { replaceState(_state, _title, url) { window.location = new URL(url, window.location); } };
+    const clearTimeout = () => {};
+    populateSiteChrome = setSidebar = closeSiteMenu = () => {};
+    updateChrome = renderNavigation;
+    init();
+  `);
+  assert.equal(evaluate("window.location.pathname"), "/settings/account");
+  assert.equal(evaluate('elements["settings-link"].dataset.route'), "account");
+  assert.match(evaluate('elements["settings-link"].href'), /^\/settings\/account\?/);
+  assert.match(evaluate("elements.content.innerHTML"), /account-password-form/);
+  assert.doesNotMatch(evaluate("elements.content.innerHTML"), /global-retention-form|runtime-db-password/);
+  assert.match(evaluate.reportNavigation.innerHTML, /data-nav-key="account"/);
+  assert.doesNotMatch(evaluate.reportNavigation.innerHTML, /data-nav-key="settings"/);
+  assert.deepEqual(Array.from(evaluate("requests")), ["/api/admin/bootstrap", "/api/admin/audit"]);
+});
+
+function retentionSettings() {
+  const evaluate = frontEnd();
+  evaluate(`
+    state.route = "settings";
+    const fields = {raw: "90", detail: "180", aggregate: "365", ip: "30", visitor: "365"};
+    const details = {}, message = {}, title = {}, refresh = {dataset: {}, isConnected: true};
+    const elements = {content: {}, "retention-job-title": title, "retention-job-details": details,
+      "retention-job-message": message, "retention-job-refresh": refresh, "runtime-db-host": {}};
+    for (const [key, value] of Object.entries(fields)) elements["global-retention-" + key] = {value};
+    document.getElementById = id => elements[id] || null;
+    const submit = {}, form = {isConnected: true, querySelector: () => submit};
+    const save = () => saveGlobalRetention({target: form});
+    const click = () => handleWorkspaceClick({target: {closest: selector => selector === "#retention-job-refresh" ? refresh : null}});
+    const requests = [], notices = [];
+    const clearTimeout = () => {};
+    let confirmed = false, confirmations = 0, version = 0;
+    window.confirm = () => { confirmations++; return confirmed; };
+    toast = text => notices.push(text);
+    let policy = {raw_event_retention_days: 90, detail_retention_days: 180, aggregate_retention_days: 365,
+      ip_fact_retention_days: 30, visitor_retention_days: 365};
+    const scheduled = {status: "scheduled", scheduled_at: "2026-12-02T04:05:06Z", finished_at: null, deleted_rows: 0};
+    let readJob = id => ({...scheduled, id});
+    api = async (path, options = {}) => {
+      requests.push((options.method || "GET") + " " + path);
+      if (path === "/api/admin/global-settings") {
+        if (options.method === "PUT") {
+          policy = JSON.parse(options.body);
+          version++;
+          return {retention: policy, config_version: version, job_id: version};
+        }
+        return {retention: policy, config_version: version};
+      }
+      if (path === "/api/admin/runtime-settings" || path === "/api/admin/ipdb-updates") return {};
+      if (path.startsWith("/api/admin/retention-jobs/")) return readJob(Number(path.split("/").pop()));
+      throw new Error("Unexpected API: " + path);
+    };
+  `);
+  return evaluate;
+}
+
+test("saving retention shows its job, respects unlimited values and confirms shortening", async () => {
+  const evaluate = retentionSettings();
+  await evaluate("loadGlobalSettings()");
+  assert.match(evaluate("message.textContent"), /暂无配置清理任务/);
+  assert.equal(evaluate("requests.length"), 3);
+  await evaluate('elements["global-retention-aggregate"].value = "179"; save()');
+  assert.match(evaluate("notices.at(-1)"), /有限.*不能短于会话明细/);
+  assert.equal(evaluate("requests.length"), 3);
+  await evaluate('elements["global-retention-aggregate"].value = elements["global-retention-visitor"].value = "0"; save()');
+  assert.equal(evaluate("policy.aggregate_retention_days"), 0);
+  assert.equal(evaluate("policy.visitor_retention_days"), 0);
+  assert.equal(evaluate("confirmations"), 0);
+  assert.equal(evaluate("requests.at(-1)"), "GET /api/admin/retention-jobs/1");
+  assert.match(evaluate("details.innerHTML"), /等待执行/);
+  assert.match(evaluate("details.innerHTML"), /已删除行数<\/dt><dd>0</);
+  await evaluate('elements["global-retention-aggregate"].value = "180"; save()');
+  assert.equal(evaluate("confirmations"), 1);
+  assert.equal(evaluate("version"), 1);
+  await evaluate("confirmed = true; save()");
+  assert.equal(evaluate("policy.aggregate_retention_days"), 180);
+  assert.match(evaluate("title.textContent"), /#2$/);
+});
+
+test("reopening loads the saved job and manual refresh keeps drafts and distinguishes terminal states", async () => {
+  for (const [status, label] of [["complete", "已完成"], ["failed", "清理失败"], ["superseded", "已被新配置替换"]]) {
+    const evaluate = retentionSettings();
+    await evaluate('version = 42; readJob = id => ({...scheduled, id, status: "running", deleted_rows: 3}); loadGlobalSettings()');
+    assert.equal(evaluate("requests.at(-1)"), "GET /api/admin/retention-jobs/42");
+    assert.match(evaluate("details.innerHTML"), /正在清理/);
+    await evaluate(`
+      elements["global-retention-detail"].value = "200";
+      elements["runtime-db-host"].value = "draft.test";
+      const originalPage = elements.content.innerHTML;
+      readJob = () => { throw new Error("暂不可用"); };
+      click();
+    `);
+    assert.match(evaluate("message.textContent"), /读取失败.*仍显示上次结果.*暂不可用/);
+    assert.match(evaluate("details.innerHTML"), /正在清理/);
+    await evaluate(`readJob = id => ({...scheduled, id, status: ${JSON.stringify(status)}, deleted_rows: 17,
+      finished_at: "2026-12-02T05:06:07Z", error: ${status === "failed" ? '"<batch>"' : '""'}}); click()`);
+    const progress = evaluate("details.innerHTML");
+    assert.ok(progress.includes(label));
+    assert.match(progress, /已删除行数<\/dt><dd>17</);
+    assert.match(progress, /结束时间<\/dt><dd>[^—<]+</);
+    if (status === "failed") assert.match(progress, /错误摘要：&lt;batch&gt;/);
+    assert.equal(evaluate("message.textContent"), "");
+    assert.equal(evaluate("elements.content.innerHTML === originalPage"), true);
+    assert.equal(evaluate('elements["global-retention-detail"].value'), "200");
+    assert.equal(evaluate('elements["runtime-db-host"].value'), "draft.test");
+    assert.deepEqual(Array.from(evaluate("requests.slice(4)")), Array(2).fill("GET /api/admin/retention-jobs/42"));
+  }
+});
+
+test("late retention responses cannot overwrite a new save or a detached settings view", async () => {
+  const evaluate = retentionSettings();
+  await evaluate("version = 7; loadGlobalSettings()");
+  await evaluate(`
+    let release;
+    readJob = () => new Promise(resolve => { release = resolve; });
+    const old = click();
+    click();
+  `);
+  assert.equal(evaluate('requests.filter(path => path.endsWith("/7")).length'), 2);
+  await evaluate(`
+    readJob = id => ({...scheduled, id, status: "running", deleted_rows: 8});
+    elements["global-retention-raw"].value = "100";
+    save();
+  `);
+  await evaluate('release({...scheduled, id: 7, status: "superseded"}); old');
+  assert.match(evaluate("title.textContent"), /#8$/);
+  assert.match(evaluate("details.innerHTML"), /正在清理/);
+  await evaluate(`
+    readJob = () => new Promise(resolve => { release = resolve; });
+    const leaving = click();
+    refresh.isConnected = false;
+    release({...scheduled, id: 8, status: "failed"});
+    leaving;
+  `);
+  assert.match(evaluate("details.innerHTML"), /正在清理/);
+});
+
+test("restoring cached settings picks up another tab's job while preserving the form", async () => {
+  const evaluate = retentionSettings();
+  await evaluate("loadGlobalSettings()");
+  evaluate('elements["global-retention-detail"].value = "220"');
+  evaluate.windowEvents.pagehide();
+  await evaluate("version = 12; click()");
+  assert.equal(evaluate("requests.length"), 3);
+  await evaluate.windowEvents.pageshow({persisted: true});
+  assert.deepEqual(Array.from(evaluate("requests.slice(3)")), [
+    "GET /api/admin/global-settings", "GET /api/admin/retention-jobs/12",
+  ]);
+  assert.match(evaluate("title.textContent"), /#12$/);
+  assert.equal(evaluate('elements["global-retention-detail"].value'), "220");
+});
+
+const trackerScript = readFileSync(resolve(__dirname, "../web/tracker.js"), "utf8");
+
+test("password changes validate UTF-8 bytes at both boundaries", async () => {
+  const evaluate = frontEnd();
+  evaluate(`
+    let candidate;
+    const sent = [], messages = [];
+    document.getElementById = id => ({ value: id === "password-current" ? "current" : candidate });
+    api = async (_url, init) => { sent.push(JSON.parse(init.body).new_password); };
+    toast = message => messages.push(message);
+    window.location = { replace() {} };
+    const formEvent = { target: { querySelector() { return {}; } } };
+  `);
+  for (const value of ["x".repeat(11), "密".repeat(4), "密".repeat(24), "密".repeat(24) + "a"]) {
+    await evaluate(`candidate = ${JSON.stringify(value)}; changePassword(formEvent)`);
+  }
+  assert.deepEqual(Array.from(evaluate("sent")), ["密".repeat(4), "密".repeat(24)]);
+  assert.equal(evaluate('messages.filter(m => m.includes("12 至 72 字节")).length'), 2);
+});
+
+function runTracker(options = {}) {
+  const requests = [], storageCalls = [], events = {};
+  const attributes = { "data-site-key": "test-site", ...options.attributes };
+  const document = {
+    currentScript: { src: "https://stats.example.test/assets/tracker.js", getAttribute: key => attributes[key] ?? null },
+    title: "Page", referrer: options.referrer || "", referrerPolicy: options.policy || "",
+    documentElement: { scrollHeight: 600 },
+    addEventListener(name, fn) { events[name] = fn; },
+  };
+  const window = {
+    screen: { width: 640, height: 480 }, innerHeight: 480, scrollY: 0,
+    addEventListener(name, fn) { events[name] = fn; }, ...options.window,
+  };
+  const storage = {
+    getItem(key) { storageCalls.push(key); return null; },
+    setItem(key) { storageCalls.push(key); },
+  };
+  const navigator = {
+    language: "zh-CN",
+    sendBeacon(endpoint, body) {
+      requests.push({ transport: "beacon", endpoint, body });
+      if (options.beacon === "throw") throw new Error("unavailable");
+      return options.beacon !== false;
+    }, ...options.navigator,
+  };
+  const location = new URL(options.url || "https://site.example.test/article");
+  const fetch = (endpoint, init) => {
+    requests.push({ transport: "fetch", endpoint, ...init });
+    return Promise.resolve();
+  };
+  runInContext(trackerScript, createContext({ document, window, location, navigator, localStorage: storage, sessionStorage: storage, fetch, URL }));
+  return { requests, storageCalls, events, window, document };
+}
+
+test("tracker respects privacy signals before accessing storage or sending events", () => {
+  for (const options of [
+    { navigator: { doNotTrack: "1" } }, { navigator: { globalPrivacyControl: true } },
+    { window: { gostatOptOut: true } }, { attributes: { "data-opt-out": "true" } },
+  ]) {
+    const { requests, storageCalls, events } = runTracker(options);
+    assert.deepEqual([requests, storageCalls, Object.keys(events)], [[], [], []]);
+  }
+  const tracker = runTracker();
+  tracker.window.gostatOptOut = true;
+  tracker.events.pagehide();
+  assert.equal(tracker.requests.length, 1);
+});
+
+test("tracker falls back to fetch with the same event and sends only one leave", () => {
+  for (const beacon of [false, "throw"]) {
+    const { requests, document, events } = runTracker({ beacon });
+    document.visibilityState = "hidden";
+    events.visibilitychange();
+    events.pagehide();
+    assert.deepEqual(requests.map(r => r.transport), ["beacon", "fetch", "beacon", "fetch"]);
+    assert.equal(requests[0].body, requests[1].body);
+    assert.equal(requests[2].body, requests[3].body);
+    const [view, leave] = [requests[1], requests[3]].map(r => JSON.parse(r.body));
+    assert.deepEqual([view.event_name, leave.event_name], ["page_view", "page_leave"]);
+    assert.equal(view.page_view_id, leave.page_view_id);
+    assert.notEqual(view.event_id, leave.event_id);
+    assert.equal(requests[1].keepalive, true);
+    assert.equal(requests[1].credentials, "omit");
+  }
+  assert.deepEqual(runTracker().requests.map(r => r.transport), ["beacon"]);
+});
+
+test("tracker strips page secrets and keeps only allowlisted search terms", () => {
+  const url = "https://site.example.test/article?token=page-secret#fragment";
+  for (const [referrer, want] of [
+    ["https://user:pass@www.google.com/search?q=maps&token=private#ignore", "https://www.google.com/search?q=maps"],
+    ["https://www.google.com.example.test/search?q=maps", "https://www.google.com.example.test/search"],
+    ["https://www.bing.com/search?q=reader%40example.test", "https://www.bing.com/search"],
+    ["https://www.baidu.com/s?wd=13800000000", "https://www.baidu.com/s"],
+    ["https://www.sogou.com/web?query=blue+sky&tracking=x", "https://www.sogou.com/web?query=blue+sky"],
+  ]) {
+    const { requests } = runTracker({ url, referrer, policy: "unsafe-url" });
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].transport, "fetch");
+    assert.equal(requests[0].referrerPolicy, "no-referrer");
+    assert.equal(requests[0].endpoint, "https://stats.example.test/api/collect");
+    const body = JSON.parse(requests[0].body);
+    assert.equal(body.url, "https://site.example.test/article");
+    assert.equal(body.referrer, want);
+    assert.doesNotMatch(requests[0].body, /private|page-secret|fragment/);
+  }
+  assert.equal(runTracker({ url, policy: "no-referrer" }).requests[0].transport, "beacon");
 });
 
 test("overview uses the selected range and distinguishes missing values from zero", () => {
@@ -56,6 +331,33 @@ test("site-local date presets ignore the browser time zone", () => {
   assert.equal(evaluate("state.range.start"), "2026-12-01");
   assert.equal(evaluate('validRange("2026-01-01", "2027-02-01")'), false);
   assert.equal(evaluate('validRange("2024-02-29", "2024-02-29")'), true);
+});
+
+test("overview renders the yesterday cutoff metrics and describes archived estimates", () => {
+  const evaluate = frontEnd();
+  const html = evaluate(`renderOverview({summary: {coverage: {state: "partial", accuracy: "estimated", reason: "archived_ip"}},
+    overview: {yesterday_at_now_end: "2026-11-06T08:15:00Z", yesterday_at_now: {pv: 23, uv: 13, ip: 11}}})`);
+  assert.match(html, /data-traffic-row="yesterday_at_now"[^]*?<strong>13<\/strong>[^]*?<strong>11<\/strong>[^]*?<strong>23<\/strong>/);
+  assert.match(html, /历史归档估算/);
+  assert.doesNotMatch(html, /按日累计|暂无同口径数据/);
+  assert.equal(evaluate('periodCountNote({state:"complete",accuracy:"exact"})'), "");
+});
+
+test("unavailable filtered modules keep known values and suppress zero totals and baseline changes", () => {
+  const evaluate = frontEnd();
+  const overview = evaluate(`renderOverview({summary: {ip: 17}, overview: {top_pages: [], today: {ip: 999}, yesterday_at_now_end: "2026-11-06T03:00:00Z"},
+    unavailable: {"overview.top_pages": "joint_dimension_unavailable", "overview.today": "detail_coverage_unavailable"}})`);
+  assert.match(overview, /<strong>17<\/strong>/);
+  assert.match(overview, /缺少该筛选组合/);
+  assert.match(overview, /明细覆盖不足/);
+  assert.doesNotMatch(overview, /<strong>999<\/strong>/);
+  evaluate('state.route = "trend"; state.compare = "previous"');
+  const trend = evaluate(`renderTrendPage({summary: {pv: 4, compare_pv: 0,
+      compare_coverage: {accuracy: "unavailable", reason: "detail_coverage_unavailable"}},
+    unavailable: {"summary.compare":"detail_coverage_unavailable", "series.compare":"detail_coverage_unavailable"},
+    rows:[{label:"周一",pv:4}], series:[]}, ROUTES.trend)`);
+  assert.match(trend, /对比周期的数据不可用/);
+  assert.doesNotMatch(trend, /trend-comparison-summary|<td[^>]*>新增/);
 });
 
 test("realtime query ignores historical dates and retains its own filters", () => {
@@ -128,7 +430,7 @@ test("visit details device tabs filter results and persist across detail form su
   assert.equal(evaluate("state.realtimeFilters.host"), "example.com");
 });
 
-test("historical visit details show session data and the full IP address", () => {
+test("historical visit details retain session data and never render a supplied address", () => {
   const evaluate = frontEnd();
   const row = {
     key: "72",
@@ -147,8 +449,7 @@ test("historical visit details show session data and the full IP address", () =>
   };
   const table = evaluate(`state.route = "visits"; visitsDetailTable([${JSON.stringify(row)}])`);
   assert.match(table, /aria-label="访问明细"/);
-  assert.match(table, /2001:db8::1234/);
-  assert.doesNotMatch(table, /脱敏 IP/);
+  assert.doesNotMatch(table, /2001:db8::1234|IP 地址|脱敏 IP/);
   assert.match(table, /https:\/\/example.com\/start/);
   assert.match(table, /colspan="8"/);
   assert.match(evaluate('visitsPagination([{}], "next-token")'), /data-visits-page="next"/);
@@ -195,6 +496,14 @@ test("realtime visit details display the full IP address", () => {
   assert.match(html, /<th scope="col">IP 地址<\/th>/);
   assert.match(html, /2001:db8::1234/);
   assert.doesNotMatch(html, /脱敏 IP/);
+});
+
+test("spider metrics distinguish a missing filter combination from zero crawls", () => {
+  const evaluate = frontEnd();
+  const unavailable = evaluate('state.route = "spider"; renderReportPage({spider: {crawl_count: 0}, unavailable: {spider: "joint_dimension_unavailable", rows: "joint_dimension_unavailable"}}, ROUTES.spider)');
+  assert.match(unavailable, /蜘蛛统计的数据不可用/);
+  assert.doesNotMatch(unavailable, /spider-summary-strip/);
+  assert.match(evaluate('spiderSummaryStrip({crawl_count: 0})'), /爬取次数<\/span><strong>0<\/strong>/);
 });
 
 test("source shares use visits, report paging uses the API total when available", () => {

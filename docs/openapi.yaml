@@ -1,0 +1,842 @@
+openapi: 3.1.0
+info:
+  title: gostat 上线审计接口
+  version: 'launch-audit-1'
+  description: |
+    本文的范围限于采集、v2 概览和报表、区间摘要 CSV、管理端初始化、
+    全局留存配置与任务、就绪检查和监控指标。报表按共享响应及本轮变更的字段描述。
+    管理接口使用 gostat_session 会话并返回 Cache-Control: no-store。站点查询还会校验当前用户的站点权限。
+security:
+  - sessionCookie: []
+
+paths:
+  /api/collect:
+    description: 公开采集入口。除 POST 和 OPTIONS 外的方法返回 JSON 405 method_not_allowed。
+    options:
+      operationId: collectPreflight
+      summary: 采集跨域预检
+      security: []
+      responses:
+        '204':
+          description: '空响应体。请求带 Origin 时返回以下 CORS 头及 Vary: Origin。'
+          headers:
+            Access-Control-Allow-Origin:
+              description: 请求的 Origin。
+              schema: {type: string}
+            Access-Control-Allow-Methods:
+              schema: {type: string, const: 'POST, OPTIONS'}
+            Access-Control-Allow-Headers:
+              schema: {type: string, const: 'Content-Type, X-Site-Key'}
+    post:
+      operationId: collectEvent
+      summary: 接收一次页面浏览或离开
+      security: []
+      description: |
+        请求体为单个 JSON 对象，最多 32768 字节。站点公开键必须出现在 site_id 或 X-Site-Key 至少一处，
+        同时提供时须相同（忽略大小写）。公开键只标识站点。客户端 IP 由服务端派生。
+        page_leave 与原 page_view 共用 page_view_id，两次事件各有自己的 event_id。
+      parameters:
+        - name: X-Site-Key
+          in: header
+          schema: {$ref: '#/components/schemas/PublicSiteKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CollectEvent'}
+          text/plain:
+            schema:
+              type: string
+              description: tracker 通过 sendBeacon 或 fetch 发送的 JSON 文本。
+              contentMediaType: application/json
+              contentSchema: {$ref: '#/components/schemas/CollectEvent'}
+      responses:
+        '204':
+          description: 已进入采集队列，响应体为空。持久化异步完成。
+        '400':
+          description: invalid_event（格式、类型、大小或字段无效）、invalid_site_key 或 conflicting_site_key。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '404':
+          description: site_not_found，公开键未对应已注册站点。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '503':
+          description: site_lookup_unavailable 或 queue_unavailable，可在 5 秒后重试。
+          headers:
+            Retry-After: {required: true, schema: {type: integer, const: 5}}
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+
+  /api/admin/v2/overview:
+    get:
+      operationId: getOverview
+      summary: 站点概览
+      description: summary、趋势和排行使用所选区间。今日、昨日、昨日同期和预测使用站点当前本地日期。
+      parameters:
+        - {$ref: '#/components/parameters/SiteID'}
+        - {$ref: '#/components/parameters/Start'}
+        - {$ref: '#/components/parameters/End'}
+        - {$ref: '#/components/parameters/Granularity'}
+        - {$ref: '#/components/parameters/Compare'}
+        - {$ref: '#/components/parameters/Source'}
+        - {$ref: '#/components/parameters/Device'}
+        - {$ref: '#/components/parameters/Region'}
+        - {$ref: '#/components/parameters/Visitor'}
+        - {$ref: '#/components/parameters/VisitorType'}
+        - {$ref: '#/components/parameters/Browser'}
+        - {$ref: '#/components/parameters/OS'}
+        - {$ref: '#/components/parameters/Keyword'}
+      responses:
+        '200':
+          description: 含 overview 的报表，部分模块缺少事实时仍返回 200。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Report'
+                required: [overview]
+                properties: {type: {const: overview}}
+        '400': {$ref: '#/components/responses/InvalidQuery'}
+        '401': {$ref: '#/components/responses/SessionRequired'}
+        '403': {$ref: '#/components/responses/SiteForbidden'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/ReportFailure'}
+        '503': {$ref: '#/components/responses/AuthenticationUnavailable'}
+
+  /api/admin/v2/report/{reportType}:
+    get:
+      operationId: getReport
+      summary: 按类型查询站点报表
+      description: |
+        realtime 以服务端当前时刻为截止，跨本地午夜仍使用完整分钟窗口。visits 按会话开始时间筛选区间，
+        以最近活动时间及会话 ID 倒序翻页，后续请求沿用原筛选并传回 next_cursor。
+        其余使用页码的报表按各自支持的维度和排序查询。查询和概览共享按用户计的限流额度。
+      parameters:
+        - name: reportType
+          in: path
+          required: true
+          description: 枚举列出规范化名称。解析器会去首尾空白并转为小写。
+          schema: {$ref: '#/components/schemas/ReportType'}
+        - {$ref: '#/components/parameters/SiteID'}
+        - {$ref: '#/components/parameters/Start'}
+        - {$ref: '#/components/parameters/End'}
+        - {$ref: '#/components/parameters/Granularity'}
+        - {$ref: '#/components/parameters/Compare'}
+        - {name: metric, in: query, description: 排行占比或趋势变化所用指标，常用 pv、uv、ip、visits。, schema: {type: string}}
+        - {name: dimension, in: query, description: 分组维度随报表类型而定。, schema: {type: string}}
+        - {name: sort, in: query, description: 维度表支持 pv、uv、ip、visits、key、label。, schema: {type: string}}
+        - {name: order, in: query, schema: {type: string, enum: [asc, desc], default: desc}}
+        - {$ref: '#/components/parameters/Source'}
+        - {$ref: '#/components/parameters/Device'}
+        - {$ref: '#/components/parameters/Region'}
+        - {$ref: '#/components/parameters/Visitor'}
+        - {$ref: '#/components/parameters/VisitorType'}
+        - {$ref: '#/components/parameters/Browser'}
+        - {$ref: '#/components/parameters/OS'}
+        - {$ref: '#/components/parameters/Keyword'}
+        - {name: host, in: query, description: realtime、visits 的会话主机筛选。, schema: {type: string}}
+        - {name: entry_path, in: query, description: realtime、visits 的入口页筛选，最多 2048 字节。, schema: {type: string}}
+        - name: ip
+          in: query
+          description: |
+            仅 ip 和 realtime 接受地址子串，最多 45 字节。ip 只筛选地址行及其 total，
+            realtime 同时筛选窗口内的指标、趋势和会话。visits 传入非空 ip 返回 400 invalid_filter。
+          schema: {type: string, maxLength: 45}
+        - name: page
+          in: query
+          description: 页码分页适用，超过 500 返回 400 invalid_filter。
+          schema: {type: integer, minimum: 1, maximum: 500, default: 1}
+        - name: page_size
+          in: query
+          description: 分页适用，非正值使用默认值，超过上限取 500。
+          schema: {type: integer, minimum: 1, maximum: 500, default: 20}
+        - {name: cursor, in: query, description: visits 的不透明游标，首屏省略。, schema: {type: string, maxLength: 512}}
+        - name: window
+          in: query
+          description: realtime 的分钟数。其他值按 5 分钟处理。
+          schema: {$ref: '#/components/schemas/RealtimeWindow'}
+      responses:
+        '200':
+          description: 根据 type 读取相应模块。unavailable 中列出的模块须按原因显示不可用。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Report'}}
+        '400': {$ref: '#/components/responses/InvalidQuery'}
+        '401': {$ref: '#/components/responses/SessionRequired'}
+        '403': {$ref: '#/components/responses/SiteForbidden'}
+        '404':
+          description: unknown_report，报表类型不存在。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500': {$ref: '#/components/responses/ReportFailure'}
+        '503': {$ref: '#/components/responses/AuthenticationUnavailable'}
+
+  /api/admin/export:
+    get:
+      operationId: exportSummaryCSV
+      summary: 导出站点区间摘要
+      description: 使用与概览 summary 相同的区间及维度筛选，按用户单独计算导出额度。
+      parameters:
+        - {$ref: '#/components/parameters/SiteID'}
+        - {$ref: '#/components/parameters/Start'}
+        - {$ref: '#/components/parameters/End'}
+        - {$ref: '#/components/parameters/Source'}
+        - {$ref: '#/components/parameters/Device'}
+        - {$ref: '#/components/parameters/Region'}
+        - {$ref: '#/components/parameters/Visitor'}
+        - {$ref: '#/components/parameters/VisitorType'}
+        - {$ref: '#/components/parameters/Browser'}
+        - {$ref: '#/components/parameters/OS'}
+        - {$ref: '#/components/parameters/Keyword'}
+      responses:
+        '200':
+          description: |
+            text/csv; charset=utf-8。固定表头及一条摘要记录，列顺序见示例。site 是站点名称，
+            可能触发电子表格公式时以单引号保护。四个时间字段为 RFC 3339，end 和 coverage_end 为排他边界。
+            coverage_state、accuracy_status 对应 JSON coverage.state、coverage.accuracy。
+            accuracy_status 为 unavailable 时 pv、uv、ip、visits 四个单元格均为空，可核实的零写为 0。
+          headers:
+            Content-Disposition: {required: true, schema: {type: string, const: 'attachment; filename="gostat-report.csv"'}}
+          content:
+            text/csv:
+              schema: {type: string}
+              example: |
+                site,start,end,pv,uv,ip,visits,coverage_start,coverage_end,coverage_state,accuracy_status
+                示例站点,2025-11-01T00:00:00-04:00,2025-11-03T00:00:00-05:00,4,2,1,3,2025-11-01T00:00:00-04:00,2025-11-03T00:00:00-05:00,complete,exact
+        '400': {$ref: '#/components/responses/InvalidQuery'}
+        '401': {$ref: '#/components/responses/SessionRequired'}
+        '403': {$ref: '#/components/responses/SiteForbidden'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500':
+          description: report_error 或 export_error，无法读取摘要或其覆盖信息。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '503': {$ref: '#/components/responses/AuthenticationUnavailable'}
+
+  /api/admin/bootstrap:
+    get:
+      operationId: getBootstrap
+      summary: 获取登录用户、可访问站点及管理端启动信息
+      responses:
+        '200':
+          description: deployment_admin 决定部署级权限。写请求使用 csrf_token 及对应 Cookie。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Bootstrap'}}
+        '401': {$ref: '#/components/responses/SessionRequired'}
+        '500':
+          description: sites_error，读取站点列表失败。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '503': {$ref: '#/components/responses/AdminAccessUnavailable'}
+
+  /api/admin/global-settings:
+    get:
+      operationId: getGlobalSettings
+      summary: 部署管理员读取全局留存配置
+      responses:
+        '200':
+          description: retention 与 config_version 取自同一配置快照。旧配置按已保存的值返回。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/GlobalSettings'}}
+        '401': {$ref: '#/components/responses/SessionRequired'}
+        '403': {$ref: '#/components/responses/DeploymentAdminRequired'}
+        '500': {$ref: '#/components/responses/SettingsFailure'}
+        '503': {$ref: '#/components/responses/AdminAccessUnavailable'}
+    put:
+      operationId: updateGlobalSettings
+      summary: 部署管理员替换全局留存配置并调度清理
+      description: 请求体平铺全部五项天数。配置、版本和新任务一起提交。先前尚在排队或执行的任务可变为 superseded。
+      security:
+        - sessionCookie: []
+          csrfCookie: []
+          csrfHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json: {schema: {$ref: '#/components/schemas/RetentionUpdate'}}
+      responses:
+        '200':
+          description: 配置保存成功，清理异步执行。job_id 与 config_version 均为此次新建任务的正整数 ID。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/RetentionUpdateResult'}}
+          links:
+            cleanupJob:
+              operationId: getRetentionJob
+              parameters: {jobID: '$response.body#/job_id'}
+        '400':
+          description: invalid_request 表示 JSON 格式、类型或未知字段错误。invalid_retention 表示字段缺失、为 null 或周期不满足约束。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '401': {$ref: '#/components/responses/SessionRequired'}
+        '403':
+          description: csrf_failed（缺少配对的 Cookie 和请求头或值不符）或 deployment_admin_required。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties: {error: {enum: [csrf_failed, deployment_admin_required]}}
+        '500': {$ref: '#/components/responses/SettingsFailure'}
+        '503': {$ref: '#/components/responses/AdminAccessUnavailable'}
+
+  /api/admin/retention-jobs/{jobID}:
+    get:
+      operationId: getRetentionJob
+      summary: 部署管理员查询全局配置清理任务
+      parameters:
+        - {name: jobID, in: path, required: true, schema: {$ref: '#/components/schemas/PositiveID'}}
+      responses:
+        '200':
+          description: 返回该配置任务的当前状态。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/RetentionJob'}}
+        '400':
+          description: invalid_job，任务编号须为正整数。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '401': {$ref: '#/components/responses/SessionRequired'}
+        '403': {$ref: '#/components/responses/DeploymentAdminRequired'}
+        '404':
+          description: job_not_found，未找到对应全局配置任务。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '500':
+          description: job_error，任务读取失败。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '503': {$ref: '#/components/responses/AdminAccessUnavailable'}
+
+  /api/ready:
+    get:
+      operationId: getReadiness
+      summary: 检查 MariaDB 和 Redis 是否就绪
+      security: []
+      responses:
+        '200':
+          description: 两项依赖均可连接。
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties: {status: {type: string, const: ready}}
+        '503':
+          description: 依次检查数据库和 Redis，返回首先失败的依赖及公共 JSON 错误字段。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties: {error: {enum: [database_not_ready, redis_not_ready]}}
+
+  /metrics:
+    get:
+      operationId: getMetrics
+      summary: 读取 Prometheus 指标
+      security:
+        - metricsBearer: []
+      responses:
+        '200':
+          description: |
+            text/plain; version=0.0.4。六项 gauge 为 gostat_stream_len（流长度）、
+            gostat_stream_pending（待确认消息）、gostat_stream_dead（死信数）、
+            gostat_users（用户数）、gostat_sites（有效站点数）和 gostat_stream_oldest_age_seconds。
+            gostat_stream_oldest_age_seconds 使用 Redis 时钟计算主采集流最老条目自入队起的等待秒数，
+            可含小数，主流为空时返回 0。
+          content:
+            text/plain: {schema: {type: string}}
+        '401':
+          description: 已启用指标，Bearer 缺失或无效。
+          content:
+            text/plain: {schema: {type: string}, example: "unauthorized\n"}
+        '404':
+          description: 未配置监控令牌，端点关闭。
+          content:
+            text/plain: {schema: {type: string}, example: "404 page not found\n"}
+        '503':
+          description: Redis 或 MariaDB 读取失败。响应仅含错误文本，样本缺失。
+          content:
+            text/plain: {schema: {type: string}, example: "metrics unavailable\n"}
+
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: gostat_session
+      description: 后台登录创建的 HttpOnly 会话 Cookie。
+    csrfCookie:
+      type: apiKey
+      in: cookie
+      name: gostat_csrf
+      description: 后台写请求需携带此 Cookie，值须与 X-CSRF-Token 相同。
+    csrfHeader:
+      type: apiKey
+      in: header
+      name: X-CSRF-Token
+      description: 使用 bootstrap 返回的 csrf_token。
+    metricsBearer:
+      type: http
+      scheme: bearer
+      description: 部署单独配置的监控令牌。
+
+  parameters:
+    SiteID:
+      name: site_id
+      in: query
+      required: true
+      description: bootstrap.sites 中的整数 id。
+      schema: {$ref: '#/components/schemas/PositiveID'}
+    Start:
+      name: start
+      in: query
+      description: 与 end 成对传入，包含该站点本地自然日。两者省略时取含今日的最近 7 日。
+      schema: {type: string, format: date}
+    End:
+      name: end
+      in: query
+      description: 包含该本地自然日。按站点 IANA 时区取次日零点作为排他边界，区间最多 366 个自然日。
+      schema: {type: string, format: date}
+    Granularity:
+      name: granularity
+      in: query
+      description: 趋势的请求粒度，以响应 granularity 为准。有维度筛选时小时请求按日返回。
+      schema: {type: string, enum: [hour, day, week, month]}
+    Compare:
+      name: compare
+      in: query
+      description: previous、prev、yesterday、day 取紧邻的前一等长周期。last_week、week、same_weekday 平移七个本地日。省略或 none 关闭对比。
+      schema: {type: string, enum: [previous, prev, yesterday, day, last_week, week, same_weekday, none, 'false']}
+    Source:
+      name: source
+      in: query
+      description: 来源筛选，常用 direct、search、internal、external、unknown。
+      schema: {type: string}
+    Device: {name: device, in: query, schema: {type: string, maxLength: 64}}
+    Region: {name: region, in: query, schema: {type: string, maxLength: 255}}
+    Visitor: {name: visitor, in: query, schema: {type: string, enum: [new, old]}}
+    VisitorType: {name: visitor_type, in: query, description: visitor 的别名，同时提供时须一致。, schema: {type: string, enum: [new, old]}}
+    Browser: {name: browser, in: query, description: 报表维度最多 255 字节，会话筛选最多 64 字节。, schema: {type: string}}
+    OS: {name: os, in: query, description: 报表维度最多 255 字节，会话筛选最多 64 字节。, schema: {type: string}}
+    Keyword: {name: keyword, in: query, description: 搜索词，最多 255 字节。, schema: {type: string, maxLength: 255}}
+
+  responses:
+    SessionRequired:
+      description: unauthorized，管理会话缺失、无效或已过期。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties: {error: {const: unauthorized}}
+    SiteForbidden:
+      description: forbidden，当前账号无法访问请求的站点。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties: {error: {const: forbidden}}
+    DeploymentAdminRequired:
+      description: deployment_admin_required，操作需要部署管理员权限。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties: {error: {const: deployment_admin_required}}
+    AuthenticationUnavailable:
+      description: authentication_unavailable，会话存储暂时不可读。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties: {error: {const: authentication_unavailable}}
+    AdminAccessUnavailable:
+      description: authentication_unavailable（会话查询失败）或 authorization_unavailable（部署管理员权限查询失败）。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties: {error: {enum: [authentication_unavailable, authorization_unavailable]}}
+    RateLimited:
+      description: rate_limited，60 秒后重试。
+      headers:
+        Retry-After: {required: true, schema: {type: integer, const: 60}}
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties: {error: {const: rate_limited}}
+    InvalidQuery:
+      description: invalid_site（缺少整数站点编号）、invalid_filter（日期、筛选或分页无效）或 date_range_too_large（超过区间上限）。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties: {error: {enum: [invalid_site, invalid_filter, date_range_too_large]}}
+    ReportFailure:
+      description: report_error，无法读取报表。
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/Error'}}
+    SettingsFailure:
+      description: settings_error，读取配置或保存并调度任务失败。
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/Error'}}
+
+  schemas:
+    Error:
+      type: object
+      required: [error, message, request_id]
+      properties:
+        error: {type: string, description: 供调用方判断的稳定错误码。}
+        message: {type: string, description: 可读错误说明。}
+        request_id: {type: string, description: 当前实现返回空字符串。}
+    PositiveID: {type: integer, format: int64, minimum: 1}
+    Count: {type: integer, format: int64, minimum: 0}
+    Instant: {type: string, format: date-time}
+    PublicSiteKey: {type: string, pattern: '^[0-9a-fA-F]{32}$'}
+    EventID: {type: string, pattern: '^[A-Za-z0-9._:-]{1,64}$'}
+    CollectEvent:
+      type: object
+      additionalProperties: false
+      required: [event_name, event_id, page_view_id, visitor_id, session_id]
+      anyOf:
+        - required: [url]
+        - required: [host]
+      description: |
+        提供能解析出主机的 HTTP(S) URL，或提供 host 供服务端构造 URL。URL、路径和标题的长度按 UTF-8 字节计算。
+        服务端拒绝未知字段。event_key、properties、conversion_*、click_*、viewport_*、target_selector
+        为解码器兼容字段。公开入口仅接受 event_name 枚举中的两种事件。
+      properties:
+        site_id: {$ref: '#/components/schemas/PublicSiteKey'}
+        event_name: {type: string, enum: [page_view, page_leave]}
+        event_id: {$ref: '#/components/schemas/EventID'}
+        page_view_id: {$ref: '#/components/schemas/EventID'}
+        visitor_id: {$ref: '#/components/schemas/EventID'}
+        session_id: {$ref: '#/components/schemas/EventID'}
+        url: {type: string, maxLength: 4096, description: 输入最多 4096 字节。}
+        path: {type: string, maxLength: 2048, description: 输入以及规范化后的页面路径 URL 均最多 2048 字节。}
+        host: {type: string, description: 主机优先从 URL 提取，规范化后的主机最多 255 字节。}
+        referrer: {type: string, description: 来源 URL，规范化后最多 2048 字节。}
+        title: {type: string, maxLength: 512, description: 最多 512 字节。}
+        client_time: {type: string, format: date-time, description: 省略或超前服务端时间超过五分钟时使用接收时间。}
+        screen: {type: string, description: 去除首尾空白后最多保留 32 个字符。}
+        language: {type: string, description: 去除首尾空白后最多保留 64 个字符。}
+        event_type: {type: string, description: tracker 同时发送的事件类别。事件路由依据 event_name。}
+        duration_ms: {type: integer, format: int64, minimum: 0, description: 页面离开时回传的停留毫秒数。}
+        scroll_depth: {type: integer, minimum: 0, maximum: 100}
+        event_key: {type: string, maxLength: 120, description: 最多 120 字节。}
+        properties: {description: JSON 编码长度最多 4096 字节。}
+        conversion_key: {type: string}
+        conversion_step: {type: integer}
+        click_x_percent: {type: number}
+        click_y_percent: {type: number}
+        viewport_width: {type: integer}
+        viewport_height: {type: integer}
+        target_selector: {type: string, maxLength: 512, description: 最多 512 字节。}
+      examples:
+        - site_id: '0123456789abcdef0123456789abcdef'
+          event_name: page_view
+          event_id: event001
+          page_view_id: pageview01
+          visitor_id: visitor01
+          session_id: session01
+          url: https://site.test/a
+
+    ReportType:
+      type: string
+      enum: [overview, realtime, visits, trend, source, engine, keyword, external, internal,
+             page, landing, domain, clickmap, journey, event, conversion, path, region,
+             environment, visitor, browser, device, os, isp, language, resolution, ip, spider]
+    RealtimeWindow: {type: integer, enum: [1, 5, 10, 30], default: 5}
+    Coverage:
+      type: object
+      description: |
+        start、end 表示当前值的覆盖边界 [start, end)，可以小于请求区间，空覆盖时两者可相等。
+        complete 表示完整，partial 表示覆盖不足。accuracy 单独给出精确、估算或不可用状态。
+        消费者同时读取覆盖和精度。缺少身份事实的旧聚合可能给出保守估算。
+      required: [start, end, state, accuracy]
+      properties:
+        start: {$ref: '#/components/schemas/Instant'}
+        end: {$ref: '#/components/schemas/Instant'}
+        state: {type: string, enum: [complete, partial]}
+        accuracy: {type: string, enum: [exact, estimated, unavailable]}
+        reason:
+          type: string
+          description: archived_ip 表示合并归档 IP sketch 的估算值。
+          enum: [incomplete_identity_coverage, legacy_hour, archived_ip, joint_dimension_unavailable, detail_coverage_unavailable]
+      not:
+        properties:
+          state: {const: partial}
+          accuracy: {const: exact}
+    Unavailable:
+      type: object
+      description: |
+        键为受影响的模块，值为原因；整体响应仍为 200。joint_dimension_unavailable 表示所需维度组合
+        缺少联合事实（如跨日筛选交集或按另一维度分组）。detail_coverage_unavailable 表示无法用留存
+        明细或小时桶核实覆盖。命中键时，模块中的零或空行不能当作查询结果。可核实的空交集保留为零。
+        当前期与对比期、各排行可独立判定，调用方按键处理。
+      propertyNames:
+        enum:
+          - summary
+          - summary.compare
+          - series
+          - series.compare
+          - rows
+          - spider
+          - overview.today
+          - overview.yesterday
+          - overview.yesterday_at_now
+          - overview.forecast
+          - overview.new_visitors
+          - overview.old_visitors
+          - overview.top_sources
+          - overview.top_keywords
+          - overview.top_pages
+          - overview.top_landing
+          - overview.regions
+          - overview.top_isp
+          - overview.top_language
+          - overview.top_resolution
+      additionalProperties:
+        type: string
+        enum: [joint_dimension_unavailable, detail_coverage_unavailable]
+      examples:
+        - rows: joint_dimension_unavailable
+    Counts:
+      type: object
+      required: [pv, uv, ip, visits]
+      properties:
+        pv: {$ref: '#/components/schemas/Count', description: 页面浏览数。}
+        uv: {$ref: '#/components/schemas/Count', description: 区间内独立访客数。}
+        ip: {$ref: '#/components/schemas/Count', description: 独立 IP 数，精度见覆盖信息。}
+        visits: {$ref: '#/components/schemas/Count', description: 访问次数。}
+    ComparedCounts:
+      $ref: '#/components/schemas/Counts'
+      description: 已生成对比时，数值为零的 compare_* 字段可省略。结合 compare_coverage 和对应模块判断。
+      properties:
+        coverage: {$ref: '#/components/schemas/Coverage'}
+        compare_coverage: {$ref: '#/components/schemas/Coverage'}
+        compare_pv: {$ref: '#/components/schemas/Count'}
+        compare_uv: {$ref: '#/components/schemas/Count'}
+        compare_ip: {$ref: '#/components/schemas/Count'}
+        compare_visits: {$ref: '#/components/schemas/Count'}
+    Summary:
+      $ref: '#/components/schemas/ComparedCounts'
+      required: [new_visitors, old_visitors, sessions, bounce_rate_available, bounce_rate, avg_duration, conversions]
+      properties:
+        new_visitors: {$ref: '#/components/schemas/Count', description: 首次有效访问在本周期的访客数。}
+        old_visitors: {$ref: '#/components/schemas/Count', description: 首次有效访问早于本周期且在周期内有访问的访客数。}
+        sessions: {$ref: '#/components/schemas/Count'}
+        bounce_rate_available: {type: boolean, description: 为 true 时可展示 bounce_rate。}
+        bounce_rate: {type: number, minimum: 0, maximum: 1}
+        avg_duration: {type: number, description: 单位为秒。}
+        conversions: {$ref: '#/components/schemas/Count'}
+        compare_bounce_rate: {type: number}
+        compare_avg_duration: {type: number}
+        compare_conversions: {$ref: '#/components/schemas/Count'}
+    SeriesPoint:
+      $ref: '#/components/schemas/ComparedCounts'
+      required: [start, end, conversions]
+      properties:
+        start: {$ref: '#/components/schemas/Instant', description: 桶起点（含）。}
+        end: {$ref: '#/components/schemas/Instant', description: 桶终点（不含）。}
+        conversions: {$ref: '#/components/schemas/Count'}
+        new_visitors: {$ref: '#/components/schemas/Count'}
+        old_visitors: {$ref: '#/components/schemas/Count'}
+    ReportRow:
+      $ref: '#/components/schemas/Counts'
+      description: |
+        字段随报表类型变化。ip 报表用 key、label 返回规范化地址，realtime 会话行用 ip_display。
+        读取或按地址筛选时，以原 PV 的 event_time 和站点本地留存边界为准（ip_fact_retention_days
+        与 detail_retention_days 中较短者）。延迟的离开事件不会延长地址可见期。
+        visits 历史会话省略地址和地址列。各报表的 ip 数值字段表示计数。
+      required: [rank, key, label, share, bounce_rate, avg_duration, change_pct]
+      properties:
+        rank: {type: integer}
+        key: {type: string}
+        label: {type: string}
+        dimension: {type: string}
+        share: {type: number}
+        bounce_rate: {type: number}
+        avg_duration: {type: number}
+        change_pct: {type: number}
+        accuracy: {type: string, enum: [exact, estimated]}
+        started_at: {$ref: '#/components/schemas/Instant'}
+        ended_at: {$ref: '#/components/schemas/Instant', description: 会话行的最近活动时间。}
+        page_views: {$ref: '#/components/schemas/Count'}
+        duration: {type: number, description: 会话时长（秒）。}
+        ip_display: {type: string, description: realtime 中可展示的规范化 IP，过期或缺失时省略。}
+        host: {type: string}
+        country: {type: string}
+        province: {type: string}
+        city: {type: string}
+        isp: {type: string}
+        visitor_type: {type: string}
+        os: {type: string}
+        browser: {type: string}
+        device: {type: string}
+        keyword: {type: string}
+        referrer: {type: string}
+        entry_path: {type: string}
+        exit_path: {type: string}
+        source_type: {type: string}
+        source_domain: {type: string}
+        crawl_count: {$ref: '#/components/schemas/Count'}
+        crawl_pages: {$ref: '#/components/schemas/Count'}
+        crawler_ips: {$ref: '#/components/schemas/Count'}
+    Rows: {type: array, items: {$ref: '#/components/schemas/ReportRow'}}
+    Overview:
+      type: object
+      required: [today, yesterday, yesterday_at_now, forecast, new_visitors, old_visitors,
+                 top_sources, top_keywords, top_pages, top_landing, regions, top_isp, top_language, top_resolution]
+      properties:
+        today: {$ref: '#/components/schemas/Summary', description: 当地今日零点至当前时刻。}
+        yesterday: {$ref: '#/components/schemas/Summary', description: 完整的昨日。}
+        yesterday_at_now: {$ref: '#/components/schemas/Summary', description: 昨日零点至与今日当前时刻对应的本地钟点。}
+        yesterday_at_now_end: {$ref: '#/components/schemas/Instant', description: 昨日同期的实际排他截止时间，反映夏令时调整。}
+        forecast: {$ref: '#/components/schemas/Summary', description: 按今日已过时长推算的全天值。}
+        new_visitors: {$ref: '#/components/schemas/Count'}
+        old_visitors: {$ref: '#/components/schemas/Count'}
+        top_sources: {$ref: '#/components/schemas/Rows'}
+        top_keywords: {$ref: '#/components/schemas/Rows'}
+        top_pages: {$ref: '#/components/schemas/Rows'}
+        top_landing: {$ref: '#/components/schemas/Rows'}
+        regions: {$ref: '#/components/schemas/Rows'}
+        top_isp: {$ref: '#/components/schemas/Rows'}
+        top_language: {$ref: '#/components/schemas/Rows'}
+        top_resolution: {$ref: '#/components/schemas/Rows'}
+    Report:
+      type: object
+      required: [type, summary, series, rows, columns, coverage, updated_at]
+      properties:
+        type: {$ref: '#/components/schemas/ReportType'}
+        summary: {$ref: '#/components/schemas/Summary'}
+        series: {type: array, items: {$ref: '#/components/schemas/SeriesPoint'}}
+        rows: {$ref: '#/components/schemas/Rows'}
+        columns:
+          type: array
+          items:
+            type: object
+            required: [key, label, type]
+            properties:
+              key: {type: string}
+              label: {type: string}
+              type: {type: string}
+        coverage: {$ref: '#/components/schemas/Coverage'}
+        unavailable: {$ref: '#/components/schemas/Unavailable'}
+        updated_at: {$ref: '#/components/schemas/Instant'}
+        granularity: {type: string, enum: [hour, day, week, month]}
+        overview: {$ref: '#/components/schemas/Overview'}
+        compare: {type: string}
+        warnings: {type: array, items: {type: string}}
+        window: {$ref: '#/components/schemas/RealtimeWindow'}
+        total: {$ref: '#/components/schemas/Count', description: 仅在计算行总数的报表中出现。}
+        next_cursor: {type: string, description: visits 还有下一页时返回。}
+        url_base: {type: string}
+        spider:
+          type: object
+          required: [crawler_types, crawl_count, crawl_pages, crawler_ips]
+          properties:
+            crawler_types: {$ref: '#/components/schemas/Count'}
+            crawl_count: {$ref: '#/components/schemas/Count'}
+            crawl_pages: {$ref: '#/components/schemas/Count'}
+            crawler_ips: {$ref: '#/components/schemas/Count'}
+
+    Bootstrap:
+      type: object
+      required: [user, sites, deployment_admin, geo_ready, csrf_token, base_url]
+      properties:
+        user:
+          type: object
+          required: [id, username, name, created_at]
+          properties:
+            id: {$ref: '#/components/schemas/PositiveID'}
+            username: {type: string}
+            name: {type: string}
+            created_at: {$ref: '#/components/schemas/Instant'}
+        sites:
+          type: [array, 'null']
+          description: 只列当前账号可访问的站点，无站点时可为 null。
+          items:
+            $ref: '#/components/schemas/SavedRetention'
+            required: [id, name, domain, timezone, public_key, created_at]
+            properties:
+              id: {$ref: '#/components/schemas/PositiveID'}
+              name: {type: string}
+              domain: {type: string}
+              timezone: {type: string, description: 站点 IANA 时区。}
+              public_key: {type: string, description: 采集使用的公开键。}
+              created_at: {$ref: '#/components/schemas/Instant'}
+        deployment_admin: {type: boolean}
+        geo_ready: {type: boolean, description: 地理地址库是否已加载。}
+        csrf_token: {type: string}
+        base_url: {type: string}
+    SavedRetention:
+      type: object
+      required: [raw_event_retention_days, detail_retention_days, aggregate_retention_days,
+                 ip_fact_retention_days, visitor_retention_days, updated_at]
+      properties:
+        raw_event_retention_days: {type: integer}
+        detail_retention_days: {type: integer}
+        aggregate_retention_days: {type: integer}
+        ip_fact_retention_days: {type: integer}
+        visitor_retention_days: {type: integer}
+        updated_at: {$ref: '#/components/schemas/Instant'}
+    GlobalSettings:
+      type: object
+      required: [retention, config_version, runtime]
+      properties:
+        retention: {$ref: '#/components/schemas/SavedRetention'}
+        config_version: {$ref: '#/components/schemas/Count', description: 当前配置的任务 ID，无已保存任务时为 0。}
+        runtime:
+          type: object
+          properties:
+            base_url: {type: string}
+            workers: {type: integer}
+            trust_proxy_headers: {type: boolean}
+            collect_rate_per_minute: {type: integer}
+            collect_peer_rate_per_minute: {type: integer}
+            login_rate_per_minute: {type: integer}
+            query_rate_per_minute: {type: integer}
+            export_rate_per_minute: {type: integer}
+            metrics_enabled: {type: boolean}
+            secure_cookies: {type: boolean}
+            geo_ready: {type: boolean}
+            runtime_config_path: {type: string}
+            geo_ipdb_path: {type: string}
+    RetentionUpdate:
+      type: object
+      additionalProperties: false
+      description: |
+        五项均为必填整数。raw_event_retention_days <= detail_retention_days。
+        仅当 aggregate_retention_days > 0 时，要求 aggregate_retention_days >= detail_retention_days。
+        聚合或访客首次事实填 0 表示该类数据不按天自动过期。IP 与访客首次事实各自按字段范围校验。
+      required: [raw_event_retention_days, detail_retention_days, aggregate_retention_days,
+                 ip_fact_retention_days, visitor_retention_days]
+      properties:
+        raw_event_retention_days: {type: integer, minimum: 1, maximum: 3650}
+        detail_retention_days: {type: integer, minimum: 1, maximum: 3650}
+        aggregate_retention_days: {type: integer, minimum: 0, maximum: 3650}
+        ip_fact_retention_days: {type: integer, minimum: 1, maximum: 3650}
+        visitor_retention_days: {type: integer, minimum: 0, maximum: 3650}
+      examples:
+        - raw_event_retention_days: 90
+          detail_retention_days: 180
+          aggregate_retention_days: 0
+          ip_fact_retention_days: 30
+          visitor_retention_days: 0
+    RetentionUpdateResult:
+      type: object
+      required: [retention, job_id, config_version]
+      properties:
+        retention: {$ref: '#/components/schemas/SavedRetention'}
+        job_id: {$ref: '#/components/schemas/PositiveID'}
+        config_version: {$ref: '#/components/schemas/PositiveID', description: 等于本响应的 job_id。}
+    RetentionJob:
+      type: object
+      required: [id, status, scheduled_at, finished_at, deleted_rows]
+      properties:
+        id: {$ref: '#/components/schemas/PositiveID'}
+        status: {type: string, enum: [scheduled, running, complete, failed, superseded]}
+        scheduled_at: {$ref: '#/components/schemas/Instant'}
+        finished_at: {type: [string, 'null'], format: date-time}
+        deleted_rows: {$ref: '#/components/schemas/Count'}
+        error: {type: string, description: 有错误摘要时返回。}

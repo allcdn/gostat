@@ -18,10 +18,11 @@ type Processor struct {
 	HMACSecret []byte
 }
 
-var safeToken = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
+var safeToken = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,64}$`)
 
 func (p Processor) Normalize(ev domain.Event, site domain.Site) (domain.Event, error) {
 	ev.SiteID = site.ID
+	ev.SiteTimezone = site.Timezone
 	ev.ReceivedAt = time.Now().UTC()
 	ev.IsRobot = isRobot(ev.UserAgent)
 	if ev.EventName != "page_view" && ev.EventName != "page_leave" && ev.EventName != "custom_event" && ev.EventName != "conversion" && ev.EventName != "click" {
@@ -54,7 +55,7 @@ func (p Processor) Normalize(ev domain.Event, site domain.Site) (domain.Event, e
 	if ev.ClientTime.IsZero() || ev.ClientTime.After(ev.ReceivedAt.Add(5*time.Minute)) {
 		ev.ClientTime = ev.ReceivedAt
 	}
-	if len(ev.URL) > 4096 || len(ev.Path) > 2048 || len(ev.Title) > 512 {
+	if len(ev.URL) > 4096 || len(ev.Path) > 2048 || len(ev.Title) > 512 || ev.DurationMS < 0 || ev.ScrollDepth < 0 || ev.ScrollDepth > 100 {
 		return ev, fmt.Errorf("event fields exceed limits")
 	}
 	normalized, pathURL, host, err := cleanURL(ev.URL, ev.Path, ev.Host)
@@ -63,6 +64,9 @@ func (p Processor) Normalize(ev domain.Event, site domain.Site) (domain.Event, e
 	}
 	ev.URL, ev.Path, ev.Host = normalized, pathURL, host
 	ev.Referrer = cleanReferrer(ev.Referrer)
+	if len(ev.Path) > 2048 || len(ev.Host) > 255 || len(ev.Referrer) > 2048 {
+		return ev, fmt.Errorf("normalized URL exceeds limits")
+	}
 	if addr, err := netip.ParseAddr(strings.TrimSpace(ev.IP)); err == nil {
 		if addr.Is4In6() {
 			addr = addr.Unmap()
@@ -81,6 +85,7 @@ func (p Processor) Normalize(ev domain.Event, site domain.Site) (domain.Event, e
 	}
 	ev.SourceType, ev.SourceDomain, ev.SourcePath = sourceType, sourceDomain, sourcePath
 	ev.SearchEngine, ev.SearchKeyword = searchDetails(ev.Referrer)
+	ev.SearchKeyword = truncateRunes(ev.SearchKeyword, 255)
 	ev.Device, ev.OS, ev.Browser = classifyUA(ev.UserAgent)
 	if ev.IsRobot {
 		ev.Browser = classifyRobot(ev.UserAgent)
@@ -148,12 +153,16 @@ func cleanURL(rawURL, path, host string) (string, string, string, error) {
 		if scheme == "" || scheme == "about" {
 			scheme = "https"
 		}
-		u = &url.URL{Scheme: scheme, Host: strings.TrimSpace(host)}
+		fallback, err := url.Parse(scheme + "://" + strings.TrimSpace(host))
+		if err != nil || fallback.Path != "" || fallback.User != nil || fallback.RawQuery != "" || fallback.Fragment != "" {
+			return "", "", "", fmt.Errorf("invalid event host")
+		}
+		u = fallback
 	}
-	if u.Host == "" {
-		u.Scheme = "https"
-		u.Host = strings.TrimSpace(host)
+	if (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" {
+		return "", "", "", fmt.Errorf("invalid event URL")
 	}
+	u.User = nil
 	u.Fragment = ""
 	u.RawQuery = redactQuery(u.RawQuery)
 	if path == "" {
@@ -162,17 +171,11 @@ func cleanURL(rawURL, path, host string) (string, string, string, error) {
 	if path == "" {
 		path = "/"
 	}
-	if host == "" {
-		if hostname := strings.ToLower(u.Hostname()); hostname != "" {
-			host = hostname
-		} else {
-			host = strings.ToLower(u.Host)
-		}
-	}
+	host = strings.ToLower(u.Hostname())
 	if !strings.HasPrefix(path, "/") {
 		path = "/" + path
 	}
-	pathURL, err := absolutePathURL(path, u.Scheme, host)
+	pathURL, err := absolutePathURL(path, u.Scheme, u.Host)
 	if err != nil {
 		return "", "", "", fmt.Errorf("invalid event URL: %w", err)
 	}
@@ -215,9 +218,10 @@ func cleanReferrer(raw string) string {
 		return ""
 	}
 	u, err := url.Parse(raw)
-	if err != nil {
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || len(u.Hostname()) > 255 {
 		return ""
 	}
+	u.User = nil
 	u.Fragment = ""
 	u.RawQuery = redactQuery(u.RawQuery)
 	return u.String()

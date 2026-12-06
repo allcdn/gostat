@@ -55,20 +55,11 @@ type seeder struct {
 	tx        *sql.Tx
 	siteID    int64
 	host      string
-	timezone  string
 	now       time.Time
 	random    uint64
 	visitors  []string
 	sessionNo int
 	pageViews int
-	dimension map[dimensionKey]int
-	inserted  map[string]struct{}
-}
-
-type dimensionKey struct {
-	name  string
-	key   string
-	label string
 }
 
 type visit struct {
@@ -88,13 +79,10 @@ type visit struct {
 	region      string
 	city        string
 	isp         string
-	ipHash      string
-	robot       bool
 }
 
-// Seed replaces the data of one explicit demo site. Reports are driven from
-// page views and sessions; daily, hourly and dimension aggregates are derived
-// from the same rounded event plan so every dashboard uses one coherent dataset.
+// Seed 替换指定演示站点的数据。报表基于页面浏览和会话生成；每日、每小时及维度聚合
+// 均来自同一份取整后的事件计划，确保所有控制台使用一致的数据集。
 func Seed(ctx context.Context, db *sql.DB, options Options) (Result, error) {
 	options, err := normalizeOptions(options)
 	if err != nil {
@@ -131,19 +119,17 @@ func Seed(ctx context.Context, db *sql.DB, options Options) (Result, error) {
 	start, end := seedDateBounds(localToday, options.Days, options.IncludeTodayValue())
 	result := Result{SiteID: options.SiteID, SiteName: demoName}
 	seed := seeder{
-		ctx: ctx, tx: tx, siteID: options.SiteID, host: demoHost(host), timezone: timezone,
+		ctx: ctx, tx: tx, siteID: options.SiteID, host: demoHost(host),
 		now: options.Now.UTC(), random: seedRandom(options.SiteID),
-		dimension: make(map[dimensionKey]int), inserted: make(map[string]struct{}),
 	}
 	if err := seed.visitorsForRange(options.Days); err != nil {
 		return Result{}, err
 	}
-	// Recent events are inserted last by time so latest-activity pages remain easy
-	// to inspect while full-day and full-range reports still receive all facts.
+	// 按顺序完成每个本地日期，使访客分组能看到此前所有日期的数据。
 	for day := 0; day < options.Days; day++ {
 		dayAt := start.AddDate(0, 0, day)
 		if err := seed.day(day, dayAt, options.Sessions); err != nil {
-			return Result{}, err
+			return Result{}, fmt.Errorf("seed %s: %w", dayAt.Format(time.DateOnly), err)
 		}
 	}
 	if err := tx.Commit(); err != nil {
@@ -197,30 +183,51 @@ func (s *seeder) visitorsForRange(days int) error {
 	return nil
 }
 
-func (s *seeder) day(dayIndex int, day time.Time, sessionCount int) error {
-	dayEnd := day.AddDate(0, 0, 1)
-	latestEvent := dayEnd
-	if s.now.Before(latestEvent) {
-		latestEvent = s.now.In(locFor(s.timezone)).UTC()
-	}
-	daySessions := 0
-	writeDay := false
-	dayStartAt := day
-	dayPV := 0
-	dayUV := 0
-	visits := 0
-	firstSeen := make(map[string]time.Time)
-	visitorSet := make(map[string]struct{})
-	ipSet := make(map[string]struct{})
-	durationTotal := int64(0)
-	closed := int64(0)
-	depthTotal := int64(0)
-	s.dimension = make(map[dimensionKey]int)
+// 每个批次都远低于驱动的参数数量和数据包大小限制。
+type insertBatch struct {
+	query string
+	rows  int
+	args  []any
+}
 
-	for sessionIndex := 0; sessionIndex < sessionCount; sessionIndex++ {
-		sessionStart := roundToMinute(s.profileTime(dayStartAt, sessionIndex, sessionCount))
-		sessionLimit := latestEvent.Add(-2 * time.Minute)
-		if !sessionStart.Before(sessionLimit) {
+func (b *insertBatch) add(s *seeder, values ...any) error {
+	b.args = append(b.args, values...)
+	b.rows++
+	if b.rows == 128 {
+		return b.flush(s)
+	}
+	return nil
+}
+
+func (b *insertBatch) flush(s *seeder) error {
+	if b.rows == 0 {
+		return nil
+	}
+	width := len(b.args) / b.rows
+	row := "(" + strings.TrimSuffix(strings.Repeat("?,", width), ",") + ")"
+	values := strings.TrimSuffix(strings.Repeat(row+",", b.rows), ",")
+	if _, err := s.tx.ExecContext(s.ctx, b.query+" VALUES "+values, b.args...); err != nil {
+		return err
+	}
+	b.rows, b.args = 0, b.args[:0]
+	return nil
+}
+
+func (s *seeder) day(dayIndex int, day time.Time, sessionCount int) error {
+	cutoff := day.AddDate(0, 0, 1).UTC()
+	if s.now.Before(cutoff) {
+		cutoff = s.now.Truncate(time.Millisecond)
+	}
+	views := insertBatch{query: `INSERT INTO page_views
+		(site_id,event_id,page_view_id,session_id,visitor_key,event_time,path,host,title,referrer,
+		 source_type,source_domain,source_path,search_engine,search_keyword,device,os,browser,screen,language,
+		 ip_hash,ip_address,ip_version,country,region,city,district,isp,geo_status,duration_ms,scroll_depth,is_robot,left_at)`}
+	leaves := insertBatch{query: `INSERT INTO page_leave_events
+		(site_id,page_view_id,event_id,duration_ms,scroll_depth,received_at)`}
+	sessionLimit := maxTime(day.UTC(), cutoff.Add(-2*time.Minute))
+	for sessionIndex := 0; sessionIndex < sessionCount && day.Before(cutoff); sessionIndex++ {
+		sessionStart := roundToMinute(s.profileTime(day, sessionIndex, sessionCount))
+		if sessionStart.After(sessionLimit) {
 			sessionStart = sessionLimit
 		}
 		visitorIndex := s.intn(len(s.visitors))
@@ -228,156 +235,84 @@ func (s *seeder) day(dayIndex int, day time.Time, sessionCount int) error {
 			visitorIndex = (dayIndex*11 + sessionIndex/4) % len(s.visitors)
 		}
 		visitor := s.visitors[visitorIndex]
-		visitItems := s.sessionPlan(sessionStart, dayIndex, sessionIndex)
-		if len(visitItems) == 0 {
-			continue
-		}
-		isRobot := sessionIndex%37 == 0
-		if isRobot {
-			visitItems = s.robotSessionPlan(sessionStart, dayIndex, sessionIndex)
-			sessionStart = visitItems[0].at
-		}
-		writeDay = true
+		items := s.sessionPlan(sessionStart, dayIndex, sessionIndex)
 		sessionKey := token("demo-session", s.siteID, dayIndex, sessionIndex)
 		ipHash := hashToken("demo-ip", s.siteID, visitorIndex%97)
-		createdAt := visitItems[0].at
-		lastSeen := visitItems[len(visitItems)-1].at
-		duration := int64(len(visitItems)*25 + s.intn(170))
-		exitPath := visitItems[len(visitItems)-1].path
-		host := visitItems[0].sourceHost
-		if host == "" {
-			host = s.host
-		}
-		referrer := visitItems[0].referrer
-		sourceType := visitItems[0].sourceType
-		sourceHost := visitItems[0].sourceHost
-		searchWords := visitItems[0].searchWords
-		var sessionID int64
+		address := demoIPAddress(s.siteID, visitorIndex%97)
+		isRobot := sessionIndex%37 == 0
 		if isRobot {
+			items = s.robotSessionPlan(sessionStart, dayIndex, sessionIndex)
 			sessionKey = token("demo-robot-session", s.siteID, dayIndex, sessionIndex)
 			visitor = token("demo-robot-visitor", s.siteID, dayIndex, sessionIndex)
 			ipHash = hashToken("demo-robot-ip", s.siteID, sessionIndex%11)
+			address = demoIPAddress(s.siteID, 200+(sessionIndex%11))
 		}
+
+		// 为每次 PV 分配不同的 DATETIME(3) 时间点，包括午夜刚过的时段。
+		items = items[:min(int64(len(items)), cutoff.Sub(sessionStart).Milliseconds())]
+		for i := range items {
+			limit := cutoff.Add(-time.Duration(len(items)-i) * time.Millisecond)
+			if items[i].at.After(limit) {
+				items[i].at = limit
+			}
+			pageURL := url.URL{Scheme: "https", Host: s.host, Path: items[i].path}
+			items[i].path = pageURL.String()
+		}
+		entry, exit := items[0], items[len(items)-1]
+		ended := exit.at.Add(time.Duration(20+s.intn(150)) * time.Second)
+		if !ended.Before(cutoff) {
+			ended = cutoff.Add(-time.Millisecond)
+		}
+		sourceURL, err := url.Parse(entry.referrer)
+		if err != nil {
+			return err
+		}
+		sourceURL.RawQuery, sourceURL.Fragment = "", ""
+		sourcePath, engine := sourceURL.String(), searchEngine(entry.sourceHost)
 		res, err := s.tx.ExecContext(s.ctx, `INSERT INTO sessions
 			(site_id,session_key,visitor_key,started_at,last_seen_at,ended_at,entry_path,exit_path,page_views,duration_ms,
 			 scroll_depth,is_bounce,is_robot,ip_hash,ip_version,source_type,source_domain,device,os,browser,
 			 country,region,city,isp,host,entry_source_type,entry_source_domain,entry_search_keyword,entry_referrer)
 			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			s.siteID, sessionKey, visitor, createdAt, lastSeen, lastSeen.Add(time.Duration(duration)*time.Millisecond),
-			absoluteDemoURL(visitItems[0].path, s.host, "page"), absoluteDemoURL(exitPath, s.host, "page"), len(visitItems), duration,
-			s.intn(78)+20, boolInt(len(visitItems) == 1), boolInt(isRobot), ipHash, 4,
-			sourceType, sourceHost, visitItems[0].device, visitItems[0].os, visitItems[0].browser,
-			visitItems[0].country, visitItems[0].region, visitItems[0].city, visitItems[0].isp, host,
-			sourceType, sourceHost, searchWords, referrer)
+			s.siteID, sessionKey, visitor, entry.at, ended, ended, entry.path, exit.path, len(items), ended.Sub(entry.at).Milliseconds(),
+			100, len(items) == 1, isRobot, ipHash, 4, entry.sourceType, entry.sourceHost, entry.device, entry.os, entry.browser,
+			entry.country, entry.region, entry.city, entry.isp, s.host, entry.sourceType, entry.sourceHost, entry.searchWords, entry.referrer)
 		if err != nil {
 			return fmt.Errorf("insert demo session: %w", err)
 		}
-		sessionID, err = res.LastInsertId()
+		sessionID, err := res.LastInsertId()
 		if err != nil {
 			return err
 		}
-		for pageIndex, item := range visitItems {
-			eventTime := item.at
-			maxEventTime := latestEvent.Add(-time.Duration(len(visitItems)-pageIndex) * time.Second)
-			// Keep every event in the same local day and preserve ordering so
-			// daily, latest-activity and detail reports cannot disagree.
-			if eventTime.After(maxEventTime) {
-				eventTime = maxEventTime
+		for i, item := range items {
+			eventID := token("demo-event", s.siteID, dayIndex, sessionIndex, i)
+			pageID := token("demo-page-view", s.siteID, dayIndex, sessionIndex, i)
+			leftAt, scroll := ended, 100
+			if i+1 < len(items) {
+				leftAt, scroll = items[i+1].at, 48+s.intn(51)
 			}
-			item.at = eventTime
-			eventID := token("demo-event", s.siteID, dayIndex, sessionIndex, pageIndex)
-			pageViewID := token("demo-page-view", s.siteID, dayIndex, sessionIndex, pageIndex)
-			leftAt := item.at.Add(time.Duration(duration/int64(len(visitItems))) * time.Millisecond)
-			scroll := 100
-			if pageIndex < len(visitItems)-1 {
-				scroll = 48 + s.intn(51)
+			duration := leftAt.Sub(item.at).Milliseconds()
+			if err := views.add(s, s.siteID, eventID, pageID, sessionID, visitor, item.at, item.path, s.host, item.title, entry.referrer,
+				entry.sourceType, entry.sourceHost, sourcePath, engine, entry.searchWords, item.device, item.os, item.browser, item.screen, item.language,
+				ipHash, address, 4, item.country, item.region, item.city, "", item.isp, "ok", duration, scroll, isRobot, leftAt); err != nil {
+				return fmt.Errorf("insert demo page views: %w", err)
 			}
-			pageIPAddress := demoIPAddress(s.siteID, visitorIndex%97)
-			if isRobot {
-				pageIPAddress = demoIPAddress(s.siteID, 200+(sessionIndex%11))
-			}
-			if _, err := s.tx.ExecContext(s.ctx, `INSERT INTO page_views
-				(site_id,event_id,page_view_id,session_id,visitor_key,event_time,path,host,title,referrer,
-				 source_type,source_domain,source_path,search_engine,search_keyword,device,os,browser,screen,language,
-				 ip_hash,ip_address,ip_version,country,region,city,district,isp,geo_status,duration_ms,scroll_depth,is_robot,left_at)
-				VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-				s.siteID, eventID, pageViewID, sessionID, visitor, item.at, absoluteDemoURL(item.path, s.host, "page"), s.host, item.title, referrer,
-				sourceType, sourceHost, "", searchEngine(sourceHost), searchWords,
-				item.device, item.os, item.browser, item.screen, item.language,
-				ipHash, pageIPAddress, 4, item.country, item.region, item.city, "", item.isp, "ok",
-				duration/int64(len(visitItems)), scroll, boolInt(isRobot), leftAt); err != nil {
-				return fmt.Errorf("insert demo page view: %w", err)
-			}
-			if _, err := s.tx.ExecContext(s.ctx, `INSERT INTO page_leave_events
-				(site_id,page_view_id,event_id,duration_ms,scroll_depth,received_at) VALUES(?,?,?,?,?,?)`,
-				s.siteID, pageViewID, token("demo-leave", s.siteID, dayIndex, sessionIndex, pageIndex),
-				duration/int64(len(visitItems)), scroll, leftAt); err != nil {
-				return fmt.Errorf("insert demo page leave: %w", err)
-			}
-			if !isRobot {
-				s.addDimension(day, "page", item.path, item.title)
-				s.addDimension(day, "host", host, host)
-				s.addDimension(day, "source_type", item.sourceType, sourceTypeLabel(item.sourceType))
-				if item.sourceHost != "" {
-					s.addDimension(day, "source_domain", item.sourceHost, item.sourceHost)
-				}
-				if item.searchWords != "" {
-					s.addDimension(day, "search_keyword", item.searchWords, item.searchWords)
-					s.addDimension(day, "search_engine", searchEngine(item.sourceHost), searchEngine(item.sourceHost))
-				}
-				s.addDimension(day, "device", item.device, deviceLabel(item.device))
-				s.addDimension(day, "os", item.os, item.os)
-				s.addDimension(day, "browser", item.browser, item.browser)
-				s.addDimension(day, "resolution", item.screen, item.screen)
-				s.addDimension(day, "language", item.language, item.language)
-				s.addDimension(day, "region", regionLabel(item.country, item.region), regionLabel(item.country, item.region))
-				s.addDimension(day, "city", item.city, item.city)
-				s.addDimension(day, "isp", item.isp, item.isp)
-				if _, err := s.tx.ExecContext(s.ctx, `INSERT INTO ip_dimensions
-					(site_id,ip_address,country,region,city,isp,ip_version,updated_at)
-					VALUES(?,?,?,?,?,?,?,UTC_TIMESTAMP(3))
-					ON DUPLICATE KEY UPDATE country=VALUES(country),region=VALUES(region),city=VALUES(city),isp=VALUES(isp),updated_at=VALUES(updated_at)`,
-					s.siteID, pageIPAddress, item.country, item.region, item.city, item.isp, 4); err != nil {
-					return fmt.Errorf("upsert demo IP dimension: %w", err)
-				}
-			}
-			if !isRobot {
-				s.pageViews++
+			if err := leaves.add(s, s.siteID, pageID, token("demo-leave", s.siteID, dayIndex, sessionIndex, i), duration, scroll, leftAt); err != nil {
+				return fmt.Errorf("insert demo page leaves: %w", err)
 			}
 		}
 		if !isRobot {
-			if previous, ok := firstSeen[visitor]; !ok || createdAt.Before(previous) {
-				firstSeen[visitor] = createdAt
-			}
-			visitorSet[visitor] = struct{}{}
-			ipSet[ipHash] = struct{}{}
-			daySessions++
-			dayPV += len(visitItems)
-			durationTotal += duration
-			depthTotal += int64(len(visitItems))
-			closed++
-			visits++
+			s.sessionNo++
+			s.pageViews += len(items)
 		}
-		s.inserted[day.Format("2006-01-02")] = struct{}{}
 	}
-	s.sessionNo += daySessions
-	if !writeDay {
-		return nil
-	}
-	dayUV = len(visitorSet)
-	if err := s.writeDaily(day, visits, dayPV, dayUV, len(ipSet), durationTotal, closed, depthTotal); err != nil {
+	if err := views.flush(s); err != nil {
 		return err
 	}
-	if err := s.writeHourly(day, visits, dayPV, dayUV); err != nil {
+	if err := leaves.flush(s); err != nil {
 		return err
 	}
-	if err := s.writeDimensions(day); err != nil {
-		return err
-	}
-	if err := s.writeFirstSeen(firstSeen); err != nil {
-		return err
-	}
-	return nil
+	return s.aggregateDay(day)
 }
 
 func (s *seeder) sessionPlan(start time.Time, dayIndex, sessionIndex int) []visit {
@@ -471,156 +406,103 @@ func (s *seeder) referrer() (string, string, string, string) {
 	}
 }
 
-func (s *seeder) writeDaily(day time.Time, visits, pv, uv, ip int, duration, closed, depth int64) error {
-	_, err := s.tx.ExecContext(s.ctx, `INSERT INTO daily_metrics
-		(site_id,bucket_date,pv,uv,ip,visits,new_visitors,old_visitors,total_duration_ms,sessions_closed,pv_depth_total,updated_at)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP(3))`,
-		s.siteID, day.Format("2006-01-02"), pv, uv, ip, visits, uv*3/5, uv*2/5,
-		duration, closed, depth)
-	return err
+const humanViews = " WHERE p.site_id=? AND p.event_time>=? AND p.event_time<? AND p.is_robot=0"
+const identityKinds = " CROSS JOIN (SELECT 'v' kind UNION ALL SELECT 'i') kinds"
+const utcHour = "DATE_FORMAT(p.event_time,'%Y-%m-%d %H:00:00')"
+
+func (s *seeder) aggregateDay(day time.Time) error {
+	date := day.Format(time.DateOnly)
+	start, end := day.UTC(), day.AddDate(0, 0, 1).UTC()
+	for _, step := range []struct {
+		name  string
+		query string
+		args  []any
+	}{
+		{"visitor_first_seen", `INSERT INTO visitor_first_seen(site_id,visitor_key,first_valid_at,first_bucket,version)
+			SELECT ?,p.visitor_key,MIN(p.event_time),?,1 FROM page_views p` + humanViews + ` GROUP BY p.visitor_key
+			ON DUPLICATE KEY UPDATE visitor_key=VALUES(visitor_key)`, []any{s.siteID, date, s.siteID, start, end}},
+		{"metric_identity_hours", `INSERT INTO metric_identity_hours(site_id,bucket_date,bucket_hour,kind,identity_key,first_page_id)
+			SELECT ?,?,` + utcHour + ` hour,kind,IF(kind='v',p.visitor_key,p.ip_hash) member_key,MIN(p.id)
+			FROM page_views p` + identityKinds + humanViews + " GROUP BY hour,kind,member_key", []any{s.siteID, date, s.siteID, start, end}},
+		{"metric_identity_days", `INSERT INTO metric_identity_days(site_id,bucket_date,kind,identity_key,first_page_id)
+			SELECT site_id,bucket_date,kind,identity_key,MIN(first_page_id) FROM metric_identity_hours
+			WHERE site_id=? AND bucket_date=? GROUP BY site_id,bucket_date,kind,identity_key`, []any{s.siteID, date}},
+		{"daily_metrics", `INSERT INTO daily_metrics(site_id,bucket_date,pv,uv,ip,visits,new_visitors,old_visitors,total_duration_ms,sessions_closed,pv_depth_total,updated_at)
+			SELECT ?,?,p.pv,p.uv,p.ip,s.visits,p.fresh,p.uv-p.fresh,s.duration,s.closed,s.depth,UTC_TIMESTAMP(3)
+			FROM (SELECT COUNT(*) pv,COUNT(DISTINCT p.visitor_key) uv,COUNT(DISTINCT p.ip_hash) ip,
+				COUNT(DISTINCT IF(f.first_bucket=?,p.visitor_key,NULL)) fresh FROM page_views p
+				JOIN visitor_first_seen f ON f.site_id=p.site_id AND f.visitor_key=p.visitor_key` + humanViews + `) p
+			CROSS JOIN (SELECT COUNT(*) visits,COUNT(ended_at) closed,COALESCE(SUM(duration_ms),0) duration,COALESCE(SUM(page_views),0) depth
+				FROM sessions WHERE site_id=? AND started_at>=? AND started_at<? AND is_robot=0) s`,
+			[]any{s.siteID, date, date, s.siteID, start, end, s.siteID, start, end}},
+		// 非整小时的 UTC 偏移可能使相邻的本地日期落在同一个 UTC 小时内。
+		// 替换去重计数前，先完整重读该首个小时的数据。
+		{"hourly_metrics", `INSERT INTO hourly_metrics(site_id,bucket_hour,pv,uv,ip,visits,updated_at)
+			SELECT ?,` + utcHour + ` hour,COUNT(*),COUNT(DISTINCT p.visitor_key),COUNT(DISTINCT p.ip_hash),
+				SUM(p.event_time=s.started_at),UTC_TIMESTAMP(3) FROM page_views p
+			JOIN sessions s ON s.id=p.session_id AND s.site_id=p.site_id` + humanViews + ` GROUP BY hour
+			ON DUPLICATE KEY UPDATE pv=VALUES(pv),uv=VALUES(uv),ip=VALUES(ip),visits=VALUES(visits),updated_at=VALUES(updated_at)`,
+			[]any{s.siteID, s.siteID, utcHourStart(start), end}},
+		{"ip_dimensions", `INSERT INTO ip_dimensions(site_id,ip_address,country,region,city,isp,ip_version,updated_at)
+			SELECT ?,ip_address,country,region,city,isp,ip_version,event_time FROM (
+				SELECT p.ip_address,p.country,p.region,p.city,p.isp,p.ip_version,p.event_time,
+					ROW_NUMBER() OVER (PARTITION BY p.ip_address ORDER BY p.event_time DESC,p.id DESC) n
+				FROM page_views p` + humanViews + `) latest WHERE n=1
+			ON DUPLICATE KEY UPDATE country=VALUES(country),region=VALUES(region),city=VALUES(city),isp=VALUES(isp),updated_at=VALUES(updated_at)`,
+			[]any{s.siteID, s.siteID, start, end}},
+	} {
+		if _, err := s.tx.ExecContext(s.ctx, step.query, step.args...); err != nil {
+			return fmt.Errorf("derive %s: %w", step.name, err)
+		}
+	}
+	return s.writeDimensions(date, start, end)
 }
 
-func (s *seeder) writeHourly(day time.Time, visits, pv, uv int) error {
-	weights := make([]float64, 24)
-	totalWeight := 0.0
-	for hour := 0; hour < 24; hour++ {
-		weights[hour] = 0.18 + 0.82*math.Max(0, math.Sin((float64(hour)-5)/16*math.Pi))
-		totalWeight += weights[hour]
-	}
-	remainingPV, remainingVisits := pv, visits
-	remainingUV := uv
-	for hour := 0; hour < 24; hour++ {
-		hourPV := 0
-		if hour == 23 {
-			hourPV = remainingPV
-		} else {
-			hourPV = int(math.Round(float64(pv) * weights[hour] / totalWeight))
+func (s *seeder) writeDimensions(date string, start, end time.Time) error {
+	// 相同的键投影同时用于展示聚合和 SHA-256 成员查询。
+	// 可选维度为空时不生成对应记录。
+	for _, dim := range []struct{ name, key, label string }{
+		{"page", "p.path", "p.title"}, {"host", "CONCAT('https://',p.host)", ""},
+		{"source_type", "p.source_type", "CASE p.source_type WHEN 'direct' THEN '直接访问' WHEN 'search' THEN '搜索引擎' WHEN 'external' THEN '外部链接' END"},
+		{"source_domain", "CONCAT('https://',NULLIF(p.source_domain,''))", ""}, {"source_path", "p.source_path", ""},
+		{"search_engine", "p.search_engine", ""}, {"search_keyword", "p.search_keyword", ""},
+		{"device", "p.device", "CASE p.device WHEN 'desktop' THEN '计算机' WHEN 'mobile' THEN '移动设备' END"},
+		{"os", "p.os", ""}, {"browser", "p.browser", ""}, {"resolution", "p.screen", ""}, {"language", "p.language", ""},
+		{"region", "CONCAT_WS(' / ',p.country,p.region)", ""}, {"city", "p.city", ""}, {"isp", "p.isp", ""},
+		{"visitor_type", "IF(f.first_bucket=?,'new','old')", ""},
+	} {
+		label := dim.label
+		if label == "" {
+			label = "NULL"
 		}
-		if hourPV > remainingPV {
-			hourPV = remainingPV
+		args := []any{s.siteID, date, dim.name}
+		from := " FROM page_views p"
+		if dim.name == "visitor_type" {
+			from += " JOIN visitor_first_seen f ON f.site_id=p.site_id AND f.visitor_key=p.visitor_key"
+			args = append(args, date)
 		}
-		remainingPV -= hourPV
-		hourVisits := 0
-		if visits > 0 {
-			hourVisits = int(math.Round(float64(visits) * weights[hour] / totalWeight))
+		args = append(args, s.siteID, start, end)
+		key := "BINARY " + dim.key + " AS dim_key"
+		_, err := s.tx.ExecContext(s.ctx, `INSERT INTO dimension_identity_days
+			(site_id,bucket_date,dimension,dimension_hash,kind,identity_key,first_page_id)
+			SELECT ?,?,?,UNHEX(SHA2(dim_key,256)),kind,IF(kind='v',visitor_key,ip_hash) member_key,MIN(id)
+			FROM (SELECT p.id,p.visitor_key,p.ip_hash,`+key+from+humanViews+") hits"+identityKinds+`
+			WHERE dim_key<>'' GROUP BY dim_key,kind,member_key`, args...)
+		if err != nil {
+			return fmt.Errorf("derive %s identities: %w", dim.name, err)
 		}
-		if hour == 23 {
-			hourVisits = remainingVisits
-		}
-		if hourVisits > remainingVisits {
-			hourVisits = remainingVisits
-		}
-		remainingVisits -= hourVisits
-		hourUV := 0
-		if uv > 0 {
-			hourUV = int(math.Round(float64(uv) * weights[hour] / totalWeight))
-		}
-		if hour == 23 {
-			hourUV = remainingUV
-		}
-		if hourUV > remainingUV {
-			hourUV = remainingUV
-		}
-		remainingUV -= hourUV
-		if _, err := s.tx.ExecContext(s.ctx, `INSERT INTO hourly_metrics
-			(site_id,bucket_hour,pv,uv,ip,visits,updated_at) VALUES(?,?,?,?,?,?,UTC_TIMESTAMP(3))`,
-			s.siteID, siteHour(day, s.timezone).Add(time.Duration(hour)*time.Hour), hourPV, hourUV, hourUV/3, hourVisits); err != nil {
-			return err
+		_, err = s.tx.ExecContext(s.ctx, `INSERT INTO dimension_daily
+			(site_id,bucket_date,dimension,dimension_key,label,pv,uv,ip,visits,updated_at)
+			SELECT ?,?,?,dim_key,COALESCE(MAX(label),dim_key),COUNT(*),COUNT(DISTINCT visitor_key),COUNT(DISTINCT ip_hash),
+				SUM(entry_hit),UTC_TIMESTAMP(3)
+			FROM (SELECT p.visitor_key,p.ip_hash,p.event_time=s.started_at AS entry_hit,`+label+" AS label,"+key+from+
+			" JOIN sessions s ON s.id=p.session_id AND s.site_id=p.site_id"+humanViews+`) hits
+			WHERE dim_key<>'' GROUP BY dim_key`, args...)
+		if err != nil {
+			return fmt.Errorf("derive %s aggregates: %w", dim.name, err)
 		}
 	}
 	return nil
-}
-
-func (s *seeder) addDimension(day time.Time, name, key, label string) {
-	if strings.TrimSpace(key) == "" || strings.TrimSpace(label) == "" {
-		return
-	}
-	s.dimension[dimensionKey{name: name, key: key, label: label}]++
-}
-
-func (s *seeder) dimensionValue(day time.Time, name, key string) int {
-	total := 0
-	for item, value := range s.dimension {
-		if item.name == "page" {
-			total += value
-		}
-	}
-	if name == "visitor_type" {
-		if key == "old" {
-			return maxInt(1, total*2/5)
-		}
-		return maxInt(1, total*3/5)
-	}
-	for item, value := range s.dimension {
-		if item.name == name && item.key == key {
-			return value
-		}
-	}
-	return 1
-}
-
-func (s *seeder) writeDimensions(day time.Time) error {
-	for item, pv := range s.dimension {
-		key := item.key
-		label := item.label
-		if item.name == "page" || item.name == "host" || item.name == "source_domain" || item.name == "source_path" {
-			key = absoluteDemoURL(item.key, s.host, item.name)
-			if item.name == "host" || item.name == "source_domain" {
-				label = key
-			} else if item.name == "page" {
-				label = item.label
-				if label == "" || label == item.key {
-					label = key
-				}
-			}
-		}
-		if _, err := s.tx.ExecContext(s.ctx, `INSERT INTO dimension_daily
-			(site_id,bucket_date,dimension,dimension_key,label,pv,uv,ip,visits,updated_at)
-			VALUES(?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP(3))`,
-			s.siteID, day.Format("2006-01-02"), item.name, key, label,
-			pv, maxInt(1, pv*3/5), maxInt(1, pv/3), maxInt(1, pv/2)); err != nil {
-			return err
-		}
-	}
-	for _, visitorType := range []string{"new", "old"} {
-		pv := s.dimensionValue(day, "visitor_type", visitorType)
-		if _, err := s.tx.ExecContext(s.ctx, `INSERT INTO dimension_daily
-			(site_id,bucket_date,dimension,dimension_key,label,pv,uv,ip,visits,updated_at)
-			VALUES(?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP(3))`,
-			s.siteID, day.Format("2006-01-02"), "visitor_type", visitorType, visitorType,
-			pv, maxInt(1, pv*3/5), maxInt(1, pv/3), maxInt(1, pv/2)); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func absoluteDemoURL(value, host, dimension string) string {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return ""
-	}
-	if parsed, err := url.Parse(value); err == nil && parsed.IsAbs() && parsed.Host != "" {
-		if dimension == "host" {
-			return parsed.Scheme + "://" + parsed.Host
-		}
-		if dimension == "source_domain" {
-			return parsed.Scheme + "://" + parsed.Host
-		}
-		return parsed.String()
-	}
-	host = strings.TrimSpace(host)
-	if host == "" {
-		host = "demo.gostat.local"
-	}
-	scheme := "https://"
-	if dimension == "host" || dimension == "source_domain" {
-		return scheme + strings.Trim(value, "/")
-	}
-	if !strings.HasPrefix(value, "/") {
-		value = "/" + value
-	}
-	return scheme + strings.Trim(host, "/") + value
 }
 
 func demoIPAddress(siteID int64, index int) string {
@@ -628,20 +510,9 @@ func demoIPAddress(siteID int64, index int) string {
 	return fmt.Sprintf("%d.%d.%d.%d", 58+value%80, 16+value%100, 32+value%180, 1+value%220)
 }
 
-func (s *seeder) writeFirstSeen(firstSeen map[string]time.Time) error {
-	for visitor, at := range firstSeen {
-		if _, err := s.tx.ExecContext(s.ctx, `INSERT INTO visitor_first_seen
-			(site_id,visitor_key,first_valid_at,first_bucket,version) VALUES(?,?,?,?,1)
-			ON DUPLICATE KEY UPDATE visitor_key=VALUES(visitor_key)`,
-			s.siteID, visitor, at, at.UTC().Format("2006-01-02")); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func clearSiteData(ctx context.Context, tx *sql.Tx, siteID int64) error {
 	tables := []string{
+		"metric_identity_days", "metric_identity_hours", "dimension_identity_days",
 		"page_leave_events", "visitor_first_seen", "ip_sketches", "daily_metrics", "hourly_metrics",
 		"dimension_daily", "event_facts", "conversion_facts", "click_facts", "ip_dimensions", "page_views", "sessions",
 	}
@@ -670,26 +541,30 @@ func Clean(ctx context.Context, db *sql.DB, siteID int64) error {
 
 func Status(ctx context.Context, db *sql.DB, siteID int64) (Result, error) {
 	var result Result
+	var timezone string
 	result.SiteID = siteID
-	if err := db.QueryRowContext(ctx, `SELECT name FROM sites WHERE id=? AND deleted_at IS NULL`, siteID).Scan(&result.SiteName); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT name,timezone FROM sites WHERE id=? AND deleted_at IS NULL`, siteID).Scan(&result.SiteName, &timezone); err != nil {
 		return Result{}, err
 	}
-	err := db.QueryRowContext(ctx, `SELECT MIN(started_at),MAX(last_seen_at),COUNT(*),COALESCE(SUM(page_views),0)
-		FROM sessions WHERE site_id=? AND is_robot=0`, siteID).Scan(&result.StartedAt, &result.EndedAt, &result.Sessions, &result.PageViews)
-	if errors.Is(err, sql.ErrNoRows) {
-		return result, nil
+	var first, last sql.NullTime
+	if err := db.QueryRowContext(ctx, `SELECT MIN(started_at),MAX(last_seen_at),COUNT(*),COALESCE(SUM(page_views),0)
+		FROM sessions WHERE site_id=? AND is_robot=0`, siteID).Scan(&first, &last, &result.Sessions, &result.PageViews); err != nil {
+		return Result{}, err
 	}
-	return result, err
+	if first.Valid && last.Valid {
+		loc := locFor(timezone)
+		result.StartedAt, result.EndedAt = first.Time.In(loc), last.Time.In(loc)
+	}
+	return result, nil
 }
 
 func (s *seeder) profileTime(day time.Time, index, total int) time.Time {
 	progress := (float64(index) + 0.5) / float64(maxInt(1, total))
-	// Two traffic peaks and a quieter overnight period make hourly charts useful.
+	// 设置两个流量高峰和一个较安静的夜间时段，让小时图表更有参考价值。
 	hour := 6*float64(time.Hour)/float64(time.Hour) + 14*progress + 2.5*math.Sin(progress*math.Pi*4)
 	hour = math.Max(0, math.Min(23.95, hour))
 	minute := float64((s.intn(60) + index*7) % 60)
-	local := time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, locFor(s.timezone))
-	local = local.Add(time.Duration(hour*float64(time.Hour)) + time.Duration(minute*float64(time.Minute)))
+	local := day.Add(time.Duration(hour*float64(time.Hour)) + time.Duration(minute*float64(time.Minute)))
 	return local.UTC()
 }
 
@@ -713,8 +588,8 @@ func siteDay(at time.Time, timezone string) string {
 	return at.In(locFor(timezone)).Format("2006-01-02")
 }
 
-func siteHour(at time.Time, timezone string) time.Time {
-	return time.Date(at.Year(), at.Month(), at.Day(), at.Hour(), 0, 0, 0, time.UTC)
+func utcHourStart(at time.Time) time.Time {
+	return at.UTC().Truncate(time.Hour)
 }
 
 func locFor(timezone string) *time.Location {
@@ -754,44 +629,6 @@ func searchEngine(host string) string {
 	return ""
 }
 
-func sourceTypeLabel(value string) string {
-	switch value {
-	case "search":
-		return "搜索引擎"
-	case "external":
-		return "外部链接"
-	case "internal":
-		return "站内跳转"
-	case "direct":
-		return "直接访问"
-	default:
-		return "未知"
-	}
-}
-
-func deviceLabel(value string) string {
-	switch value {
-	case "desktop":
-		return "计算机"
-	case "mobile":
-		return "移动设备"
-	case "tablet":
-		return "平板设备"
-	default:
-		return value
-	}
-}
-
-func regionLabel(country, region string) string {
-	if country == "" {
-		return region
-	}
-	if region == "" {
-		return country
-	}
-	return country + " / " + region
-}
-
 func token(parts ...any) string {
 	hash := sha256.Sum256([]byte(fmt.Sprint(parts...)))
 	return hex.EncodeToString(hash[:])
@@ -801,13 +638,6 @@ func hashToken(parts ...any) string {
 	hash := fnv.New64a()
 	_, _ = hash.Write([]byte(fmt.Sprint(parts...)))
 	return token(hash.Sum64())
-}
-
-func boolInt(value bool) int {
-	if value {
-		return 1
-	}
-	return 0
 }
 
 func maxInt(a, b int) int {

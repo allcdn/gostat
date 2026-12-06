@@ -2,6 +2,7 @@ package web
 
 import "embed"
 
-// Files contains the dashboard and tracking assets embedded into the server binary.
+// Files 包含嵌入服务端二进制文件的控制台和追踪资源。
+//
 //go:embed *.css *.html *.js
 var Files embed.FS

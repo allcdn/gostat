@@ -1,0 +1,224 @@
+package analytics
+
+import (
+	"context"
+	"database/sql"
+	"strings"
+	"time"
+)
+
+// 在夏令时切换时匹配昨天的本地时刻。若春季跳时导致该时刻不存在，则使用切换时刻；若秋季重复该时刻，则优先选择偏移量匹配的时刻。
+func yesterdayAtNow(now time.Time) time.Time {
+	start := dateAt(now, now.Location()).AddDate(0, 0, -1)
+	target := time.Duration(now.Hour())*time.Hour + time.Duration(now.Minute())*time.Minute +
+		time.Duration(now.Second())*time.Second + time.Duration(now.Nanosecond())
+	wall := civilDate(start, time.UTC).Add(target)
+	_, preferred := now.Zone()
+	var matched time.Time
+	for t, limit := start, start.AddDate(0, 0, 1); t.Before(limit); {
+		_, offset := t.Zone()
+		_, next := t.ZoneBounds()
+		if next.IsZero() || next.After(limit) {
+			next = limit
+		}
+		candidate := wall.Add(-time.Duration(offset) * time.Second).In(now.Location())
+		if !candidate.Before(t) && candidate.Before(next) {
+			if offset == preferred {
+				return candidate
+			}
+			matched = candidate
+		} else if candidate.Before(t) && matched.IsZero() {
+			return t
+		}
+		t = next
+	}
+	if !matched.IsZero() {
+		return matched
+	}
+	return start.AddDate(0, 0, 1)
+}
+
+func fullHours(start, end time.Time) (Range, []Range) {
+	first, last := start.UTC().Truncate(time.Hour), end.UTC().Truncate(time.Hour)
+	if first.Before(start) {
+		first = first.Add(time.Hour)
+	}
+	if first.After(last) {
+		return Range{}, []Range{{Start: start, End: end}}
+	}
+	var edges []Range
+	if start.Before(first) {
+		edges = append(edges, Range{Start: start, End: first})
+	}
+	if last.Before(end) {
+		edges = append(edges, Range{Start: last, End: end})
+	}
+	return Range{Start: first, End: last}, edges
+}
+
+func (s *Store) hourlyCohorts(ctx context.Context, r resolvedFilter, hours Range, points []SeriesPoint) error {
+	from, until := localDayBounds(r.StartAt, r.EndAt)
+	rows, err := s.reader().QueryContext(ctx, `SELECT h.bucket_hour,
+		COUNT(DISTINCT IF(f.first_valid_at>=h.bucket_hour AND f.first_valid_at<h.bucket_hour+INTERVAL 1 HOUR,h.identity_key,NULL)),
+		COUNT(DISTINCT IF(f.first_valid_at<h.bucket_hour,h.identity_key,NULL))
+		FROM metric_identity_hours h LEFT JOIN visitor_first_seen f ON f.site_id=h.site_id
+		AND f.visitor_key=CONVERT(h.identity_key USING utf8mb4) COLLATE utf8mb4_unicode_ci
+		WHERE h.site_id=? AND h.kind='v' AND h.bucket_date>=? AND h.bucket_date<? AND h.bucket_hour>=? AND h.bucket_hour<?
+		GROUP BY h.bucket_hour`, r.SiteID, from, until, hours.Start, hours.End)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	byHour := make(map[time.Time]*SeriesPoint, len(points))
+	for i := range points {
+		byHour[points[i].Start] = &points[i]
+	}
+	for rows.Next() {
+		var hour time.Time
+		var fresh, old int64
+		if err := rows.Scan(&hour, &fresh, &old); err != nil {
+			return err
+		}
+		if p := byHour[hour.UTC()]; p != nil {
+			p.NewVisitors, p.OldVisitors = fresh, old
+		}
+	}
+	for _, p := range points {
+		if p.NewVisitors+p.OldVisitors != p.UV {
+			p.Coverage.State, p.Coverage.Accuracy, p.Coverage.Reason = "partial", "estimated", "incomplete_identity_coverage"
+		}
+	}
+	return rows.Err()
+}
+
+func (s *Store) partialSummary(ctx context.Context, siteID int64, start, end time.Time, filters []dimensionFilter, classify bool) (Summary, error) {
+	if len(filters) != 0 {
+		return Summary{}, ErrInvalidFilter
+	}
+	if s.readTx == nil {
+		view, release, err := s.readSnapshot(ctx)
+		if err != nil {
+			return Summary{}, err
+		}
+		defer release()
+		s = view
+	}
+	applied, err := s.identityCutover(ctx)
+	if err != nil {
+		return Summary{}, err
+	}
+	hours, edges := fullHours(start, end)
+	var terms []string
+	var args []any
+	out := emptySummary(start)
+	var expectedV, expectedI int64
+	var first, last sql.NullTime
+	if hours.Start.Before(hours.End) {
+		err = s.reader().QueryRowContext(ctx, `SELECT COALESCE(SUM(pv),0),COALESCE(SUM(visits),0),COALESCE(SUM(uv),0),COALESCE(SUM(ip),0),
+			COALESCE(MAX(uv),0),COALESCE(MAX(ip),0),MIN(bucket_hour),MAX(bucket_hour)
+			FROM hourly_metrics WHERE site_id=? AND bucket_hour>=? AND bucket_hour<?`, siteID, hours.Start, hours.End).
+			Scan(&out.PV, &out.Visits, &expectedV, &expectedI, &out.UV, &out.IP, &first, &last)
+		if err != nil {
+			return Summary{}, err
+		}
+		if applied.Valid {
+			from, until := localDayBounds(start, end.In(start.Location()))
+			terms = append(terms, `SELECT kind,identity_key,1 AS full_hour,0 AS edge_pv FROM metric_identity_hours
+				WHERE site_id=? AND bucket_date>=? AND bucket_date<? AND bucket_hour>=? AND bucket_hour<?`)
+			args = append(args, siteID, from, until, hours.Start, hours.End)
+		}
+	}
+	edgesCovered := true
+	for _, edge := range edges {
+		terms = append(terms, `SELECT k.kind,CONVERT(IF(k.kind='v',p.visitor_key,p.ip_hash) USING ascii) AS identity_key,0 AS full_hour,1 AS edge_pv
+			FROM page_views p CROSS JOIN (SELECT 'v' AS kind UNION ALL SELECT 'i') k
+			WHERE p.site_id=? AND p.event_time>=? AND p.event_time<? AND p.is_robot=0 AND (k.kind='v' OR p.ip_hash<>'')`)
+		args = append(args, siteID, edge.Start.UTC(), edge.End.UTC())
+		var visits, rawPV, hourPV, rawVisits, hourVisits, erasedIP int64
+		hour := edge.Start.UTC().Truncate(time.Hour)
+		err = s.reader().QueryRowContext(ctx, `SELECT
+			COALESCE(SUM(s.started_at>=? AND s.started_at<?),0),COUNT(*),
+			(SELECT COUNT(*) FROM page_views WHERE site_id=? AND event_time>=? AND event_time<? AND is_robot=0),
+			COALESCE((SELECT pv FROM hourly_metrics WHERE site_id=? AND bucket_hour=?),0),
+			COALESCE((SELECT visits FROM hourly_metrics WHERE site_id=? AND bucket_hour=?),0),
+			EXISTS(SELECT 1 FROM page_views WHERE site_id=? AND ip_hash='' AND event_time>=? AND event_time<? AND is_robot=0)
+			FROM sessions s WHERE s.site_id=? AND s.started_at>=? AND s.started_at<? AND s.is_robot=0`,
+			edge.Start.UTC(), edge.End.UTC(), siteID, hour, hour.Add(time.Hour), siteID, hour, siteID, hour,
+			siteID, edge.Start.UTC(), edge.End.UTC(), siteID, hour, hour.Add(time.Hour)).Scan(&visits, &rawVisits, &rawPV, &hourPV, &hourVisits, &erasedIP)
+		if err != nil {
+			return Summary{}, err
+		}
+		out.Visits += visits
+		edgesCovered = edgesCovered && rawPV == hourPV && rawVisits == hourVisits && erasedIP == 0
+	}
+	var uv, ip, actualV, actualI, edgePV int64
+	if len(terms) > 0 {
+		classCounts, join := "0,0", ""
+		if classify {
+			classCounts = `COUNT(CASE WHEN f.first_valid_at>=? AND f.first_valid_at<? THEN 1 END),COUNT(CASE WHEN f.first_valid_at<? THEN 1 END)`
+			join = firstSeenForIdentity
+			args = append([]any{start.UTC(), end.UTC(), start.UTC()}, args...)
+			args = append(args, siteID)
+		}
+		query := `SELECT COUNT(CASE WHEN a.kind='v' THEN 1 END),COUNT(CASE WHEN a.kind='i' THEN 1 END),
+			COALESCE(SUM(IF(a.kind='v',a.full_hours,0)),0),COALESCE(SUM(IF(a.kind='i',a.full_hours,0)),0),
+			COALESCE(SUM(IF(a.kind='v',a.edge_views,0)),0),` + classCounts + `
+			FROM (SELECT kind,identity_key,SUM(full_hour) full_hours,SUM(edge_pv) edge_views
+				FROM (` + strings.Join(terms, " UNION ALL ") + `) w GROUP BY kind,identity_key) a` + join
+		if err := s.reader().QueryRowContext(ctx, query, args...).Scan(&uv, &ip, &actualV, &actualI, &edgePV, &out.NewVisitors, &out.OldVisitors); err != nil {
+			return Summary{}, err
+		}
+	}
+	out.PV += edgePV
+	out.UV, out.IP, out.Sessions = max(out.UV, uv), max(out.IP, ip), out.Visits
+	if first.Valid {
+		out.Coverage.Start, out.Coverage.End = first.Time, last.Time.Add(time.Hour)
+	}
+	if edgePV > 0 || (applied.Valid && !start.Before(applied.Time) && edgesCovered && (first.Valid || len(edges) > 0)) {
+		out.Coverage.Start, out.Coverage.End = start, end
+	}
+	if applied.Valid && !start.Before(applied.Time) && actualV == expectedV && actualI == expectedI && edgesCovered && (!classify || out.NewVisitors+out.OldVisitors == uv) {
+		day := dateAt(start, start.Location())
+		if !end.After(day.AddDate(0, 0, 1)) {
+			ok, err := s.dayHoursCovered(ctx, siteID, day)
+			if err != nil {
+				return Summary{}, err
+			}
+			if ok {
+				out.Coverage = &Coverage{Start: start, End: end, State: "complete", Accuracy: "exact"}
+			}
+		}
+	}
+	return out, nil
+}
+
+// 在 hourly_metrics 中，缺失小时和无访问小时看起来相同。最多检查 25 个小时聚合，以及本地午夜对应的两个非整点 UTC 小时。
+func (s *Store) dayHoursCovered(ctx context.Context, siteID int64, day time.Time) (bool, error) {
+	hours, edges := fullHours(day, day.AddDate(0, 0, 1))
+	parts := []string{"(SELECT COALESCE(SUM(pv),0) FROM hourly_metrics WHERE site_id=? AND bucket_hour>=? AND bucket_hour<?)"}
+	args := []any{siteID, day.Format(dateLayout), siteID, hours.Start, hours.End}
+	for _, edge := range edges {
+		parts = append(parts, "(SELECT COUNT(*) FROM page_views WHERE site_id=? AND event_time>=? AND event_time<? AND is_robot=0)")
+		args = append(args, siteID, edge.Start.UTC(), edge.End.UTC())
+	}
+	var covered bool
+	err := s.reader().QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM daily_metrics WHERE site_id=? AND bucket_date=? AND pv="+strings.Join(parts, "+")+")", args...).Scan(&covered)
+	return covered, err
+}
+
+func (s *Store) cardSummary(ctx context.Context, siteID int64, start, end time.Time) (Summary, error) {
+	out, err := s.periodSummary(ctx, siteID, start, end, nil, true)
+	if err != nil || !end.After(start) {
+		return out, err
+	}
+	var sessions, bounces, closed, duration int64
+	err = s.reader().QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(page_views=1),0),COUNT(ended_at),
+		COALESCE(SUM(IF(ended_at IS NULL,0,duration_ms)),0) FROM sessions
+		WHERE site_id=? AND started_at>=? AND started_at<? AND is_robot=0`, siteID, start.UTC(), end.UTC()).
+		Scan(&sessions, &bounces, &closed, &duration)
+	if sessions > 0 {
+		out.BounceRate, out.AvgDuration = bounceRate(bounces, sessions), averageDuration(duration, closed)
+		out.BounceRateAvailable = sessions == out.Visits
+	}
+	return out, err
+}

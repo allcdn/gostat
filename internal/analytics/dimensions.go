@@ -1,7 +1,6 @@
 package analytics
 
-// Dimension names are stable API identifiers. Keep page/domain/source and
-// visitor dimensions separate so the UI never mixes different dedupe units.
+// 维度名称是稳定的 API 标识符。页面、域名、来源和访客维度必须分开，避免界面混用不同的去重单位。
 var Dimensions = map[string]string{
 	"overview":      "overview",
 	"trend":         "trend",

@@ -1,6 +1,25 @@
 package config
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
+
+func TestLoadMigrationTimeout(t *testing.T) {
+	t.Setenv("GOSTAT_SESSION_SECRET", "01234567890123456789012345678901")
+	t.Setenv("GOSTAT_IP_HMAC_SECRET", "01234567890123456789012345678901")
+	for _, input := range []string{"0s", "-1s", "invalid"} {
+		t.Setenv("GOSTAT_MIGRATION_TIMEOUT", input)
+		if _, err := Load(); err == nil {
+			t.Errorf("accepted migration timeout %q", input)
+		}
+	}
+	t.Setenv("GOSTAT_MIGRATION_TIMEOUT", "2h")
+	cfg, err := Load()
+	if err != nil || cfg.MigrationTimeout != 2*time.Hour {
+		t.Fatalf("migration timeout %v: %v", cfg.MigrationTimeout, err)
+	}
+}
 
 func TestLoadRequiresSecrets(t *testing.T) {
 	t.Setenv("GOSTAT_SESSION_SECRET", "")
@@ -31,7 +50,7 @@ func TestLoadUsesUsernameDefaults(t *testing.T) {
 		t.Fatal(err)
 	}
 	if cfg.AdminUsername != "gostat" || cfg.AdminPassword != "admin123" {
-		t.Fatalf("default admin = %q/%q", cfg.AdminUsername, cfg.AdminPassword)
+		t.Fatal("unexpected default bootstrap credentials")
 	}
 }
 
@@ -46,5 +65,35 @@ func TestLoadReadsUsernameOverride(t *testing.T) {
 	}
 	if cfg.AdminUsername != "custom-admin" || cfg.AdminPassword != "custom-password" {
 		t.Fatalf("override admin = %q/%q", cfg.AdminUsername, cfg.AdminPassword)
+	}
+}
+
+func TestNativeProductionSettings(t *testing.T) {
+	valid := Config{
+		BaseURL: "https://stats.example.org:8443", DBDSN: "app:p@tcp(127.0.0.1:3306)/stats",
+		SessionSecret: "separate-session-secret", IPHMACSecret: "separate-hmac-secret",
+	}
+	if err := valid.ValidateProduction(); err != nil {
+		t.Fatal(err)
+	}
+	for _, origin := range []string{"http://stats.example.org", "https://stats.example.invalid", "https:///missing",
+		"https://stats.example.org/path", "https://user@stats.example.org", "https://stats.example.org/?test=1", "https://stats.example.org/#fragment"} {
+		cfg := valid
+		cfg.BaseURL = origin
+		if err := cfg.ValidateProduction(); err == nil {
+			t.Errorf("accepted origin %q", origin)
+		}
+	}
+	for _, dsn := range []string{"bad", "app:REPLACE_DB_PASSWORD@tcp(localhost)/stats", "app:p@tcp(localhost)/"} {
+		cfg := valid
+		cfg.DBDSN = dsn
+		if err := cfg.ValidateProduction(); err == nil {
+			t.Error("accepted an incomplete database setting")
+		}
+	}
+	cfg := valid
+	cfg.IPHMACSecret = cfg.SessionSecret
+	if err := cfg.ValidateProduction(); err == nil {
+		t.Error("accepted identical secrets")
 	}
 }
