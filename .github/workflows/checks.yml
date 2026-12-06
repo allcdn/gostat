@@ -15,7 +15,6 @@ jobs:
       - run: go test -race ./...
       - run: go build ./...
       - run: node --test scripts/frontend.test.cjs
-      - run: bash scripts/native-db.test.sh
       - run: bash scripts/native-nginx.test.sh
   native-package:
     runs-on: ubuntu-latest

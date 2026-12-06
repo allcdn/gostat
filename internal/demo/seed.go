@@ -584,10 +584,6 @@ func dayStart(at time.Time, timezone string) time.Time {
 	return time.Date(local.Year(), local.Month(), local.Day(), 0, 0, 0, 0, loc)
 }
 
-func siteDay(at time.Time, timezone string) string {
-	return at.In(locFor(timezone)).Format("2006-01-02")
-}
-
 func utcHourStart(at time.Time) time.Time {
 	return at.UTC().Truncate(time.Hour)
 }

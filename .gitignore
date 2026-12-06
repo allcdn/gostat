@@ -10,5 +10,4 @@ runtime-config.json
 coverage.out
 bin/
 dist/
-backups/
 

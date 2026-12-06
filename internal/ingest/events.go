@@ -99,25 +99,6 @@ func (p Processor) Normalize(ev domain.Event, site domain.Site) (domain.Event, e
 	return ev, nil
 }
 
-func (p Processor) AttachGeo(ev domain.Event, info GeoInfo) domain.Event {
-	ev.GeoCountry = info.Country
-	ev.GeoRegion = info.Region
-	ev.GeoCity = info.City
-	ev.GeoDistrict = info.District
-	ev.GeoISP = info.ISP
-	ev.GeoStatus = info.Status
-	return ev
-}
-
-type GeoInfo struct {
-	Country  string
-	Region   string
-	City     string
-	District string
-	ISP      string
-	Status   string
-}
-
 func fingerprint(secret []byte, siteID int64, rawIP string) string {
 	mac := hmac.New(sha256.New, secret)
 	fmt.Fprintf(mac, "%d|%s", siteID, rawIP)

@@ -185,26 +185,6 @@ func TestSeedReportFacts(t *testing.T) {
 			}
 		}
 	})
-	t.Run("partial day report", func(t *testing.T) {
-		midday := start.AddDate(0, 0, 1)
-		until := midday.Add(12*time.Hour + 37*time.Minute)
-		var pv, uv, ip, visits, fresh, old int64
-		err := db.QueryRowContext(ctx, raw+" SELECT "+distinctMetrics+`,
-			COUNT(DISTINCT IF(first_at>=?,visitor_key,NULL)),COUNT(DISTINCT IF(first_at<?,visitor_key,NULL))
-			FROM hits WHERE event_time>=? AND event_time<?`, id, midday.UTC(), midday.UTC(), midday.UTC(), until.UTC()).
-			Scan(&pv, &uv, &ip, &visits, &fresh, &old)
-		if err != nil {
-			t.Fatal(err)
-		}
-		got, err := analytics.NewWithBaseURL(db, "https://demo.example").VisitorMetrics(ctx, id, analytics.Range{Start: midday, End: until})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if fresh == 0 || old == 0 || got.PV != pv || got.UV != uv || got.IP != ip || got.Visits != visits ||
-			got.NewVisitors != fresh || got.OldVisitors != old || got.Coverage == nil || got.Coverage.Accuracy != "exact" {
-			t.Errorf("partial day %+v, expected %d/%d/%d/%d, new/old %d/%d", got, pv, uv, ip, visits, fresh, old)
-		}
-	})
 }
 
 func TestSeedResetCleanAndEmptyStatus(t *testing.T) {

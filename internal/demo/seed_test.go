@@ -195,3 +195,7 @@ func TestSiteHourKeepsLocalMidnightForDatabaseBuckets(t *testing.T) {
 		t.Fatalf("siteDay = %s, want 2026-12-01", day)
 	}
 }
+
+func siteDay(at time.Time, timezone string) string {
+	return at.In(locFor(timezone)).Format("2006-01-02")
+}

@@ -615,14 +615,6 @@ func (s *Store) formatPathRows(rows []ReportRow) {
 	}
 }
 
-func (s *Store) normalizePageFilter(value string) string {
-	value = strings.TrimSpace(value)
-	if value == "" {
-		return ""
-	}
-	return stripURLQuery(fullPageURL(value, s.urlBase))
-}
-
 func normalizeSourceType(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "search":

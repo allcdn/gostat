@@ -30,6 +30,7 @@ services:
       GOSTAT_TEST_BOOTSTRAP_DSN: "root:test-root-secret@tcp(db:3306)/?parseTime=true&loc=UTC"
       GOSTAT_TEST_FRESH_DSN: "gostat:gostat@tcp(fresh-db:3306)/gostat_fresh?parseTime=true&loc=UTC&charset=utf8mb4"
       GOSTAT_TEST_REDIS_ADDR: "redis:6379"
+      GOPROXY: "${GOPROXY:-https://proxy.golang.org,direct}"
     volumes:
       - ..:/src
     command: ["sh", "-c", "go test -tags=integration ./..."]

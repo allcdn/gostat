@@ -2,7 +2,6 @@ package analytics
 
 import (
 	"context"
-	"database/sql"
 	"errors"
 	"fmt"
 	"math"
@@ -249,123 +248,6 @@ type Coverage struct {
 	State    string    `json:"state"`
 	Accuracy string    `json:"accuracy"`
 	Reason   string    `json:"reason,omitempty"`
-}
-
-// ReportStore 是 v2 报表访问层。它与 Store 共用同一个数据库连接，同时提供新版方法签名而不影响旧调用方。
-type ReportStore struct {
-	db      *sql.DB
-	baseURL string
-}
-
-func NewReportStore(db *sql.DB) *ReportStore {
-	return &ReportStore{db: db}
-}
-
-func NewReportStoreWithBaseURL(db *sql.DB, baseURL string) *ReportStore {
-	return &ReportStore{db: db, baseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/")}
-}
-
-func (s *ReportStore) store() (*Store, error) {
-	if s == nil || s.db == nil {
-		return nil, ErrNilDatabase
-	}
-	return &Store{db: s.db, urlBase: s.baseURL}, nil
-}
-
-func (s *ReportStore) Overview(ctx context.Context, filter Filter) (Report, error) {
-	store, err := s.store()
-	if err != nil {
-		return Report{}, err
-	}
-	return store.V2Overview(ctx, filter)
-}
-
-func (s *ReportStore) Report(ctx context.Context, reportType string, filter Filter) (Report, error) {
-	store, err := s.store()
-	if err != nil {
-		return Report{}, err
-	}
-	return store.V2Report(ctx, reportType, filter)
-}
-
-func (s *ReportStore) Realtime(ctx context.Context, filter Filter) (Report, error) {
-	store, err := s.store()
-	if err != nil {
-		return Report{}, err
-	}
-	return store.Realtime(ctx, filter)
-}
-
-func (s *ReportStore) Region(ctx context.Context, filter Filter) (Report, error) {
-	store, err := s.store()
-	if err != nil {
-		return Report{}, err
-	}
-	return store.Region(ctx, filter)
-}
-
-func (s *ReportStore) Clickmap(ctx context.Context, filter Filter) (Report, error) {
-	store, err := s.store()
-	if err != nil {
-		return Report{}, err
-	}
-	return store.Clickmap(ctx, filter)
-}
-
-func (s *ReportStore) Journey(ctx context.Context, filter Filter) (Report, error) {
-	store, err := s.store()
-	if err != nil {
-		return Report{}, err
-	}
-	return store.Journey(ctx, filter)
-}
-
-func (s *ReportStore) Event(ctx context.Context, filter Filter) (Report, error) {
-	store, err := s.store()
-	if err != nil {
-		return Report{}, err
-	}
-	return store.Event(ctx, filter)
-}
-
-func (s *ReportStore) Conversion(ctx context.Context, filter Filter) (Report, error) {
-	store, err := s.store()
-	if err != nil {
-		return Report{}, err
-	}
-	return store.Conversion(ctx, filter)
-}
-
-func (s *ReportStore) Environment(ctx context.Context, filter Filter) (Report, error) {
-	store, err := s.store()
-	if err != nil {
-		return Report{}, err
-	}
-	return store.Environment(ctx, filter)
-}
-
-func (s *ReportStore) Visitor(ctx context.Context, filter Filter) (Report, error) {
-	store, err := s.store()
-	if err != nil {
-		return Report{}, err
-	}
-	return store.Visitor(ctx, filter)
-}
-
-func (s *ReportStore) Source(ctx context.Context, filter Filter) (Report, error) {
-	store, err := s.store()
-	if err != nil {
-		return Report{}, err
-	}
-	return store.Source(ctx, filter)
-}
-
-func (s *ReportStore) Pages(ctx context.Context, filter Filter) (Report, error) {
-	store, err := s.store()
-	if err != nil {
-		return Report{}, err
-	}
-	return store.Pages(ctx, filter)
 }
 
 type resolvedFilter struct {

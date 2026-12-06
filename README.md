@@ -165,7 +165,9 @@ internal/               采集、分析、存储、IPDB、API
 migrations/             MariaDB 迁移
 web/                    管理端界面与采集脚本，由 Go 直接嵌入
 deploy/                 部署资源、开发与集成用 Docker 配置
-scripts/download-ipdb.sh
+docs/                   安装、运维、接口、性能和上线文档
+docs/archive/           已完成或被当前实现取代的历史设计记录
+scripts/                开发、测试和原生打包工具
 PROGRESS.md             实现进度表
 ```
 

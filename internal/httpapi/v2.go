@@ -23,8 +23,8 @@ func (s *Server) v2Overview(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, "invalid_filter", err.Error())
 		return
 	}
-	store := analytics.NewReportStoreWithBaseURL(s.Store.DB(), s.publicBaseURL(r))
-	report, err := store.Overview(r.Context(), filter)
+	store := analytics.NewWithBaseURL(s.Store.DB(), s.publicBaseURL(r))
+	report, err := store.V2Overview(r.Context(), filter)
 	if err != nil {
 		reportError(w, err)
 		return
@@ -56,8 +56,8 @@ func (s *Server) v2Report(w http.ResponseWriter, r *http.Request) {
 		// 实时窗口始终以服务器时钟为准，即使跨越本地午夜也不例外。
 		filter.Start, filter.End = "", ""
 	}
-	store := analytics.NewReportStoreWithBaseURL(s.Store.DB(), s.publicBaseURL(r))
-	report, err := store.Report(r.Context(), reportType, filter)
+	store := analytics.NewWithBaseURL(s.Store.DB(), s.publicBaseURL(r))
+	report, err := store.V2Report(r.Context(), reportType, filter)
 	if err != nil {
 		reportError(w, err)
 		return

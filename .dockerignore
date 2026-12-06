@@ -12,5 +12,4 @@ bin
 dist/
 coverage.out
 *.log
-backups/
 

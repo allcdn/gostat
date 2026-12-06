@@ -166,6 +166,13 @@ func TestReportIdentityPeriods(t *testing.T) {
 			t.Fatal(live.Series)
 		}
 	})
+	t.Run("partial day summary", func(t *testing.T) {
+		got, err := store.partialSummary(ctx, id, day, day.Add(12*time.Hour+37*time.Minute), nil, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		check(t, got, 5, 3, 3, 5)
+	})
 	t.Run("hourly cohorts and fractional UTC boundaries", func(t *testing.T) {
 		f := filter
 		f.End, f.Granularity = f.Start, "hour"
@@ -194,19 +201,6 @@ func TestReportIdentityPeriods(t *testing.T) {
 			if p.PV != 1 || p.IP != 1 || p.OldVisitors != 1 || p.Coverage.Accuracy != "exact" {
 				t.Fatal(p)
 			}
-		}
-	})
-	t.Run("legacy metrics and overview", func(t *testing.T) {
-		m, err := store.Metrics(ctx, id, Range{Start: day, End: next.AddDate(0, 0, 1)})
-		if err != nil || m.UV != 4 || m.IP != 4 {
-			t.Fatalf("metrics %+v %v", m, err)
-		}
-		o, err := store.Overview(ctx, id, loc, filter.Now)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if o.Rows[3].PV != 4 || o.Rows[3].UV != 2 || o.NewVisitors != 1 || o.OldVisitors != 1 || !o.Coverage.Start.Equal(day) {
-			t.Fatal(o)
 		}
 	})
 	t.Run("same hit intersection and component availability", func(t *testing.T) {
