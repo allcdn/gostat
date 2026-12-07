@@ -3,12 +3,14 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="light">
-  <meta name="theme-color" content="#142128">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#ffffff">
+  <script src="/assets/theme.js?v=20261207.1"></script>
   <title>网站统计</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23d85b3f'/%3E%3Cpath d='M8 23V15M16 23V9M24 23V13' stroke='white' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/assets/app.css?v=20261207.5">
-  <script defer src="/assets/app.js?v=20261207.8"></script>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23146b50'/%3E%3Cpath d='M8 23V16M16 23V9M24 23V13' stroke='white' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/assets/app.css?v=20261207.16">
+  <link rel="stylesheet" href="/assets/reports.css?v=20261207.3">
+  <script defer src="/assets/app.js?v=20261207.17"></script>
 </head>
 <body class="analytics-page">
   <a class="skip-link" href="#content">跳到主要内容</a>
@@ -22,7 +24,6 @@
           <svg viewBox="0 0 24 24" fill="none"><path d="M5 17.5v-5M12 17.5v-10M19 17.5v-7" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M3 20h18" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" opacity=".5"/></svg>
         </span>
         <span class="brand-name">gostat</span>
-        <span class="brand-beta">网站统计</span>
       </a>
       <nav class="product-nav" aria-label="产品导航">
         <a href="/user/" data-route="sites">网站列表</a>
@@ -37,12 +38,16 @@
         </button>
         <div class="site-menu" id="site-menu" hidden></div>
       </div>
+      <label class="theme-picker" title="外观主题">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17Z" fill="currentColor"/></svg>
+        <select id="theme-mode" aria-label="外观主题"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select>
+      </label>
       <div class="account-nav" role="group" aria-label="账户">
         <button class="account-name-button" id="account-name" data-route="account" type="button" aria-label="账号设置" title="账号设置">
           <span class="account-avatar" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><circle cx="12" cy="8" r="3.2" stroke="currentColor" stroke-width="1.6"/><path d="M5.5 20c.5-4 2.7-6 6.5-6s6 2 6.5 6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></span>
           <span id="account-name-label">管理员</span>
         </button>
-        <button id="logout" type="button">退出登录</button>
+        <button id="logout" type="button" aria-label="退出登录" title="退出登录"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 4H5v16h5m5-12 4 4-4 4m-6-4h10"/></svg></button>
       </div>
     </div>
   </header>
@@ -50,10 +55,7 @@
   <div class="analysis-shell sidebar-hidden">
     <aside class="sidebar" id="sidebar">
       <nav class="report-nav" id="report-nav" aria-label="主导航"></nav>
-      <div class="sidebar-footer">
-        <span class="sidebar-footer-label">统计时区</span>
-        <strong id="sidebar-footnote">选择网站后显示</strong>
-      </div>
+      <dl class="sidebar-footer"><dt>统计时区</dt><dd id="sidebar-footnote">选择网站后显示</dd></dl>
     </aside>
     <button class="nav-scrim" id="nav-scrim" type="button" aria-label="关闭导航" tabindex="-1"></button>
     <main class="workspace" id="content" tabindex="-1">
@@ -61,27 +63,27 @@
     </main>
   </div>
 
-  <dialog class="modal" id="code-dialog" aria-labelledby="code-dialog-title">
+  <dialog class="modal" id="code-dialog" aria-labelledby="code-dialog-title" aria-describedby="code-dialog-site">
     <div class="modal-head">
-      <div><span class="modal-kicker" id="code-dialog-site"></span><h2 id="code-dialog-title">安装统计代码</h2></div>
+      <div><h2 id="code-dialog-title">安装统计代码</h2><p id="code-dialog-site"></p></div>
       <button class="modal-close" data-close-dialog="code-dialog" type="button" aria-label="关闭统计代码">×</button>
     </div>
     <div class="modal-body">
-      <section class="code-step modal-step-first">
-        <div class="step-heading"><span>01</span><div><h3>复制代码</h3><p>同一段代码适用于桌面端和移动端。请放到网站所有页面的 <code>&lt;/body&gt;</code> 前。</p></div></div>
+      <section class="code-step">
+        <h3>复制代码</h3><p>同一段代码适用于桌面端和移动端。请放到网站所有页面的 <code>&lt;/body&gt;</code> 前。</p>
         <div class="code-box"><pre id="tracking-code" tabindex="0" aria-label="统计代码"></pre><div class="code-actions"><button class="solid-button" id="copy-tracking-code" type="button">复制代码</button><button class="outline-button" id="download-tracking-code" type="button">下载 HTML 片段</button></div></div>
         <p class="code-copy-status" id="code-copy-status" role="status"></p>
       </section>
       <section class="instruction-grid">
-        <article><span>02</span><h3>覆盖全站</h3><p>建议放到全局页脚模板中，一次安装即可覆盖全站。统计不限制来源域名。</p></article>
-        <article><span>03</span><h3>验证接入</h3><p>打开已安装代码的页面，再到「实时访客」查看访问记录。也可使用<a href="/tracker-test" target="_blank" rel="noopener">代码检测页</a>。</p></article>
+        <article><h3>覆盖全站</h3><p>建议放到全局页脚模板中，一次安装即可覆盖全站。统计不限制来源域名。</p></article>
+        <article><h3>验证接入</h3><p>打开已安装代码的页面，再到「实时访客」查看访问记录。也可使用<a href="/tracker-test" target="_blank" rel="noopener">代码检测页</a>。</p></article>
       </section>
     </div>
   </dialog>
 
   <dialog class="modal modal-compact" id="site-config-dialog" aria-labelledby="site-config-title">
     <div class="modal-head">
-      <div><span class="modal-kicker">网站设置</span><h2 id="site-config-title">编辑网站</h2></div>
+      <h2 id="site-config-title">编辑网站</h2>
       <button class="modal-close" data-close-dialog="site-config-dialog" type="button" aria-label="关闭网站设置">×</button>
     </div>
     <div class="modal-body">
@@ -92,16 +94,33 @@
         <p class="form-error" role="alert"></p>
         <div class="form-actions"><button class="solid-button" type="submit">保存设置</button></div>
       </form>
-      <div class="danger-zone">
-        <div class="danger-copy"><h3>统计密钥、数据与网站生命周期</h3><p>轮换密钥后旧统计代码立即失效；清空数据会删除全部统计记录；删除网站会永久移除网站及其全部数据。</p></div>
-        <div class="danger-actions"><button class="outline-button danger" id="rotate-site-key" type="button">轮换密钥</button><button class="outline-button danger danger-clear" id="open-clear-site-data" type="button">清空数据</button><button class="outline-button danger danger-delete" id="delete-site" type="button">删除网站</button></div>
+      <div class="danger-actions" role="group" aria-label="网站管理操作">
+        <button class="outline-button" id="reset-site-key" type="button">重置密钥</button>
+        <button class="outline-button danger" id="open-clear-site-data" type="button">清空数据</button>
+        <button class="outline-button danger" id="delete-site" type="button">删除网站</button>
       </div>
     </div>
   </dialog>
 
+  <dialog class="modal modal-compact" id="site-action-dialog" aria-labelledby="site-action-title" aria-describedby="site-action-name site-action-domain site-action-description">
+    <div class="modal-head">
+      <h2 id="site-action-title"></h2>
+      <button class="modal-close" data-close-dialog="site-action-dialog" type="button" aria-label="关闭确认窗口">×</button>
+    </div>
+    <form class="modal-body form-stack" id="site-action-form">
+      <div class="site-action-target"><strong id="site-action-name"></strong><span id="site-action-domain"></span></div>
+      <p id="site-action-description"></p>
+      <p class="form-error" role="alert"></p>
+      <div class="form-actions">
+        <button class="outline-button" data-close-dialog="site-action-dialog" type="button" autofocus>取消</button>
+        <button class="solid-button" id="confirm-site-action" type="submit"></button>
+      </div>
+    </form>
+  </dialog>
+
   <dialog class="modal modal-compact" id="clear-site-data-dialog" aria-labelledby="clear-site-data-title">
     <div class="modal-head">
-      <div><span class="modal-kicker">不可恢复操作</span><h2 id="clear-site-data-title">清空统计数据</h2></div>
+      <h2 id="clear-site-data-title">清空统计数据</h2>
       <button class="modal-close" data-close-dialog="clear-site-data-dialog" type="button" aria-label="关闭清空数据确认">×</button>
     </div>
     <div class="modal-body">
@@ -126,12 +145,12 @@
 
   <dialog class="modal modal-compact" id="add-site-dialog" aria-labelledby="add-site-title">
     <div class="modal-head">
-      <div><span class="modal-kicker">新网站</span><h2 id="add-site-title">添加统计网站</h2></div>
+      <h2 id="add-site-title">添加统计网站</h2>
       <button class="modal-close" data-close-dialog="add-site-dialog" type="button" aria-label="关闭添加网站">×</button>
     </div>
     <div class="modal-body">
       <form id="add-site-form" class="form-stack">
-        <label>网站名称<input id="new-site-name" required maxlength="120"></label>
+        <label>网站名称<input id="new-site-name" required maxlength="120" autofocus></label>
         <label>网站域名<input id="new-site-domain" required maxlength="255" placeholder="例如 example.com" autocapitalize="none" spellcheck="false"></label>
         <label>统计时区<select id="new-site-timezone" required></select></label>
         <p class="form-error" role="alert"></p>

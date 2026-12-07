@@ -6,9 +6,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -180,6 +182,83 @@ func TestReportIdentityPeriods(t *testing.T) {
 			t.Fatal(live.Series)
 		}
 	})
+	t.Run("dashboard matches full overview and keeps ranked ties stable", func(t *testing.T) {
+		f := filter
+		f.SiteID = site()
+		for _, at := range []time.Time{day, next} {
+			for i := 0; i < 12; i++ {
+				path := fmt.Sprintf("https://test.invalid/p%02d", i)
+				key := fmt.Sprintf("%s-%02d", at.Format(dateLayout), i)
+				e := mariadb.IngestEvent{SiteID: f.SiteID, Timezone: loc.String(), Time: at.Add(time.Duration(i) * time.Minute).UTC(),
+					EventID: key, PageViewID: key, SessionKey: key, VisitorKey: "reader", IPHash: "shared", IPAddress: "192.0.2.1", IPVersion: 4,
+					URL: path, Path: path, Host: "test.invalid", Title: fmt.Sprintf("页面 %02d", i), SourceType: "search",
+					SourceDomain: "www.baidu.com", SearchKeyword: key, Region: "上海", ISP: "电信", Screen: "1024x768", Language: "zh-CN", Device: "mobile"}
+				if err := repo.ApplyPageView(ctx, e); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		for _, scope := range []string{"period", "one filtered day", "filtered period"} {
+			g := f
+			if scope != "period" {
+				g.Device = "mobile"
+			}
+			if scope == "one filtered day" {
+				g.End = g.Start
+			}
+			full := run(t, ReportOverview, g)
+			g.Dashboard = true
+			compact := run(t, ReportOverview, g)
+			o := full.Overview
+			if !reflect.DeepEqual(full.Summary, compact.Summary) || !reflect.DeepEqual(full.Series, compact.Series) ||
+				!reflect.DeepEqual(o.Regions, compact.Overview.Regions) || !reflect.DeepEqual(o.YesterdayAtNow, compact.Overview.YesterdayAtNow) ||
+				compact.Overview.OverviewRankings != nil || len(compact.Rows) != 0 {
+				t.Fatalf("%s: inconsistent overview", scope)
+			}
+			for name, rows := range map[string][]ReportRow{"top_sources": o.TopSources, "top_keywords": o.TopKeywords, "top_pages": o.TopPages,
+				"top_isp": o.TopISP, "top_language": o.TopLanguage, "top_resolution": o.TopResolution} {
+				got := compact.Overview.Rankings[name]
+				if got == nil || len(got) != len(rows) || full.Unavailable["overview."+name] != compact.Unavailable["overview."+name] {
+					t.Fatalf("%s %s: changed ranking coverage or row count", scope, name)
+				}
+				for i, row := range rows {
+					want := OverviewRankRow{Key: row.Key, Label: row.Label, PV: row.PV, Visits: row.Visits, Share: row.Share}
+					if got[i] != want {
+						t.Fatalf("%s %s row %d: got %+v, want %+v", scope, name, i, got[i], want)
+					}
+				}
+			}
+			if scope == "period" && (len(o.TopPages) != 10 || o.TopPages[9].Key != "https://test.invalid/p09" || o.TopPages[9].UV != 1 || o.TopPages[9].IP != 1) {
+				t.Fatalf("unexpected tenth row: %+v", o.TopPages)
+			}
+		}
+		// 成员过期后，分页仍保留日汇总的候选行及估算标记。
+		exec("DELETE FROM dimension_identity_days WHERE site_id=? AND dimension='page'", f.SiteID)
+		f.Page, f.PageSize, f.Sort, f.Order = 2, 1, "pv", "desc"
+		rows := run(t, ReportPage, f).Rows
+		if len(rows) != 1 || rows[0].Key != "https://test.invalid/p01" || rows[0].Accuracy != "estimated" || rows[0].PV != 2 || rows[0].UV != 1 || rows[0].IP != 1 {
+			t.Fatal(rows)
+		}
+	})
+	t.Run("site list counts across a skipped local midnight", func(t *testing.T) {
+		zone, err := time.LoadLocation("America/Santiago")
+		if err != nil {
+			t.Fatal(err)
+		}
+		id := site()
+		end := time.Date(2024, 9, 9, 0, 0, 0, 0, zone)
+		start := end.AddDate(0, 0, -1)
+		// 圣地亚哥在这天从 23:59:59 跳至 01:00:00；第一条、最后一条记录分别验证左右边界。
+		hit(id, start, "a", "x", "mobile", "direct", "", false)
+		hit(id, end.Add(-2*time.Hour), "b", "y", "mobile", "direct", "", false)
+		hit(id, end, "next", "next", "mobile", "direct", "", false)
+		counts, err := store.siteMetricsYesterday(ctx, []int64{id}, start, end, applied)
+		if err != nil || counts[id] != (SiteCounts{PV: 2, UV: 2, IP: 2, Visits: 2}) {
+			t.Fatalf("昨日指标 %+v，错误 %v", counts[id], err)
+		}
+		got := counts[id]
+		checkSiteCard(t, store, id, start, end, &got)
+	})
 	t.Run("visit detail context", func(t *testing.T) {
 		contextSite := site()
 		const (
@@ -236,6 +315,97 @@ func TestReportIdentityPeriods(t *testing.T) {
 			t.Fatal(err)
 		}
 		check(t, got, 5, 3, 3, 5)
+	})
+	t.Run("source comparisons deduplicate each period and apply joint filters", func(t *testing.T) {
+		f := Filter{SiteID: site(), Timezone: loc.String(), Start: day.AddDate(0, 0, 2).Format(dateLayout),
+			End: day.AddDate(0, 0, 3).Format(dateLayout), Now: day.AddDate(0, 0, 4), Compare: "previous"}
+		for d, visitors := range [][]int{{0, 1}, {1, 2}, {0, 1, 2}, {1, 2, 3, 4}} {
+			for _, v := range visitors {
+				key := fmt.Sprintf("source-%d-%d", d, v)
+				if err := repo.ApplyPageView(ctx, mariadb.IngestEvent{
+					SiteID: f.SiteID, Timezone: f.Timezone, Time: day.AddDate(0, 0, d).Add(time.Hour).UTC(),
+					EventID: key, PageViewID: key, SessionKey: key, VisitorKey: fmt.Sprint(v), IPHash: fmt.Sprint(v),
+					Device: "mobile", Country: "中国", Region: "上海", Host: "test.invalid", URL: "https://test.invalid/", Path: "/",
+					Referrer: "https://ref.invalid/", SourceType: "external", SourceDomain: "ref.invalid",
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		for _, metric := range []string{"uv", "ip"} {
+			f.Metric = metric
+			r := run(t, ReportSourceRise, f)
+			if len(r.Rows) != 1 || r.Rows[0].UV != 5 || r.Rows[0].IP != 5 || r.Rows[0].CompareUV != 3 ||
+				r.Rows[0].CompareIP != 3 || r.Rows[0].CompareVisits != 4 || r.Rows[0].Visits != 7 || r.Rows[0].ChangePct != 66.67 || r.Rows[0].Accuracy != "exact" {
+				t.Fatalf("multi-day %s: %+v", metric, r.Rows)
+			}
+		}
+		f.Start, f.Source, f.Region = f.End, "external", "中国 / 上海"
+		r := run(t, ReportSourceRise, f)
+		if len(r.Rows) != 1 || r.Rows[0].Key != "https://ref.invalid" || r.Rows[0].IP != 4 || r.Rows[0].CompareIP != 3 {
+			t.Fatalf("single-day combination rows=%+v unavailable=%v", r.Rows, r.Unavailable)
+		}
+		f.Order = "invalid"
+		if _, err := store.V2Report(ctx, ReportSourceRise, f); !errors.Is(err, ErrInvalidSort) {
+			t.Errorf("invalid order: %v", err)
+		}
+		f.Order, f.Sort = "", "invalid"
+		if _, err := store.V2Report(ctx, ReportSourceRise, f); !errors.Is(err, ErrInvalidSort) {
+			t.Errorf("invalid sort: %v", err)
+		}
+		f.Source, f.Sort, f.Start = "", "", day.AddDate(0, 0, 2).Format(dateLayout)
+		regional := run(t, ReportRegion, f)
+		check(t, regional.Summary, 7, 5, 5, 7)
+		// 同一站点可同时包含用原文键导入的演示数据和采集生成的编码键。
+		exec(`UPDATE dimension_identity_days i JOIN dimension_daily d ON d.site_id=i.site_id AND d.bucket_date=i.bucket_date
+			AND d.dimension='region' AND i.dimension='region' AND i.dimension_hash=UNHEX(SHA2(d.dimension_key,256))
+			SET i.dimension_hash=UNHEX(SHA2(d.label,256)) WHERE i.site_id=? AND i.bucket_date=?`, f.SiteID, f.Start)
+		exec(`UPDATE dimension_daily SET dimension_key=label WHERE site_id=? AND bucket_date=? AND dimension='region'`, f.SiteID, f.Start)
+		exec(`INSERT INTO dimension_daily(site_id,bucket_date,dimension,dimension_key,label,pv,uv,ip,visits,updated_at)
+			VALUES(?,?,'region',?,?,1,1,1,1,UTC_TIMESTAMP(3))`, f.SiteID, f.End, f.Region, f.Region)
+		exec(`INSERT INTO dimension_identity_days(site_id,bucket_date,dimension,dimension_hash,kind,identity_key,first_page_id)
+			SELECT site_id,bucket_date,dimension,UNHEX(SHA2(?,256)),kind,identity_key,first_page_id FROM dimension_identity_days
+			WHERE site_id=? AND bucket_date=? AND dimension='region' AND identity_key='1'`, f.Region, f.SiteID, f.End)
+		regional = run(t, ReportRegion, f)
+		check(t, regional.Summary, 8, 5, 5, 8)
+		if len(regional.Rows) != 1 || regional.Rows[0].Label != f.Region || regional.Rows[0].UV != 5 || regional.Rows[0].IP != 5 || regional.Rows[0].Accuracy != "exact" {
+			t.Fatalf("mixed text keys: %+v", regional.Rows)
+		}
+	})
+	t.Run("session durations distinguish zero from a missing leave", func(t *testing.T) {
+		visitSite := site()
+		start := day.Add(11 * time.Hour)
+		hit(visitSite, start, "pending-visitor", "p", "desktop", "direct", "no-leave", false)
+		hit(visitSite, start.Add(time.Minute), "return-visitor", "r", "desktop", "direct", "zero-leave", false)
+		var pageView string
+		if err := db.QueryRowContext(ctx, "SELECT page_view_id FROM page_views WHERE site_id=? AND visitor_key='return-visitor'", visitSite).Scan(&pageView); err != nil {
+			t.Fatal(err)
+		}
+		if err := repo.ApplySessionPageLeave(ctx, visitSite, 0, "zero-leave", pageView, "left-zero", 0, 0, start.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _, _ = db.Exec("DELETE FROM page_leave_events WHERE site_id=?", visitSite) })
+		f := Filter{SiteID: visitSite, Timezone: loc.String(), Start: day.Format(dateLayout), End: day.Format(dateLayout), Now: start.Add(2 * time.Minute), Window: 5}
+		for _, kind := range []string{ReportRealtime, ReportVisits} {
+			r := run(t, kind, f)
+			if len(r.Rows) != 2 {
+				t.Fatalf("%s: expected two sessions, got %d", kind, len(r.Rows))
+			}
+			for i, row := range r.Rows {
+				data, err := json.Marshal(row)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var fields map[string]any
+				if err := json.Unmarshal(data, &fields); err != nil {
+					t.Fatal(err)
+				}
+				d, present := fields["duration"]
+				if i == 0 && (!present || d != 0.0) || i == 1 && present {
+					t.Errorf("%s row %d: duration=%v present=%t", kind, i, d, present)
+				}
+			}
+		}
 	})
 	t.Run("hourly cohorts and fractional UTC boundaries", func(t *testing.T) {
 		f := filter

@@ -2,10 +2,14 @@ package retention
 
 import (
 	"context"
+	"database/sql"
 	"database/sql/driver"
 	"fmt"
 	"strconv"
 	"time"
+
+	"gostat/internal/domain"
+	"gostat/internal/repository/mariadb"
 )
 
 const siteClearBatchSize = 5000
@@ -43,14 +47,17 @@ func (s Service) clearSiteData(ctx context.Context) error {
 		}
 	}()
 
-	job, found, err := s.Store.ClaimSiteDataClearJob(ctx)
+	job, found, err := mariadb.ClaimSiteDataClearJob(ctx, conn)
 	if err != nil || !found {
 		return err
 	}
 	fail := func(cause error) error {
+		if ctx.Err() != nil {
+			return ctx.Err() // 停机时保留运行状态，下次从已提交的批次继续。
+		}
 		failCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = s.Store.FailSiteDataClear(failCtx, job.ID, cause)
+		_ = mariadb.FailSiteDataClear(failCtx, conn, job.ID, cause)
 		return cause
 	}
 	for _, table := range siteClearTables {
@@ -58,27 +65,47 @@ func (s Service) clearSiteData(ctx context.Context) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			result, err := conn.ExecContext(ctx, "DELETE FROM "+table+" WHERE site_id=? LIMIT "+strconv.Itoa(siteClearBatchSize), job.SiteID)
+			deleted, err := clearSiteBatch(ctx, conn, job, table)
 			if err != nil {
 				return fail(fmt.Errorf("clear %s: %w", table, err))
 			}
-			deleted, err := result.RowsAffected()
-			if err != nil {
-				return fail(err)
-			}
-			if deleted > 0 {
-				job.DeletedRows += deleted
-				if err := s.Store.AddSiteDataClearProgress(ctx, job.ID, deleted); err != nil {
-					return fail(err)
-				}
-			}
+			job.DeletedRows += deleted
 			if deleted < siteClearBatchSize {
 				break
 			}
 		}
 	}
-	if err := s.Store.CompleteSiteDataClear(ctx, job); err != nil {
+	if err := mariadb.CompleteSiteDataClear(ctx, conn, job); err != nil {
 		return fail(err)
 	}
 	return nil
+}
+
+func clearSiteBatch(ctx context.Context, conn *sql.Conn, job domain.SiteDataClearJob, table string) (int64, error) {
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE site_id=? LIMIT "+strconv.Itoa(siteClearBatchSize), job.SiteID)
+	if err != nil {
+		return 0, err
+	}
+	deleted, err := result.RowsAffected()
+	if err != nil || deleted == 0 {
+		return 0, err
+	}
+	result, err = tx.ExecContext(ctx, `UPDATE site_data_clear_jobs SET deleted_rows=deleted_rows+?
+		WHERE id=? AND site_id=? AND status='running'`, deleted, job.ID, job.SiteID)
+	if err != nil {
+		return 0, err
+	}
+	updated, err := result.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if updated != 1 {
+		return 0, fmt.Errorf("site clear job %d is no longer running", job.ID)
+	}
+	return deleted, tx.Commit()
 }

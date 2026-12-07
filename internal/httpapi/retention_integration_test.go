@@ -52,7 +52,7 @@ func TestRetentionSettingsJob(t *testing.T) {
 	store, _ := bootstrapTestStore(t)
 	handler, session := reportTestSession(t, store)
 	ctx := t.Context()
-	service := retention.Service{DB: store.DB(), Store: store}
+	service := retention.Service{DB: store.DB()}
 	if _, err := store.DB().ExecContext(ctx, `INSERT INTO auth_sessions(id,user_id,expires_at,created_at)
 		VALUES(REPEAT('e',64),1,UTC_TIMESTAMP(3)-INTERVAL 1 DAY,UTC_TIMESTAMP(3)-INTERVAL 8 DAY)`); err != nil {
 		t.Fatal(err)
@@ -219,7 +219,7 @@ func TestRetentionSettingsValidationAndRefresh(t *testing.T) {
 func TestRetentionSupersedesRunningAndLegacyJobs(t *testing.T) {
 	store, _ := bootstrapTestStore(t)
 	ctx := t.Context()
-	service := retention.Service{DB: store.DB(), Store: store}
+	service := retention.Service{DB: store.DB()}
 	if err := store.BootstrapAdmin(ctx, "owner", "retention-test-password", "Owner"); err != nil {
 		t.Fatal(err)
 	}
@@ -366,7 +366,7 @@ func TestRetentionResumesCommittedBatches(t *testing.T) {
 	workerCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	done := make(chan error, 1)
-	service := retention.Service{DB: store.DB(), Store: store}
+	service := retention.Service{DB: store.DB()}
 	go func() { done <- service.Cleanup(workerCtx) }()
 	waitRetention(t, func() bool {
 		got, err := store.RetentionJob(ctx, job.ID)
@@ -400,7 +400,7 @@ func TestRetentionResumesCommittedBatches(t *testing.T) {
 func TestRetentionFailedJobAndMaintenanceRetry(t *testing.T) {
 	store, _ := bootstrapTestStore(t)
 	ctx := t.Context()
-	service := retention.Service{DB: store.DB(), Store: store}
+	service := retention.Service{DB: store.DB()}
 	for _, q := range []string{
 		`INSERT INTO sites(name,domain,timezone,public_key,created_at,updated_at) VALUES('one','one.test','UTC','one',UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))`,
 		`INSERT INTO page_leave_events(site_id,page_view_id,event_id,duration_ms,received_at) VALUES(1,'one','one',1,UTC_TIMESTAMP(3)-INTERVAL 100 DAY)`,

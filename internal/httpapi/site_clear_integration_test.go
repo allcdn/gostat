@@ -58,24 +58,60 @@ func TestSiteDataClearAndHardDelete(t *testing.T) {
 		t.Fatalf("collection during clear: %d %s", blocked.Code, blocked.Body.String())
 	}
 
-	runRetention(t, retention.Service{DB: store.DB(), Store: store})
+	// 在独占测试库中让首次进度写入失败，随后重试同一个清空任务。
+	tables := []string{
+		"metric_identity_days", "metric_identity_hours", "dimension_identity_days", "page_leave_events",
+		"visitor_first_seen", "ip_sketches", "daily_metrics", "hourly_metrics", "dimension_daily",
+		"ip_dimensions", "page_views", "sessions",
+	}
+	countRows := func(table string) int64 {
+		t.Helper()
+		var n int64
+		if err := store.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table+" WHERE site_id=1").Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	firstBatch := countRows("metric_identity_days")
+	if firstBatch == 0 {
+		t.Fatal("expected identity rows before clear")
+	}
+	var expectedTotal int64
+	for _, table := range tables {
+		expectedTotal += countRows(table)
+	}
+	if _, err := store.DB().ExecContext(ctx, `CREATE TRIGGER fail_clear_progress BEFORE UPDATE ON site_data_clear_jobs
+		FOR EACH ROW BEGIN IF NEW.deleted_rows>OLD.deleted_rows THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='test progress failure'; END IF; END`); err != nil {
+		t.Fatal(err)
+	}
+	store.DB().SetMaxOpenConns(1)
+	runRetention(t, retention.Service{DB: store.DB()})
+	waitRetention(t, func() bool {
+		current, err := store.SiteDataClearJobForUser(ctx, 1, 1, job.ID)
+		return err == nil && current.Status == "failed" && current.DeletedRows == 0
+	})
+	if retained := countRows("metric_identity_days"); retained != firstBatch {
+		t.Fatalf("unrecorded batch removed rows: retained=%d want=%d", retained, firstBatch)
+	}
+	if _, err := store.DB().ExecContext(ctx, "DROP TRIGGER fail_clear_progress"); err != nil {
+		t.Fatal(err)
+	}
+	retried, err := store.ScheduleSiteDataClear(ctx, 1, 1)
+	if err != nil || retried.ID != job.ID || retried.Status != "scheduled" {
+		t.Fatalf("retry=%+v err=%v", retried, err)
+	}
 	waitRetention(t, func() bool {
 		read := adminRequest(handler, http.MethodGet, fmt.Sprintf("/api/admin/sites/1/clear-data/%d", job.ID), session, "", false)
 		var current domain.SiteDataClearJob
-		return read.Code == http.StatusOK && json.Unmarshal(read.Body.Bytes(), &current) == nil && current.Status == "complete"
+		return read.Code == http.StatusOK && json.Unmarshal(read.Body.Bytes(), &current) == nil && current.Status == "complete" && current.DeletedRows == expectedTotal
 	})
 	cleared, err := store.SiteForUser(ctx, 1, 1)
 	if err != nil || cleared.ClearingAt != nil || cleared.AnalyticsEpoch != site.AnalyticsEpoch+1 {
 		t.Fatalf("site not restored after clear: %+v err=%v", cleared, err)
 	}
-	for _, table := range []string{
-		"metric_identity_days", "metric_identity_hours", "dimension_identity_days", "page_leave_events",
-		"visitor_first_seen", "ip_sketches", "daily_metrics", "hourly_metrics", "dimension_daily",
-		"ip_dimensions", "page_views", "sessions",
-	} {
-		var count int64
-		if err := store.DB().QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table+" WHERE site_id=1").Scan(&count); err != nil || count != 0 {
-			t.Fatalf("%s count=%d err=%v", table, count, err)
+	for _, table := range tables {
+		if count := countRows(table); count != 0 {
+			t.Fatalf("%s count=%d", table, count)
 		}
 	}
 	var clearAudits int

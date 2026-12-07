@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"fmt"
 	"time"
+
+	"gostat/internal/domain"
 )
 
 const identityMigration = "015_metric_identities"
@@ -47,6 +49,17 @@ func periodIndex(start, day time.Time, width int) int {
 	return int(days) / width
 }
 
+// 采集聚合沿用百分号编码的文本键，演示数据使用原文。标签校验避免把字面百分号匹配给其他值。
+func (f dimensionFilter) encodedTextKey() string {
+	switch f.Dimension {
+	case "region", "browser", "os", "search_keyword":
+		if key := domain.DimensionKey(f.Value); key != f.Value {
+			return key
+		}
+	}
+	return ""
+}
+
 func (s *Store) periodBuckets(ctx context.Context, siteID int64, start, end time.Time, width int, filters []dimensionFilter, classify bool) ([]periodBucket, error) {
 	if len(filters) > 1 {
 		return nil, errJointDimension
@@ -54,9 +67,15 @@ func (s *Store) periodBuckets(ctx context.Context, siteID int64, start, end time
 	from, until := start.Format(dateLayout), end.Format(dateLayout)
 	table, extra, stats := "daily_metrics", "", "new_visitors,old_visitors,sessions_closed,total_duration_ms"
 	args := []any{siteID, from, until}
+	var encoded string
 	if len(filters) > 0 {
+		f := filters[0]
 		table, extra, stats = "dimension_daily", " AND dimension=? AND dimension_key=?", "0,0,0,0"
-		args = append(args, filters[0].Dimension, filters[0].Value)
+		args = append(args, f.Dimension, f.Value)
+		if encoded = f.encodedTextKey(); encoded != "" {
+			extra = " AND dimension=? AND dimension_key IN (?,?) AND BINARY label=?"
+			args = append(args, encoded, f.Value)
+		}
 	}
 	rows, err := s.reader().QueryContext(ctx, `SELECT bucket_date,pv,uv,ip,visits,`+stats+` FROM `+table+
 		` d WHERE site_id=? AND bucket_date>=? AND bucket_date<?`+extra+` ORDER BY bucket_date`, args...)
@@ -86,7 +105,9 @@ func (s *Store) periodBuckets(ctx context.Context, siteID int64, start, end time
 			positions[slot] = position
 		}
 		b := &buckets[position]
-		b.days++
+		if b.days == 0 || !day.Before(b.last) {
+			b.days++
+		}
 		b.last = day.AddDate(0, 0, 1)
 		b.PV += pv
 		b.Visits += visits
@@ -116,7 +137,7 @@ func (s *Store) periodBuckets(ctx context.Context, siteID int64, start, end time
 		return buckets, nil
 	}
 	// 单日数据本身就是独立聚合。多日时间桶和访客分组需要成员事实，保留的演示数据也一样。
-	if width == 1 && (!classify || len(filters) == 0) {
+	if width == 1 && encoded == "" && (!classify || len(filters) == 0) {
 		for i := range buckets {
 			b := &buckets[i]
 			if !b.first.Before(applied.Time) && (!classify || b.maxNew+b.maxOld == b.UV) {
@@ -171,9 +192,18 @@ func periodIdentityQuery(siteID int64, start, end time.Time, width int, filters 
 	prefix, source := "", "metric_identity_days d WHERE d.site_id=? AND d.bucket_date>=? AND d.bucket_date<?"
 	groupArgs = append(groupArgs, siteID)
 	if len(filters) > 0 {
+		f := filters[0]
 		prefix = requestedDates + " "
-		source = "dates STRAIGHT_JOIN dimension_identity_days d ON d.bucket_date=dates.dt WHERE d.site_id=? AND d.dimension=? AND d.dimension_hash=UNHEX(SHA2(?,256))"
-		groupArgs = append(groupArgs, filters[0].Dimension, filters[0].Value)
+		if encoded := f.encodedTextKey(); encoded != "" {
+			source = `dates STRAIGHT_JOIN dimension_daily k ON k.bucket_date=dates.dt
+				STRAIGHT_JOIN dimension_identity_days d ON d.site_id=k.site_id AND d.bucket_date=k.bucket_date
+				AND d.dimension=CONVERT(k.dimension USING ascii) AND d.dimension_hash=UNHEX(SHA2(k.dimension_key,256))
+				WHERE k.site_id=? AND k.dimension=? AND k.dimension_key IN (?,?) AND BINARY k.label=?`
+			groupArgs = append(groupArgs, f.Dimension, f.Value, encoded, f.Value)
+		} else {
+			source = "dates STRAIGHT_JOIN dimension_identity_days d ON d.bucket_date=dates.dt WHERE d.site_id=? AND d.dimension=? AND d.dimension_hash=UNHEX(SHA2(?,256))"
+			groupArgs = append(groupArgs, f.Dimension, f.Value)
+		}
 	} else {
 		groupArgs = append(groupArgs, from, until)
 	}

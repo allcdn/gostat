@@ -99,6 +99,23 @@ func TestExportMatchesOverviewAcrossLocalDays(t *testing.T) {
 		}
 	}
 	query := "?site_id=1&start=2025-11-01&end=2025-11-02"
+	for _, mode := range []string{"full", "dashboard", "invalid"} {
+		response := adminRequest(handler, "GET", "/api/admin/v2/overview"+query+"&view="+mode, session, "", false)
+		if mode == "invalid" {
+			if response.Code != http.StatusBadRequest {
+				t.Fatalf("invalid overview view: status %d", response.Code)
+			}
+			continue
+		}
+		var payload struct {
+			Overview map[string]json.RawMessage `json:"overview"`
+			Rows     []json.RawMessage          `json:"rows"`
+		}
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &payload) != nil || payload.Rows == nil || payload.Overview["regions"] == nil ||
+			(payload.Overview["rankings"] != nil) != (mode == "dashboard") || (payload.Overview["top_landing"] != nil) != (mode == "full") {
+			t.Fatalf("invalid %s overview response, status %d", mode, response.Code)
+		}
+	}
 	for _, tc := range []struct {
 		filter string
 		counts [4]int64

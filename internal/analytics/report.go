@@ -94,6 +94,7 @@ type Filter struct {
 	PageSize    int       `json:"page_size,omitempty"`
 	Cursor      string    `json:"cursor,omitempty"`
 	Now         time.Time `json:"-"`
+	Dashboard   bool      `json:"-"`
 
 	// 控制台 API 接受的查询筛选条件。值为空表示全部。
 	Source      string `json:"source,omitempty"`
@@ -151,54 +152,54 @@ type SeriesPoint struct {
 }
 
 type ReportRow struct {
-	Accuracy          string  `json:"accuracy,omitempty"`
-	Rank              int     `json:"rank"`
-	Key               string  `json:"key"`
-	Label             string  `json:"label"`
-	Dimension         string  `json:"dimension,omitempty"`
-	PV                int64   `json:"pv"`
-	UV                int64   `json:"uv"`
-	IP                int64   `json:"ip"`
-	Visits            int64   `json:"visits"`
-	Share             float64 `json:"share"`
-	BounceRate        float64 `json:"bounce_rate"`
-	AvgDuration       float64 `json:"avg_duration"`
-	ChangePct         float64 `json:"change_pct"`
-	CompareVisits     int64   `json:"compare_visits,omitempty"`
-	CompareUV         int64   `json:"compare_uv,omitempty"`
-	CompareIP         int64   `json:"compare_ip,omitempty"`
-	StartedAt         string  `json:"started_at,omitempty"`
-	EndedAt           string  `json:"ended_at,omitempty"`
-	Host              string  `json:"host,omitempty"`
-	Country           string  `json:"country,omitempty"`
-	Province          string  `json:"province,omitempty"`
-	City              string  `json:"city,omitempty"`
-	ISP               string  `json:"isp,omitempty"`
-	VisitorType       string  `json:"visitor_type,omitempty"`
-	OS                string  `json:"os,omitempty"`
-	Browser           string  `json:"browser,omitempty"`
-	Device            string  `json:"device,omitempty"`
-	UserAgent         string  `json:"user_agent,omitempty"`
-	Keyword           string  `json:"keyword,omitempty"`
-	SearchEngine      string  `json:"search_engine,omitempty"`
-	Referrer          string  `json:"referrer,omitempty"`
-	EntryPath         string  `json:"entry_path,omitempty"`
-	ExitPath          string  `json:"exit_path,omitempty"`
-	PageViews         int64   `json:"page_views,omitempty"`
-	Duration          float64 `json:"duration,omitempty"`
-	IPDisplay         string  `json:"ip_display,omitempty"`
-	SourceType        string  `json:"source_type,omitempty"`
-	SourceDomain      string  `json:"source_domain,omitempty"`
-	FirstSeenAt       string  `json:"first_seen_at,omitempty"`
-	PreviousSeenAt    string  `json:"previous_seen_at,omitempty"`
-	FirstSourceType   string  `json:"first_source_type,omitempty"`
-	FirstSourceDomain string  `json:"first_source_domain,omitempty"`
-	FirstReferrer     string  `json:"first_referrer,omitempty"`
-	TodayVisitNumber  int64   `json:"today_visit_number,omitempty"`
-	ActiveDays        int64   `json:"active_days,omitempty"`
-	CrawlCount        int64   `json:"crawl_count,omitempty"`
-	CrawlPages        int64   `json:"crawl_pages,omitempty"`
-	CrawlerIPs        int64   `json:"crawler_ips,omitempty"`
+	Accuracy          string   `json:"accuracy,omitempty"`
+	Rank              int      `json:"rank"`
+	Key               string   `json:"key"`
+	Label             string   `json:"label"`
+	Dimension         string   `json:"dimension,omitempty"`
+	PV                int64    `json:"pv"`
+	UV                int64    `json:"uv"`
+	IP                int64    `json:"ip"`
+	Visits            int64    `json:"visits"`
+	Share             float64  `json:"share"`
+	BounceRate        float64  `json:"bounce_rate"`
+	AvgDuration       float64  `json:"avg_duration"`
+	ChangePct         float64  `json:"change_pct"`
+	CompareVisits     int64    `json:"compare_visits,omitempty"`
+	CompareUV         int64    `json:"compare_uv,omitempty"`
+	CompareIP         int64    `json:"compare_ip,omitempty"`
+	StartedAt         string   `json:"started_at,omitempty"`
+	EndedAt           string   `json:"ended_at,omitempty"`
+	Host              string   `json:"host,omitempty"`
+	Country           string   `json:"country,omitempty"`
+	Province          string   `json:"province,omitempty"`
+	City              string   `json:"city,omitempty"`
+	ISP               string   `json:"isp,omitempty"`
+	VisitorType       string   `json:"visitor_type,omitempty"`
+	OS                string   `json:"os,omitempty"`
+	Browser           string   `json:"browser,omitempty"`
+	Device            string   `json:"device,omitempty"`
+	UserAgent         string   `json:"user_agent,omitempty"`
+	Keyword           string   `json:"keyword,omitempty"`
+	SearchEngine      string   `json:"search_engine,omitempty"`
+	Referrer          string   `json:"referrer,omitempty"`
+	EntryPath         string   `json:"entry_path,omitempty"`
+	ExitPath          string   `json:"exit_path,omitempty"`
+	PageViews         int64    `json:"page_views,omitempty"`
+	Duration          *float64 `json:"duration,omitempty"`
+	IPDisplay         string   `json:"ip_display,omitempty"`
+	SourceType        string   `json:"source_type,omitempty"`
+	SourceDomain      string   `json:"source_domain,omitempty"`
+	FirstSeenAt       string   `json:"first_seen_at,omitempty"`
+	PreviousSeenAt    string   `json:"previous_seen_at,omitempty"`
+	FirstSourceType   string   `json:"first_source_type,omitempty"`
+	FirstSourceDomain string   `json:"first_source_domain,omitempty"`
+	FirstReferrer     string   `json:"first_referrer,omitempty"`
+	TodayVisitNumber  int64    `json:"today_visit_number,omitempty"`
+	ActiveDays        int64    `json:"active_days,omitempty"`
+	CrawlCount        int64    `json:"crawl_count,omitempty"`
+	CrawlPages        int64    `json:"crawl_pages,omitempty"`
+	CrawlerIPs        int64    `json:"crawler_ips,omitempty"`
 }
 
 type Column struct {
@@ -208,21 +209,35 @@ type Column struct {
 }
 
 type OverviewBlock struct {
-	Today          Summary     `json:"today"`
-	Yesterday      Summary     `json:"yesterday"`
-	Forecast       Summary     `json:"forecast"`
-	YesterdayAtNow Summary     `json:"yesterday_at_now"`
-	YesterdayEnd   *time.Time  `json:"yesterday_at_now_end,omitempty"`
-	TopKeywords    []ReportRow `json:"top_keywords"`
-	TopSources     []ReportRow `json:"top_sources"`
-	TopLanding     []ReportRow `json:"top_landing"`
-	TopPages       []ReportRow `json:"top_pages"`
-	TopISP         []ReportRow `json:"top_isp"`
-	TopLanguage    []ReportRow `json:"top_language"`
-	TopResolution  []ReportRow `json:"top_resolution"`
-	NewVisitors    int64       `json:"new_visitors"`
-	OldVisitors    int64       `json:"old_visitors"`
-	Regions        []ReportRow `json:"regions"`
+	*OverviewRankings
+	Today          Summary                      `json:"today"`
+	Yesterday      Summary                      `json:"yesterday"`
+	Forecast       Summary                      `json:"forecast"`
+	YesterdayAtNow Summary                      `json:"yesterday_at_now"`
+	YesterdayEnd   *time.Time                   `json:"yesterday_at_now_end,omitempty"`
+	NewVisitors    int64                        `json:"new_visitors"`
+	OldVisitors    int64                        `json:"old_visitors"`
+	Regions        []ReportRow                  `json:"regions"`
+	Rankings       map[string][]OverviewRankRow `json:"rankings,omitempty"`
+}
+
+// 概况页的表格只展示 PV 或访问次数及其占比，地区图的提示仍使用完整报表行。
+type OverviewRankRow struct {
+	Key    string  `json:"key"`
+	Label  string  `json:"label"`
+	PV     int64   `json:"pv"`
+	Visits int64   `json:"visits"`
+	Share  float64 `json:"share"`
+}
+
+type OverviewRankings struct {
+	TopKeywords   []ReportRow `json:"top_keywords"`
+	TopSources    []ReportRow `json:"top_sources"`
+	TopLanding    []ReportRow `json:"top_landing"`
+	TopPages      []ReportRow `json:"top_pages"`
+	TopISP        []ReportRow `json:"top_isp"`
+	TopLanguage   []ReportRow `json:"top_language"`
+	TopResolution []ReportRow `json:"top_resolution"`
 }
 
 type Report struct {
@@ -636,55 +651,14 @@ func (s *Store) V2Overview(ctx context.Context, filter Filter) (Report, error) {
 		}
 	}
 
-	topFilter := filter
-	topFilter.Page = 1
-	topFilter.PageSize = 10
-	topFilter.Metric = "pv"
-	topFilter.Sort = ""
-	topFilter.Order = "desc"
-	topFilter.Start = resolved.StartAt.Format(dateLayout)
-	topFilter.End = resolved.EndDate.Format(dateLayout)
-	topFilter.Now = resolved.Now
-
-	o := report.Overview
-	for _, ranking := range []struct {
-		module, dim, metric string
-		rows                *[]ReportRow
-	}{
-		{"overview.top_sources", "source_domain", "visits", &o.TopSources},
-		{"overview.top_keywords", "search_keyword", "visits", &o.TopKeywords},
-		{"overview.top_pages", "page", "pv", &o.TopPages},
-		{"overview.regions", "region", "pv", &o.Regions},
-		{"overview.top_isp", "isp", "pv", &o.TopISP},
-		{"overview.top_language", "language", "pv", &o.TopLanguage},
-		{"overview.top_resolution", "resolution", "pv", &o.TopResolution},
-	} {
-		topFilter.Metric = ranking.metric
-		*ranking.rows, _, err = s.dimensionRows(ctx, ranking.dim, topFilter, resolved, report.Summary, []string{ranking.dim}, ranking.metric)
-		if err := report.rowsError(ranking.module, err); err != nil {
-			return Report{}, err
-		}
-		if *ranking.rows == nil {
-			*ranking.rows = []ReportRow{}
-		}
-	}
-	topFilter.Metric = "visits"
-	o.TopLanding, err = s.landingRows(ctx, topFilter, resolved)
-	if err := report.rowsError("overview.top_landing", err); err != nil {
+	if err := s.fillOverviewRankings(ctx, &report, resolved, len(filters) > 0); err != nil {
 		return Report{}, err
-	}
-	if o.TopLanding == nil {
-		o.TopLanding = []ReportRow{}
-	}
-	if reason := report.Unavailable["overview.top_pages"]; reason != "" {
-		report.markUnavailable(reason, "rows")
 	}
 	if reason := report.Unavailable["summary"]; reason != "" {
 		report.markUnavailable(reason, "overview.new_visitors", "overview.old_visitors")
 	}
 	report.Overview.NewVisitors = report.Summary.NewVisitors
 	report.Overview.OldVisitors = report.Summary.OldVisitors
-	report.Rows = report.Overview.TopPages
 	return report, nil
 }
 

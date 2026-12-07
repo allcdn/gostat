@@ -56,6 +56,11 @@ func (q *Queue) Consume(ctx context.Context, consumer string, fn handler) error 
 		}
 		if err == nil {
 			err = q.readNew(ctx, consumer, block, fn)
+		} else if ctx.Err() == nil {
+			// 旧事件的死信写入失败时，仍给未读事件一次非阻塞消费机会。
+			if readErr := q.readNew(ctx, consumer, -1, fn); readErr != nil && !errors.Is(readErr, redis.Nil) {
+				err = errors.Join(err, readErr)
+			}
 		}
 		if err == nil || errors.Is(err, redis.Nil) || ctx.Err() != nil {
 			continue
@@ -112,6 +117,17 @@ func ownerState(owner string) (failures int, waiting bool) {
 	return min(max(n, 0), MaxDeliveries), kind == "retry"
 }
 
+func ownerFailureReason(owner string) string {
+	parts := strings.SplitN(owner, "/", 4)
+	if len(parts) >= 3 {
+		switch parts[2] {
+		case "page_view_missing", "processing_timeout":
+			return parts[2]
+		}
+	}
+	return "processing_failed"
+}
+
 func (q *Queue) reclaim(ctx context.Context, consumer string, sweep *pendingSweep, fn handler) error {
 	if sweep.end == "" {
 		// 持续增长的队列尾部不能延迟下一轮对旧 ID 的处理。
@@ -142,6 +158,9 @@ func (q *Queue) reclaim(ctx context.Context, consumer string, sweep *pendingSwee
 			continue
 		}
 		owner := "work/" + strconv.Itoa(failures) + "/" + consumer
+		if failures == MaxDeliveries {
+			owner = "work/" + strconv.Itoa(failures) + "/" + ownerFailureReason(p.Consumer) + "/" + consumer
+		}
 		fields, err := claim.Run(ctx, q.client, []string{q.stream}, GroupName, p.ID, p.Consumer, p.RetryCount, owner, idle.Milliseconds()).StringSlice()
 		if err != nil {
 			return err
@@ -177,7 +196,7 @@ func (q *Queue) handle(ctx context.Context, owner string, serial int64, failures
 	}
 	keys := []string{q.stream}
 	var firstPageViewMiss bool
-	failureReason := "processing_failed"
+	failureReason := ownerFailureReason(owner)
 	if failures < MaxDeliveries {
 		callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		err := fn(callCtx, msg)
@@ -193,6 +212,9 @@ func (q *Queue) handle(ctx context.Context, owner string, serial int64, failures
 		firstPageViewMiss = failures == 1 && errors.Is(err, domain.ErrPageViewPending)
 	}
 	waiting := "retry/" + strconv.Itoa(failures)
+	if failures == MaxDeliveries {
+		waiting += "/" + failureReason
+	}
 	if firstPageViewMiss {
 		waiting = firstPageViewWaiter
 	}

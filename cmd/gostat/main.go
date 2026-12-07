@@ -129,7 +129,7 @@ func run(production bool) error {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		if err := (retention.Service{DB: store.DB(), Store: store}).Run(rootCtx); err != nil && !errors.Is(err, context.Canceled) {
+		if err := (retention.Service{DB: store.DB()}).Run(rootCtx); err != nil && !errors.Is(err, context.Canceled) {
 			slog.Warn("retention worker stopped", "error", err)
 		}
 	}()

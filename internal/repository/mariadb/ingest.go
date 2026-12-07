@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/go-sql-driver/mysql"
+
+	"gostat/internal/domain"
 )
 
 var ErrStaleSiteEpoch = errors.New("stale site analytics epoch")
@@ -213,7 +215,7 @@ func updateDaily(ctx context.Context, tx *sql.Tx, e IngestEvent, day string, pag
 				key = stripQueryFromURL(key)
 			}
 		}
-		facts = append(facts, dimensionFact{name: dim, key: urlDimensionKey(key), label: label})
+		facts = append(facts, dimensionFact{name: dim, key: domain.DimensionKey(key), label: label})
 	}
 	sort.Slice(facts, func(i, j int) bool { return facts[i].name < facts[j].name })
 	return writeDimensions(ctx, tx, e, day, pageID, visitIncrement, facts)
@@ -338,14 +340,6 @@ func absoluteKey(key, rawURL string) string {
 		return key
 	}
 	return parsed.Scheme + "://" + strings.Trim(key, "/")
-}
-
-func urlDimensionKey(key string) string {
-	key = stripQueryFromURL(key)
-	if len(key) <= 2048 {
-		return key
-	}
-	return key[:2048]
 }
 
 func stripQueryFromURL(value string) string {

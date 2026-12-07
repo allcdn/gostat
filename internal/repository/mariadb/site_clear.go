@@ -142,8 +142,8 @@ func (s *Store) SiteDataClearJobForUser(ctx context.Context, userID, siteID, job
 	return scanSiteDataClearJob(row)
 }
 
-func (s *Store) ClaimSiteDataClearJob(ctx context.Context) (domain.SiteDataClearJob, bool, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+func ClaimSiteDataClearJob(ctx context.Context, conn *sql.Conn) (domain.SiteDataClearJob, bool, error) {
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return domain.SiteDataClearJob{}, false, err
 	}
@@ -168,17 +168,8 @@ func (s *Store) ClaimSiteDataClearJob(ctx context.Context) (domain.SiteDataClear
 	return job, true, tx.Commit()
 }
 
-func (s *Store) AddSiteDataClearProgress(ctx context.Context, jobID, rows int64) error {
-	if rows <= 0 {
-		return nil
-	}
-	_, err := s.db.ExecContext(ctx, `UPDATE site_data_clear_jobs
-		SET deleted_rows=deleted_rows+? WHERE id=? AND status='running'`, rows, jobID)
-	return err
-}
-
-func (s *Store) CompleteSiteDataClear(ctx context.Context, job domain.SiteDataClearJob) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+func CompleteSiteDataClear(ctx context.Context, conn *sql.Conn, job domain.SiteDataClearJob) error {
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
@@ -208,7 +199,7 @@ func (s *Store) CompleteSiteDataClear(ctx context.Context, job domain.SiteDataCl
 	return tx.Commit()
 }
 
-func (s *Store) FailSiteDataClear(ctx context.Context, jobID int64, cause error) error {
+func FailSiteDataClear(ctx context.Context, conn *sql.Conn, jobID int64, cause error) error {
 	message := "site data clear failed"
 	if cause != nil {
 		message = cause.Error()
@@ -216,7 +207,7 @@ func (s *Store) FailSiteDataClear(ctx context.Context, jobID int64, cause error)
 			message = message[:1000]
 		}
 	}
-	_, err := s.db.ExecContext(ctx, `UPDATE site_data_clear_jobs
+	_, err := conn.ExecContext(ctx, `UPDATE site_data_clear_jobs
 		SET status='failed',error_text=?,finished_at=UTC_TIMESTAMP(3) WHERE id=? AND status='running'`, message, jobID)
 	return err
 }

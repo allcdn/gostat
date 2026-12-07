@@ -36,7 +36,8 @@ test("report navigation shows workspace links and the active report group", () =
   const evaluate = frontEnd();
   evaluate(`state.route = "visits"; state.deploymentAdmin = true; state.expanded.add("traffic"); renderNavigation()`);
   const navigation = evaluate.reportNavigation.innerHTML;
-  assert.match(navigation, /工作台/);
+  assert.match(navigation, /role="group" aria-label="工作台"/);
+  assert.doesNotMatch(navigation, />\s*(?:工作台|统计报表)\s*</);
   assert.match(navigation, /网站列表/);
   assert.match(navigation, /设置/);
   assert.match(navigation, /nav-section expanded active/);
@@ -67,7 +68,7 @@ test("mobile navigation hides report sections outside report routes", () => {
 
   evaluate(`state.route = "realtime"; renderNavigation()`);
   navigation = evaluate.reportNavigation.innerHTML;
-  assert.match(navigation, /统计报表/);
+  assert.match(navigation, /role="group" aria-label="统计报表"><a[^>]*data-nav-key="overview"/);
   assert.match(navigation, /实时访客/);
   assert.match(navigation, /访问明细/);
 });
@@ -93,6 +94,99 @@ test("site list exposes cross-site daily totals and updated navigation icons", (
   assert.equal(evaluate('elements["site-total-pv"].textContent'), "12");
   assert.equal(evaluate('elements["site-total-visits"].textContent'), "9");
   assert.match(evaluate('navIcon("traffic")'), /<svg/);
+});
+
+function siteListTest(count) {
+  const evaluate = frontEnd();
+  evaluate(`
+    const status = {isConnected: true}, retry = {}, totals = {};
+    for (const key of ["pv", "uv", "ip", "visits"]) totals["site-total-" + key] = {};
+    const rows = Array.from({length: ${count}}, (_, index) => index + 1).map(id => ({
+      dataset: {siteRow: String(id)}, cells: ["pv", "yesterday_pv"].map(metric => ({dataset: {metric}})),
+      querySelectorAll() { return this.cells; }
+    }));
+    document.getElementById = key => key === "site-metrics-status" ? status : totals[key];
+    document.querySelector = () => retry;
+    document.querySelectorAll = () => rows;
+    state.sites = rows.map(row => ({id: Number(row.dataset.siteRow), timezone: "UTC"}));
+    const requests = [];
+    const metrics = n => ({pv: n, uv: Math.max(0, n - 1), ip: Math.max(0, n - 2), visits: n + 1});
+    const requestedIDs = path => {
+      const url = new URL(path, window.location);
+      if (url.pathname !== "/api/admin/v2/site-metrics") throw Error("unexpected endpoint");
+      const ids = url.searchParams.get("site_ids");
+      requests.push(ids);
+      return ids.split(",").map(Number);
+    };
+  `);
+  return evaluate;
+}
+
+test("site totals wait for all sites and retain successful rows on retry", async () => {
+  const evaluate = siteListTest(2);
+  evaluate(`
+    let failing = true;
+    api = async path => {
+      return {sites: requestedIDs(path).reverse().map(id => ({site_id: id,
+        today: id === 2 && failing ? null : metrics(id * 10), yesterday: id === 1 ? null : metrics(0)}))};
+    };
+  `);
+  await evaluate("loadSiteMetrics()");
+  assert.equal(evaluate('totals["site-total-pv"].textContent'), "—");
+  assert.equal(evaluate("rows[0].cells[0].textContent"), "10");
+  assert.equal(evaluate("rows[0].cells[1].textContent"), "—");
+  assert.equal(evaluate("retry.hidden"), false);
+  await evaluate("failing = false; loadSiteMetrics()");
+  assert.deepEqual(Array.from(evaluate("requests")), ["1,2", "2"]);
+  assert.equal(evaluate("rows[1].cells[1].textContent"), "0");
+  assert.deepEqual(Array.from(evaluate("Object.values(totals).map(el => el.textContent)")), ["30", "28", "26", "32"]);
+  assert.equal(evaluate("retry.hidden"), true);
+});
+
+test("site list bounds batch size and concurrency and retries missing rows and failed batches", async () => {
+  const evaluate = siteListTest(103);
+  evaluate(`
+    let failing = true, inFlight = 0, peak = 0;
+    rows[4].hidden = true;
+    api = async path => {
+      const ids = requestedIDs(path);
+      peak = Math.max(peak, ++inFlight);
+      await Promise.resolve();
+      inFlight--;
+      if (failing && ids[0] === 51) throw Error("offline");
+      return {sites: ids.filter(id => !failing || id !== 102).reverse().map(id => ({site_id: id,
+        today: failing && id === 103 ? {pv: 103} : metrics(id === 1 ? 0 : id), yesterday: metrics(0)}))};
+    };
+  `);
+  await evaluate("loadSiteMetrics()");
+  assert.equal(evaluate("peak"), 2);
+  assert.deepEqual(Array.from(evaluate('requests.map(ids => ids.split(",").length)')), [50, 50, 3]);
+  assert.equal(evaluate("rows[0].cells[0].textContent"), "0");
+  assert.equal(evaluate("rows[101].cells[0].textContent"), "—");
+  assert.match(evaluate("status.textContent"), /^52 个网站/);
+  assert.equal(evaluate('totals["site-total-pv"].textContent'), "—");
+  await evaluate("failing = false; loadSiteMetrics()");
+  assert.deepEqual(Array.from(evaluate("requests.slice(3)")), [Array.from({length: 50}, (_, i) => i + 51).join(","), "102,103"]);
+  assert.equal(evaluate('totals["site-total-pv"].textContent'), "5,355");
+  assert.equal(evaluate("retry.hidden"), true);
+});
+
+test("clearing invalidates the saved site totals and ignores earlier batch replies", async () => {
+  const evaluate = siteListTest(2);
+  await evaluate(`api = async path => ({sites: requestedIDs(path).map(id => ({site_id: id, today: metrics(10)}))}); loadSiteMetrics()`);
+  await evaluate(`
+    let finish;
+    api = path => new Promise(resolve => { requestedIDs(path); finish = resolve; });
+    const previous = loadSiteMetrics(1);
+  `);
+  assert.equal(evaluate('totals["site-total-pv"].textContent'), "—");
+  assert.equal(evaluate("rows[0].cells[0].textContent"), "—");
+  assert.equal(evaluate("rows[1].cells[0].textContent"), "10");
+  await evaluate(`api = async path => ({sites: requestedIDs(path).map(id => ({site_id: id, today: metrics(0)}))}); loadSiteMetrics(1)`);
+  await evaluate(`finish({sites: [{site_id: 1, today: metrics(99)}]}); previous`);
+  assert.deepEqual(Array.from(evaluate("requests")), ["1,2", "1", "1"]);
+  assert.equal(evaluate("rows[0].cells[0].textContent"), "0");
+  assert.equal(evaluate('totals["site-total-pv"].textContent'), "10");
 });
 
 test("site settings expose clear data and require the exact domain", async () => {
@@ -140,6 +234,8 @@ test("site settings expose clear data and require the exact domain", async () =>
 
 test("site danger actions include Chinese clear and permanent delete buttons", () => {
   const html = readFileSync(resolve(__dirname, "../web/index.html"), "utf8");
+  assert.match(html, /id="reset-site-key"[^>]*>重置密钥</);
+  assert.equal(frontEnd()('auditActionLabel("site.key.rotate")'), "重置网站统计密钥");
   assert.match(html, /id="open-clear-site-data"[^>]*>清空数据</);
   assert.match(html, /id="delete-site"[^>]*>删除网站</);
   assert.match(html, /id="clear-site-data-dialog"/);
@@ -273,6 +369,31 @@ test("runtime limit form saves all five rate limits", async () => {
   assert.match(evaluate("notices.at(-1)"), /立即生效/);
 });
 
+test("限额轮询使用服务端用量，保留当前草稿并同步其他字段", () => {
+  const evaluate = frontEnd();
+  evaluate(`
+    const inputs = {login: {value: "900", defaultValue: "100"}, query: {value: "10", defaultValue: "10"}};
+    const values = {};
+    document.getElementById = id => inputs[id.replace("runtime-limit-", "")] || null;
+    document.querySelector = selector => selector.includes('"login"') ? {
+      querySelector(name) { return values[name] ||= {style: {}}; }
+    } : null;
+    const status = {limits: {login_rate_per_minute: 80, query_rate_per_minute: 50},
+      usage: {login: {peak_key_requests: 20, remaining: 60, utilization: 0.25, approved: 31, active_keys: 3, rejected: 2}}};
+    updateRuntimeStatusPanel(status);
+  `);
+  assert.equal(evaluate("inputs.login.value"), "900");
+  assert.equal(evaluate("inputs.login.defaultValue"), "80");
+  assert.equal(evaluate("inputs.query.value"), "50");
+  assert.equal(evaluate('values["[data-runtime-peak]"].textContent'), "20");
+  assert.equal(evaluate('values["[data-runtime-effective]"].textContent'), "80");
+  assert.equal(evaluate('values["[data-runtime-bar]"].style.width'), "25.0%");
+  assert.match(evaluate('values["[data-runtime-caption]"].textContent'), /剩余 60 次/);
+  evaluate("delete status.usage.login; updateRuntimeStatusPanel(status)");
+  assert.equal(evaluate('values["[data-runtime-peak]"].textContent'), "—");
+  assert.match(evaluate('values["[data-runtime-caption]"].textContent'), /暂无/);
+});
+
 test("an ordinary owner opening general settings gets their account and audit only", async () => {
   const evaluate = frontEnd();
   await evaluate(`
@@ -296,6 +417,9 @@ test("an ordinary owner opening general settings gets their account and audit on
   assert.match(evaluate('elements["settings-link"].href'), /^\/settings\/account\?/);
   assert.match(evaluate("elements.content.innerHTML"), /account-password-form/);
   assert.doesNotMatch(evaluate("elements.content.innerHTML"), /global-retention-form|runtime-db-password/);
+  assert.doesNotMatch(evaluate("elements.content.innerHTML"), /data-settings-tab="(?:retention|runtime|connections|ipdb|login)"|admin-login-suffix/);
+  assert.match(evaluate("elements.content.innerHTML"), /aria-controls="settings-pane-password"/);
+  assert.doesNotMatch(evaluate("elements.content.innerHTML"), />个人账号<|>设置分区</);
   assert.match(evaluate.reportNavigation.innerHTML, /data-nav-key="account"/);
   assert.doesNotMatch(evaluate.reportNavigation.innerHTML, /data-nav-key="settings"/);
   assert.deepEqual(Array.from(evaluate("requests")), ["/api/admin/bootstrap", "/api/admin/audit"]);
@@ -644,6 +768,36 @@ test("tracker falls back to first-party cookies when browser storage is blocked"
   assert.match(tracker.document.cookie, /Secure/);
 });
 
+test("tracker recovers the visitor from a valid cookie when local storage is corrupt", () => {
+  const result = runTracker({
+    storage: { "gostat:visitor:test-site": "invalid visitor" },
+    cookie: "gostat_v_test-site=original-visitor",
+  });
+  assert.equal(JSON.parse(result.requests[0].body).visitor_id, "original-visitor");
+  assert.equal(result.storage["gostat:visitor:test-site"], "original-visitor");
+});
+
+test("tracker resumes the freshest complete session across tabs", () => {
+  const now = Date.now();
+  const minute = 60 * 1000;
+  for (const [localAt, sharedAt, expected] of [
+    [now - 31 * minute, now - minute, "shared"],
+    [now - 2 * minute, now - minute, "shared"],
+    [now - minute, now - 2 * minute, "tab"],
+    [null, now - minute, "shared"],
+    [now + minute, now - minute, "shared"],
+    [now - minute, now - minute, "shared"],
+  ]) {
+    const result = runTracker({
+      storage: { "gostat:session:test-site": "tab", "gostat:session:test-site:at": localAt },
+      cookie: `gostat_s_test-site=shared; gostat_s_test-site_at=${sharedAt}`,
+    });
+    assert.equal(JSON.parse(result.requests[0].body).session_id, expected);
+    assert.equal(result.storage["gostat:session:test-site"], expected);
+    assert.match(result.document.cookie, new RegExp(`gostat_s_test-site=${expected};`));
+  }
+});
+
 test("overview uses the selected range and distinguishes missing values from zero", () => {
   const evaluate = frontEnd();
   const report = evaluate(`renderOverview({ summary: { ip: 42 }, overview: { today: { ip: 999 } } })`);
@@ -654,6 +808,7 @@ test("overview uses the selected range and distinguishes missing values from zer
   assert.match(report, /UV<\/b>按匿名访客 ID 去重/);
   assert.match(report, /IP<\/b>按网络出口地址去重/);
   assert.equal((report.match(/id="date-range-form"/g) || []).length, 1);
+  assert.doesNotMatch(report, /aria-label="分析快捷入口"/);
   assert.equal(evaluate("number(undefined)"), "—");
   assert.equal(evaluate("number(0)"), "0");
 });
@@ -678,6 +833,18 @@ test("overview renders the yesterday cutoff metrics and describes archived estim
   assert.match(html, /历史归档估算/);
   assert.doesNotMatch(html, /按日累计|暂无同口径数据/);
   assert.equal(evaluate('periodCountNote({state:"complete",accuracy:"exact"})'), "");
+});
+
+test("overview requests dashboard rankings and preserves regional tooltip metrics", () => {
+  const evaluate = frontEnd();
+  assert.equal(new URLSearchParams(evaluate('state.route = "overview"; reportQuery()')).get("view"), "dashboard");
+  const html = evaluate(`renderOverview({overview: {
+    rankings: {top_pages: [{key:"https://example.com/guide", label:"访问指南", pv:37, visits:4, share:0.25}]},
+    regions: [{key:"杭州", label:"杭州", pv:27, uv:9, ip:3, visits:14, share:0.5}]
+  }})`);
+  assert.match(html, /访问指南[^]*?https:\/\/example\.com\/guide[^]*?<td>37<\/td>[^]*?25\.00%/);
+  assert.match(html, /杭州[^]*?独立 IP[^]*?3[^]*?访问次数[^]*?14/);
+  assert.equal(new URLSearchParams(evaluate('state.route = "pages"; reportQuery()')).has("view"), false);
 });
 
 test("unavailable filtered modules keep known values and suppress zero totals and baseline changes", () => {
@@ -765,6 +932,35 @@ test("visit details device tabs filter results and persist across detail form su
   } } });`);
   assert.equal(evaluate("state.realtimeFilters.device"), undefined);
   assert.equal(evaluate("state.realtimeFilters.host"), "example.com");
+});
+
+test("visit durations distinguish zero seconds from a missing leave", () => {
+  const evaluate = frontEnd();
+  assert.equal(evaluate("realtimeDuration({ duration: 0 })"), evaluate("durationLabel(0)"));
+  assert.equal(evaluate("realtimeDuration({ duration: 0.001 })"), evaluate("durationLabel(0.001)"));
+  assert.equal(evaluate("realtimeDuration({ duration: null })"), "未回传");
+  assert.equal(evaluate("realtimeDuration({})"), "未回传");
+});
+
+test("recent searches preserve the cursor on this report only and support older page links", () => {
+  const evaluate = frontEnd();
+  evaluate('state.route = "recent-search"; state.visitsCursor = "search-page-2";');
+  assert.equal(new URLSearchParams(evaluate("reportQuery()")).get("cursor"), "search-page-2");
+  assert.match(evaluate('routeURL("recent-search")'), /cursor=search-page-2/);
+  assert.doesNotMatch(evaluate('routeURL("visits")'), /cursor=/);
+  assert.match(evaluate('renderReportPage({rows: [], next_cursor: "next"}, ROUTES["recent-search"])'), /aria-label="最近搜索分页"/);
+  evaluate('setPreset("7d", false)');
+  assert.doesNotMatch(evaluate("reportQuery()"), /cursor=|[?&]page=/);
+  assert.match(evaluate("state.page = 2; reportQuery()"), /[?&]page=2/);
+});
+
+test("visit details show an unknown visitor when first-visit facts are unavailable", () => {
+  const evaluate = frontEnd();
+  for (const render of ["visitsDetailTable", "realtimeDetailTable"]) {
+    const html = evaluate(render + '([{key: "1", visitor_type: "unknown"}], 5)');
+    assert.match(html, /class="visitor-type">未知</);
+    assert.doesNotMatch(html, /老访客/);
+  }
 });
 
 test("historical visit details retain session data and never render a supplied address", () => {
@@ -1017,6 +1213,24 @@ test("trend chart tooltips align current and baseline dates in the site time zon
   assert.match(output.chart, /id="trend-chart-tooltip"/);
 });
 
+test("tapping trend data does not switch metrics or reload the chart", () => {
+  const evaluate = frontEnd();
+  evaluate(`
+    state.route = "trend";
+    let reloads = 0;
+    syncReportURL = () => {};
+    loadReport = () => { reloads++; };
+    const tap = (button) => handleWorkspaceClick({target: {closest: selector =>
+      selector === "[data-chart-metric]" || (button && selector === "button[data-chart-metric]") ? {dataset: {chartMetric: "pv"}} : null
+    }});
+  `);
+  evaluate("tap(false)");
+  assert.equal(evaluate("reloads"), 0);
+  evaluate("tap(true)");
+  assert.equal(evaluate("reloads"), 1);
+  assert.equal(evaluate("state.metric"), "pv");
+});
+
 test("realtime, ranking, and visitor charts expose focusable hover data", () => {
   const evaluate = frontEnd();
   const realtime = evaluate(`renderRealtimeChart([{ start: "2026-12-02T08:00:00Z", end: "2026-12-02T08:01:00Z", pv: 4, uv: 3 }], 5)`);
@@ -1037,4 +1251,171 @@ test("realtime, ranking, and visitor charts expose focusable hover data", () => 
   assert.match(visitors, /data-chart-item="true"/);
   assert.match(visitors, /占已分类访客/);
   assert.match(visitors, /id="visitor-chart-tooltip"/);
+});
+
+const themeScript = readFileSync(resolve(__dirname, "../web/theme.js"), "utf8");
+const themeKey = "gostat.theme";
+
+test("theme loads synchronously after theme-color in all four page heads", () => {
+  for (const file of ["index.html", "login.html", "404.html", "tracker-test.html"]) {
+    const html = readFileSync(resolve(__dirname, "../web", file), "utf8");
+    const head = html.match(/<head\b[^>]*>([\s\S]*?)<\/head>/i)?.[1] ?? "";
+    const color = head.search(/<meta\b[^>]*\bname=["']?theme-color["'\s>]/i);
+    const script = head.match(/<script\b[^>]*\bsrc=["']\/assets\/theme\.js(?:\?[^"']*)?["'][^>]*>/i);
+    assert.ok(color >= 0 && script && script.index > color, file);
+    assert.doesNotMatch(script[0], /\s(?:async|defer|nomodule)\b|\stype\s*=\s*["']?module\b/i, file);
+  }
+});
+
+function themePage({ saved = new Map(), dark = false, blockStorage = false, mediaSupported = true } = {}) {
+  const meta = { content: "" };
+  const select = Object.assign(new EventTarget(), { value: "system" });
+  let hasSelect = false;
+  const document = Object.assign(new EventTarget(), {
+    documentElement: { dataset: {} },
+    querySelector(selector) { return selector === 'meta[name="theme-color"]' ? meta : null; },
+    getElementById(id) { return hasSelect && id === "theme-mode" ? select : null; },
+  });
+  const media = Object.assign(new EventTarget(), { matches: dark });
+  const storage = {
+    getItem(key) { return saved.get(key) ?? null; },
+    setItem(key, value) { saved.set(key, value); },
+  };
+  const requests = [];
+  const window = Object.assign(new EventTarget(), {
+    document,
+    fetch(url) { requests.push(url); },
+    matchMedia: mediaSupported ? (query) => {
+      assert.equal(query, "(prefers-color-scheme: dark)");
+      return media;
+    } : undefined,
+  });
+  Object.defineProperty(window, "localStorage", {
+    get() {
+      if (blockStorage) throw new Error("storage blocked");
+      return storage;
+    },
+  });
+  window.window = window;
+  runInContext(themeScript, createContext(window));
+  return {
+    media, storage, requests,
+    ready(withSelect = true) {
+      hasSelect = withSelect;
+      document.dispatchEvent(new Event("DOMContentLoaded"));
+    },
+    choose(value) { select.value = value; select.dispatchEvent(new Event("change")); },
+    system(matches) { media.matches = matches; media.dispatchEvent(new Event("change")); },
+    notify(type, fields) { window.dispatchEvent(Object.assign(new Event(type), fields)); },
+    assertTheme(effective, mode) {
+      assert.equal(document.documentElement.dataset.theme, effective);
+      assert.equal(meta.content, effective === "dark" ? "#1c1c1f" : "#ffffff");
+      if (mode !== undefined) assert.equal(select.value, mode);
+    },
+  };
+}
+
+test("theme sets the first paint before DOMContentLoaded and validates saved preferences", () => {
+  for (const [value, dark, effective, mode] of [
+    [null, false, "light", "system"], [null, true, "dark", "system"],
+    ["system", true, "dark", "system"], ["invalid", true, "dark", "system"],
+    ["light", true, "light", "light"], ["dark", false, "dark", "dark"],
+  ]) {
+    const saved = value === null ? new Map() : new Map([[themeKey, value]]);
+    const page = themePage({ saved, dark });
+    page.assertTheme(effective);
+    page.ready();
+    page.assertTheme(effective, mode);
+    assert.equal(saved.get(themeKey) ?? null, value);
+  }
+});
+
+test("theme persists the selected mode and follows system changes only in system mode", () => {
+  const saved = new Map();
+  const page = themePage({ saved });
+  page.ready();
+  for (const mode of ["dark", "light", "system"]) {
+    page.choose(mode);
+    for (const dark of [true, false]) {
+      page.system(dark);
+      const effective = mode === "system" ? (dark ? "dark" : "light") : mode;
+      page.assertTheme(effective, mode);
+      themePage({ saved, dark }).assertTheme(effective);
+    }
+    assert.equal(saved.get(themeKey), mode);
+  }
+  assert.deepEqual(page.requests, []);
+});
+
+test("theme synchronizes open pages on changes, removal and clear without replaying stale events", () => {
+  const saved = new Map();
+  const writer = themePage({ saved });
+  const reader = themePage({ saved, dark: true });
+  writer.ready();
+  reader.ready();
+  const notify = (key, newValue) => reader.notify("storage", { key, newValue, storageArea: reader.storage });
+
+  writer.choose("light");
+  notify("gostat.site", "7");
+  reader.assertTheme("dark", "system");
+  notify(themeKey, "light");
+  reader.assertTheme("light", "light");
+  writer.choose("dark");
+  notify(themeKey, "light");
+  reader.assertTheme("dark", "dark");
+
+  for (const value of [null, "corrupt"]) {
+    writer.choose("light");
+    notify(themeKey, "light");
+    if (value === null) saved.delete(themeKey);
+    else saved.set(themeKey, value);
+    notify(themeKey, value);
+    reader.assertTheme("dark", "system");
+  }
+  writer.choose("light");
+  notify(themeKey, "light");
+  saved.clear();
+  notify(null, null);
+  reader.assertTheme("dark", "system");
+  assert.equal(saved.size, 0);
+  assert.deepEqual(reader.requests, []);
+});
+
+test("theme refreshes storage and system colors on cached pages with or without a selector", () => {
+  for (const withSelect of [true, false]) {
+    const saved = new Map([[themeKey, "light"]]);
+    const page = themePage({ saved });
+    page.ready(withSelect);
+    saved.set(themeKey, "dark");
+    page.notify("pageshow", { persisted: true });
+    page.assertTheme("dark", withSelect ? "dark" : undefined);
+    saved.delete(themeKey);
+    page.media.matches = true;
+    page.notify("pageshow", { persisted: true });
+    page.assertTheme("dark", withSelect ? "system" : undefined);
+    page.media.matches = false;
+    page.notify("pageshow", { persisted: true });
+    page.assertTheme("light", withSelect ? "system" : undefined);
+  }
+});
+
+test("theme keeps manual choices when storage is blocked or read-only", () => {
+  const blocked = themePage({ blockStorage: true, dark: true });
+  blocked.assertTheme("dark");
+  blocked.ready();
+  blocked.choose("light");
+  blocked.notify("pageshow", { persisted: true });
+  blocked.assertTheme("light", "light");
+
+  const saved = new Map([[themeKey, "light"]]);
+  const page = themePage({ saved, mediaSupported: false });
+  page.storage.setItem = () => { throw new Error("quota exceeded"); };
+  page.ready();
+  page.choose("dark");
+  page.notify("pageshow", { persisted: true });
+  assert.equal(saved.get(themeKey), "light");
+  page.assertTheme("dark", "dark");
+  saved.delete(themeKey);
+  page.notify("pageshow", { persisted: true });
+  page.assertTheme("light", "system");
 });

@@ -90,6 +90,8 @@ func TestStaticAssetsEmbeddedFromWeb(t *testing.T) {
 	}{
 		{path: "/assets/app.js", contentType: "application/javascript"},
 		{path: "/assets/app.css", contentType: "text/css"},
+		{path: "/assets/reports.css", contentType: "text/css"},
+		{path: "/assets/theme.js", contentType: "application/javascript"},
 		{path: "/assets/login.js", contentType: "application/javascript"},
 		{path: "/assets/tracker-test.js", contentType: "application/javascript"},
 		{path: "/assets/tracker.js", contentType: "application/javascript"},

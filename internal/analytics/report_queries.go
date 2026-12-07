@@ -23,6 +23,9 @@ type sessionVisitContext struct {
 	startedAt  time.Time
 }
 
+// 老会话可能只有相对路径，缺少受访主机时使用该站点配置的域名补全。
+const sessionReportHost = `COALESCE(NULLIF(s.host,''),(SELECT st.domain FROM sites st WHERE st.id=s.site_id),'')`
+
 func (s *Store) scopedSummary(ctx context.Context, r resolvedFilter, start, end time.Time, filters []dimensionFilter, classify bool) (Summary, error) {
 	key := summaryKey{start, end, classify}
 	if summary, ok := r.summaries[key]; ok {
@@ -122,12 +125,9 @@ func localDayBounds(start, end time.Time) (string, string) {
 	if !end.After(start) {
 		return start.Format(dateLayout), start.Format(dateLayout)
 	}
-	endDate := end.Add(-time.Nanosecond).Format(dateLayout)
-	parsed, err := time.ParseInLocation(dateLayout, endDate, start.Location())
-	if err != nil {
-		return start.Format(dateLayout), end.Format(dateLayout)
-	}
-	return start.Format(dateLayout), parsed.AddDate(0, 0, 1).Format(dateLayout)
+	// 身份表的桶是日期。用 UTC 做日历加法，避免站点的本地午夜因夏令时跳变而落到前一天。
+	lastDate := civilDate(end.Add(-time.Nanosecond).In(start.Location()), time.UTC)
+	return start.Format(dateLayout), lastDate.AddDate(0, 0, 1).Format(dateLayout)
 }
 
 func seriesGrain(filter resolvedFilter, filtered bool) string {
@@ -381,6 +381,10 @@ func (s *Store) hourlySeries(ctx context.Context, filter resolvedFilter) ([]Seri
 	return points, nil
 }
 
+var dimensionSortColumns = map[string]string{
+	"pv": "pv", "uv": "uv", "ip": "ip", "visits": "visits", "key": "dimension_key", "label": "label",
+}
+
 func (s *Store) dimensionRows(
 	ctx context.Context,
 	reportType string,
@@ -400,14 +404,7 @@ func (s *Store) dimensionRows(
 	if filter.Metric == "" {
 		filter.Metric = fallbackSort
 	}
-	column, direction, err := normalizeSort(filter, map[string]string{
-		"pv":     "pv",
-		"uv":     "uv",
-		"ip":     "ip",
-		"visits": "visits",
-		"key":    "dimension_key",
-		"label":  "label",
-	}, fallbackSort)
+	column, direction, err := normalizeSort(filter, dimensionSortColumns, fallbackSort)
 	if err != nil {
 		return nil, Summary{}, err
 	}
@@ -424,6 +421,21 @@ func (s *Store) dimensionRows(
 			s.applyRowShares(out, total, filter.Metric)
 			return out, total, err
 		}
+	}
+	if len(filters) == 1 && filters[0].encodedTextKey() != "" {
+		// 当前维度就是筛选条件；摘要已经对不同存储键的成员做过统一去重。
+		out := []ReportRow{}
+		if offset == 0 && total.PV > 0 {
+			f := filters[0]
+			row := ReportRow{Dimension: f.Dimension, Key: f.Value, Label: f.Value,
+				PV: total.PV, UV: total.UV, IP: total.IP, Visits: total.Visits}
+			if total.Coverage != nil {
+				row.Accuracy = total.Coverage.Accuracy
+			}
+			out = append(out, row)
+			s.applyRowShares(out, total, filter.Metric)
+		}
+		return out, total, nil
 	}
 	applied, err := s.identityCutover(ctx)
 	if err != nil {
@@ -472,44 +484,46 @@ func rankQuery(r resolvedFilter, dimensions []string, filters []dimensionFilter,
 	}
 	grouped := `SELECT d.dimension,d.dimension_key,MAX(d.label) label,SUM(d.pv) pv,SUM(d.visits) visits,
 		MAX(d.uv) max_uv,MAX(d.ip) max_ip,SUM(d.uv) visitor_days,SUM(d.ip) ip_days FROM dimension_daily d WHERE ` + where + " GROUP BY d.dimension,d.dimension_key"
-	query := "SELECT dimension,dimension_key,label,pv,max_uv AS uv,max_ip AS ip,visits,0 AS reconciled FROM (" + grouped + ") a ORDER BY " + order + " LIMIT ? OFFSET ?"
+	query := "SELECT dimension,dimension_key,label,pv,max_uv AS uv,max_ip AS ip,visits,0 AS reconciled FROM (" + grouped + ") a"
+	prelimit := multi && limit > 0 && column != "uv" && column != "ip"
 	if multi {
-		// 按可累加指标排序时，可以先应用 LIMIT，再查询成员记录。
-		// UV/IP 排名则必须先统计成员数，再应用 LIMIT。
-		prelimit := column != "uv" && column != "ip"
+		prefix := "WITH "
+		var members string
 		if prelimit {
+			// 先选当前页，再按候选键和日期读取成员，避免在每条身份记录上排序长 URL 和标题。
 			grouped += " ORDER BY " + order + " LIMIT ? OFFSET ?"
+			prefix = requestedDates + ", "
+			members = `FROM dates STRAIGHT_JOIN candidates a STRAIGHT_JOIN dimension_identity_days i
+				ON i.site_id=? AND i.bucket_date=dates.dt AND i.dimension=CONVERT(a.dimension USING ascii)
+				AND i.dimension_hash=UNHEX(SHA2(a.dimension_key,256))`
 			args = append([]any{from, until}, args...)
 			args = append(args, limit, offset, r.SiteID)
-			query = requestedDates + ", candidates AS (" + grouped + `)
-				SELECT a.dimension,a.dimension_key,a.label,a.pv,
-				GREATEST(a.max_uv,COUNT(DISTINCT IF(i.kind='v',i.identity_key,NULL))) uv,
-				GREATEST(a.max_ip,COUNT(DISTINCT IF(i.kind='i',i.identity_key,NULL))) ip,a.visits,
-				(COUNT(IF(i.kind='v',1,NULL))=a.visitor_days AND COUNT(IF(i.kind='i',1,NULL))=a.ip_days) reconciled
-				FROM candidates a CROSS JOIN dates LEFT JOIN dimension_identity_days i
-				ON i.site_id=? AND i.bucket_date=dates.dt AND i.dimension=CONVERT(a.dimension USING ascii) AND i.dimension_hash=UNHEX(SHA2(a.dimension_key,256))
-				GROUP BY a.dimension,a.dimension_key,a.label,a.pv,a.visits,a.max_uv,a.max_ip,a.visitor_days,a.ip_days ORDER BY ` + order
 		} else {
-			factWhere := "i.site_id=? AND i.bucket_date>=? AND i.bucket_date<? AND i.dimension IN (" + marks + ")"
+			// UV/IP 自身参与排序时，必须先对整个所选区间去重。
+			members = "FROM dimension_identity_days i WHERE i.site_id=? AND i.bucket_date>=? AND i.bucket_date<? AND i.dimension IN (" + marks + ")"
 			factArgs := append([]any(nil), args[:3+len(dimensions)]...)
 			if len(filters) > 0 {
-				factWhere += " AND i.dimension_hash=UNHEX(SHA2(?,256))"
+				members += " AND i.dimension_hash=UNHEX(SHA2(?,256))"
 				factArgs = append(factArgs, filters[0].Value)
 			}
-			query = `WITH candidates AS (` + grouped + `), memberships AS (
-				SELECT i.dimension,i.dimension_hash,COUNT(DISTINCT IF(i.kind='v',i.identity_key,NULL)) uv,
-				COUNT(DISTINCT IF(i.kind='i',i.identity_key,NULL)) ip,
-				COUNT(IF(i.kind='v',1,NULL)) visitor_days,COUNT(IF(i.kind='i',1,NULL)) ip_days
-				FROM dimension_identity_days i WHERE ` + factWhere + ` GROUP BY i.dimension,i.dimension_hash)
-				SELECT a.dimension,a.dimension_key,a.label,a.pv,GREATEST(a.max_uv,COALESCE(m.uv,0)) uv,
-				GREATEST(a.max_ip,COALESCE(m.ip,0)) ip,a.visits,
-				(COALESCE(m.visitor_days,0)=a.visitor_days AND COALESCE(m.ip_days,0)=a.ip_days) reconciled
-				FROM candidates a LEFT JOIN memberships m ON m.dimension=CONVERT(a.dimension USING ascii) AND m.dimension_hash=UNHEX(SHA2(a.dimension_key,256))
-				ORDER BY ` + order + " LIMIT ? OFFSET ?"
-			args = append(append(args, factArgs...), limit, offset)
+			args = append(args, factArgs...)
 		}
-	} else {
-		args = append(args, limit, offset)
+		query = prefix + "candidates AS (" + grouped + `), memberships AS (
+			SELECT i.dimension,i.dimension_hash,COUNT(DISTINCT IF(i.kind='v',i.identity_key,NULL)) uv,
+			COUNT(DISTINCT IF(i.kind='i',i.identity_key,NULL)) ip,
+			COUNT(IF(i.kind='v',1,NULL)) visitor_days,COUNT(IF(i.kind='i',1,NULL)) ip_days
+			` + members + ` GROUP BY i.dimension,i.dimension_hash)
+			SELECT a.dimension,a.dimension_key,a.label,a.pv,GREATEST(a.max_uv,COALESCE(m.uv,0)) uv,
+			GREATEST(a.max_ip,COALESCE(m.ip,0)) ip,a.visits,
+			(COALESCE(m.visitor_days,0)=a.visitor_days AND COALESCE(m.ip_days,0)=a.ip_days) reconciled
+			FROM candidates a LEFT JOIN memberships m ON m.dimension=CONVERT(a.dimension USING ascii) AND m.dimension_hash=UNHEX(SHA2(a.dimension_key,256))`
+	}
+	if limit > 0 {
+		query += " ORDER BY " + order
+		if !prelimit {
+			query += " LIMIT ? OFFSET ?"
+			args = append(args, limit, offset)
+		}
 	}
 	return query, args
 }
@@ -658,9 +672,7 @@ func (s *Store) rawSearchEngineRows(ctx context.Context, filter Filter, resolved
 	if err != nil {
 		return nil, err
 	}
-	column, direction, err := normalizeSort(filter, map[string]string{
-		"pv": "pv", "uv": "uv", "ip": "ip", "visits": "visits", "key": "dimension_key", "label": "label",
-	}, "visits")
+	column, direction, err := normalizeSort(filter, dimensionSortColumns, "visits")
 	if err != nil {
 		return nil, err
 	}
@@ -955,7 +967,8 @@ func (s *Store) Realtime(ctx context.Context, filter Filter) (Report, error) {
 		return Report{}, err
 	}
 	report.Series = series
-	query := `SELECT s.id,s.last_seen_at,s.started_at,s.entry_path,COALESCE(s.exit_path,''),s.page_views,s.duration_ms,s.host,
+	query := `SELECT s.id,s.last_seen_at,s.started_at,s.entry_path,COALESCE(s.exit_path,''),s.page_views,
+		IF(s.ended_at IS NULL AND s.duration_ms=0,NULL,s.duration_ms*0.001),` + sessionReportHost + `,
 		s.country,s.region,s.city,s.isp,s.os,s.browser,s.device,s.user_agent,
 		v.first_valid_at,
 		(SELECT prev.last_seen_at FROM sessions prev
@@ -987,13 +1000,12 @@ func (s *Store) Realtime(ctx context.Context, filter Filter) (Report, error) {
 		var row ReportRow
 		var lastSeen, started time.Time
 		var sessionID int64
-		var durationMS int64
 		var visitorKey, userAgent string
 		var firstSeen, previousSeen sql.NullTime
 		var firstSourceType, firstSourceDomain, firstReferrer sql.NullString
 		var keyword, sourceDomain, sourceType, referrer, ipAddress string
 		if err := rows.Scan(&sessionID, &lastSeen, &started, &row.EntryPath, &row.ExitPath, &row.PageViews,
-			&durationMS, &row.Host, &row.Country, &row.Province, &row.City, &row.ISP,
+			&row.Duration, &row.Host, &row.Country, &row.Province, &row.City, &row.ISP,
 			&row.OS, &row.Browser, &row.Device, &userAgent, &firstSeen, &previousSeen, &visitorKey,
 			&row.VisitorType, &firstSourceType, &firstSourceDomain, &firstReferrer,
 			&keyword, &sourceDomain, &sourceType, &referrer, &ipAddress); err != nil {
@@ -1011,9 +1023,7 @@ func (s *Store) Realtime(ctx context.Context, filter Filter) (Report, error) {
 		row.FirstReferrer = firstReferrer.String
 		row.Keyword = keyword
 		row.Referrer = referrer
-		row.Host = s.absoluteHostKey(row.Host)
-		row.EntryPath = stripURLQuery(fullPageURL(row.EntryPath, s.urlBase))
-		row.ExitPath = stripURLQuery(fullPageURL(row.ExitPath, s.urlBase))
+		s.formatSessionURLs(&row)
 		row.IPDisplay = normalizeIPDisplay(ipAddress)
 		if sourceType == "search" {
 			row.Dimension = sourceType
@@ -1023,7 +1033,6 @@ func (s *Store) Realtime(ctx context.Context, filter Filter) (Report, error) {
 		row.Key = fmt.Sprintf("%d", sessionID)
 		row.StartedAt = started.In(resolved.Loc).Format(time.RFC3339)
 		row.EndedAt = lastSeen.In(resolved.Loc).Format(time.RFC3339)
-		row.Duration = float64(durationMS) / 1000
 		row.Label = row.EntryPath
 		row.PV = row.PageViews
 		row.UV = 1
@@ -1086,7 +1095,8 @@ func (s *Store) Visits(ctx context.Context, filter Filter) (Report, error) {
 	report.Coverage = newCoverage(resolved)
 	report.Columns = visitsColumns
 	report.Rows = make([]ReportRow, 0, limit)
-	query := `SELECT s.id,s.started_at,s.last_seen_at,s.entry_path,COALESCE(s.exit_path,''),s.page_views,s.duration_ms,s.host,
+	query := `SELECT s.id,s.started_at,s.last_seen_at,s.entry_path,COALESCE(s.exit_path,''),s.page_views,
+		IF(s.ended_at IS NULL AND s.duration_ms=0,NULL,s.duration_ms*0.001),` + sessionReportHost + `,
 		s.country,s.region,s.city,s.isp,s.os,s.browser,s.device,s.user_agent,
 		v.first_valid_at,
 		(SELECT prev.last_seen_at FROM sessions prev
@@ -1125,13 +1135,12 @@ func (s *Store) Visits(ctx context.Context, filter Filter) (Report, error) {
 		var row ReportRow
 		var lastSeen, started time.Time
 		var sessionID int64
-		var durationMS int64
 		var visitorKey, userAgent string
 		var firstSeen, previousSeen sql.NullTime
 		var firstSourceType, firstSourceDomain, firstReferrer sql.NullString
 
 		if err := rows.Scan(&sessionID, &started, &lastSeen, &row.EntryPath, &row.ExitPath, &row.PageViews,
-			&durationMS, &row.Host, &row.Country, &row.Province, &row.City, &row.ISP,
+			&row.Duration, &row.Host, &row.Country, &row.Province, &row.City, &row.ISP,
 			&row.OS, &row.Browser, &row.Device, &userAgent, &firstSeen, &previousSeen, &visitorKey,
 			&row.VisitorType, &firstSourceType, &firstSourceDomain, &firstReferrer, &row.Keyword,
 			&row.SourceDomain, &row.SourceType, &row.Referrer); err != nil {
@@ -1148,17 +1157,10 @@ func (s *Store) Visits(ctx context.Context, filter Filter) (Report, error) {
 		row.FirstSourceDomain = firstSourceDomain.String
 		row.FirstReferrer = firstReferrer.String
 		lastSeenAt, lastID = lastSeen, sessionID
-		row.Host = s.absoluteHostKey(row.Host)
-		pageBase := row.Host
-		if pageBase == "" {
-			pageBase = s.urlBase
-		}
-		row.EntryPath = stripURLQuery(fullPageURL(row.EntryPath, pageBase))
-		row.ExitPath = stripURLQuery(fullPageURL(row.ExitPath, pageBase))
+		s.formatSessionURLs(&row)
 		row.Key = strconv.FormatInt(sessionID, 10)
 		row.StartedAt = started.In(resolved.Loc).Format(time.RFC3339Nano)
 		row.EndedAt = lastSeen.In(resolved.Loc).Format(time.RFC3339Nano)
-		row.Duration = float64(durationMS) / 1000
 		row.Label = row.EntryPath
 		row.PV = row.PageViews
 		row.UV = 1
@@ -1181,6 +1183,16 @@ func (s *Store) Visits(ctx context.Context, filter Filter) (Report, error) {
 		report.Rows[i].TodayVisitNumber = visitNumbers[contexts[i].sessionID]
 	}
 	return report, nil
+}
+
+func (s *Store) formatSessionURLs(row *ReportRow) {
+	row.Host = s.absoluteHostKey(row.Host)
+	base := row.Host
+	if base == "" {
+		base = s.urlBase
+	}
+	row.EntryPath = fullPageURL(row.EntryPath, base)
+	row.ExitPath = fullPageURL(row.ExitPath, base)
 }
 
 func (s *Store) loadDailyVisitNumbers(ctx context.Context, siteID int64, loc *time.Location, visits []sessionVisitContext) (map[int64]int64, error) {
@@ -2044,55 +2056,82 @@ func (s *Store) recentSearchReport(ctx context.Context, filter Filter) (Report, 
 	if err != nil {
 		return Report{}, err
 	}
-	query := `SELECT s.started_at,s.entry_search_keyword,s.entry_source_domain,
-		COALESCE(NULLIF(s.entry_referrer,''),s.entry_source_domain),s.entry_path,COUNT(*) OVER()
-		FROM sessions s
+	filters, err := activeDimensionFilters(filter)
+	if err != nil {
+		return Report{}, err
+	}
+	from := ` FROM sessions s
 		LEFT JOIN visitor_first_seen v ON v.site_id=s.site_id AND v.visitor_key=s.visitor_key
 		WHERE s.site_id=? AND s.started_at>=? AND s.started_at<? AND s.is_robot=0
 			AND s.entry_source_type='search' AND s.entry_search_keyword<>''`
 	args := []any{resolved.SiteID, resolved.StartAt.UTC(), resolved.EndAt.UTC()}
-	if keyword := strings.TrimSpace(filter.Keyword); keyword != "" {
-		query += ` AND s.entry_search_keyword LIKE ?`
-		args = append(args, "%"+escapeLike(keyword)+"%")
+	for _, f := range filters {
+		switch f.Dimension {
+		case "visitor_type":
+			from += visitorTypeWhere(filter, resolved, &args)
+		case "search_keyword":
+			from += " AND s.entry_search_keyword LIKE ?"
+			args = append(args, "%"+escapeLike(f.Value)+"%")
+		case "source_type":
+			from += " AND s.entry_source_type=?"
+			args = append(args, f.Value)
+		case "region":
+			from += " AND " + strings.ReplaceAll(detailRegion, "p.", "s.") + "=BINARY ?"
+			args = append(args, f.Value)
+		case "os", "browser", "device":
+			from += " AND s." + f.Dimension + "=BINARY ?"
+			args = append(args, f.Value)
+		}
 	}
-	switch strings.TrimSpace(filter.Visitor) {
-	case "new":
-		query += ` AND v.first_valid_at>=?`
-		args = append(args, resolved.StartAt.UTC())
-	case "old":
-		query += ` AND v.first_valid_at<?`
-		args = append(args, resolved.StartAt.UTC())
+	query := `SELECT s.id,s.started_at,s.entry_search_keyword,s.entry_source_domain,s.entry_referrer,` + sessionReportHost + ",s.entry_path" + from
+	if filter.Cursor != "" {
+		at, id, err := decodeVisitCursor(filter.Cursor)
+		if err != nil {
+			return Report{}, err
+		}
+		query += " AND (s.started_at<? OR (s.started_at=? AND s.id<?))"
+		args = append(args, at, at, id)
+		offset = 0
+	} else {
+		// 首屏和旧版页码客户端沿用总条数。游标续页只读取下一页所需的记录。
+		var total int64
+		if err := s.reader().QueryRowContext(ctx, "SELECT COUNT(*)"+from, args...).Scan(&total); err != nil {
+			return Report{}, err
+		}
+		report.TotalRows = &total
 	}
-	query += ` ORDER BY s.started_at DESC,s.id DESC LIMIT ? OFFSET ?`
-	args = append(args, limit, offset)
+	query += " ORDER BY s.started_at DESC,s.id DESC LIMIT ? OFFSET ?"
+	args = append(args, limit+1, offset)
 	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return Report{}, fmt.Errorf("load recent searches: %w", err)
 	}
 	defer rows.Close()
-	total := int64(0)
+	var lastID int64
+	var startedAt time.Time
 	for rows.Next() {
-		var startedAt time.Time
-		var keyword, domain, referrer, entryPath string
-		if err := rows.Scan(&startedAt, &keyword, &domain, &referrer, &entryPath, &total); err != nil {
+		if len(report.Rows) == limit {
+			report.NextCursor = encodeVisitCursor(startedAt, lastID)
+			break
+		}
+		row := ReportRow{Dimension: "search_keyword"}
+		if err := rows.Scan(&lastID, &startedAt, &row.Keyword, &row.SourceDomain, &row.Referrer, &row.Host, &row.EntryPath); err != nil {
 			return Report{}, err
 		}
-		report.Rows = append(report.Rows, ReportRow{
-			Key:          strconv.FormatInt(startedAt.UnixNano(), 10) + ":" + keyword,
-			Label:        keyword,
-			Dimension:    "search_keyword",
-			StartedAt:    startedAt.UTC().Format(time.RFC3339Nano),
-			Keyword:      keyword,
-			SearchEngine: analyticsSearchEngine(domain),
-			SourceDomain: domain,
-			Referrer:     referrer,
-			EntryPath:    fullPageURL(entryPath, s.urlBase),
-		})
+		row.Key, row.Label = strconv.FormatInt(lastID, 10), row.Keyword
+		row.StartedAt = startedAt.UTC().Format(time.RFC3339Nano)
+		row.SearchEngine = analyticsSearchEngine(row.SourceDomain)
+		if row.Referrer == "" {
+			row.Referrer = s.absoluteHostKey(row.SourceDomain)
+		}
+		s.formatSessionURLs(&row)
+		report.Rows = append(report.Rows, row)
 	}
 	if err := rows.Err(); err != nil {
 		return Report{}, err
 	}
-	report.TotalRows = &total
+	// 会话入口明细仍可单独查询，即使多维汇总超出可用范围。
+	delete(report.Unavailable, "rows")
 	return report, nil
 }
 
@@ -2120,15 +2159,11 @@ func (s *Store) sourceRiseReport(ctx context.Context, filter Filter) (Report, er
 	if metric == "" {
 		metric = "visits"
 	}
-	if metric == "pv" {
-		return Report{}, fmt.Errorf("%w: source rise does not support pv", ErrInvalidFilter)
+	if metric != "visits" && metric != "uv" && metric != "ip" {
+		return Report{}, fmt.Errorf("%w: source rise requires visits, uv or ip", ErrInvalidFilter)
 	}
-	currentFilter := filter
-	currentFilter.Page, currentFilter.PageSize = 1, 500
-	currentRows, _, err := s.dimensionRows(ctx, ReportSourceRise, currentFilter, resolved, report.Summary, []string{"source_domain"}, metric)
-	if err != nil {
-		err = report.rowsError("rows", err)
-		return report, err
+	if _, _, err := normalizeSort(filter, dimensionSortColumns, metric); err != nil {
+		return Report{}, err
 	}
 	previous, ok, err := comparisonRange(resolved)
 	if err != nil {
@@ -2137,76 +2172,14 @@ func (s *Store) sourceRiseReport(ctx context.Context, filter Filter) (Report, er
 	if !ok {
 		return Report{}, fmt.Errorf("%w: source rise requires a comparison period", ErrInvalidFilter)
 	}
-	previousFilter := currentFilter
-	previousFilter.Compare = ""
-	previousRows, _, err := s.dimensionRows(ctx, ReportSourceRise, previousFilter, previous, Summary{}, []string{"source_domain"}, metric)
+	rows, total, err := s.sourceRiseRows(ctx, filter, resolved, previous, metric)
 	if err != nil {
 		err = report.rowsError("rows", err)
 		return report, err
 	}
-	previousByKey := make(map[string]ReportRow, len(previousRows))
-	for _, row := range previousRows {
-		previousByKey[row.Key] = row
-	}
-	merged := make([]ReportRow, 0, len(currentRows)+len(previousRows))
-	seen := make(map[string]bool, len(currentRows)+len(previousRows))
-	appendRow := func(current, baseline ReportRow) {
-		sample := sourceMetricValue(current, metric) + sourceMetricValue(baseline, metric)
-		if sample < 5 {
-			return
-		}
-		row := current
-		if row.Key == "" {
-			row.Key, row.Label, row.Dimension = baseline.Key, baseline.Label, baseline.Dimension
-		}
-		row.CompareVisits, row.CompareUV, row.CompareIP = baseline.Visits, baseline.UV, baseline.IP
-		row.ChangePct = percentChange(sourceMetricValue(current, metric), sourceMetricValue(baseline, metric))
-		merged = append(merged, row)
-	}
-	for _, row := range currentRows {
-		seen[row.Key] = true
-		appendRow(row, previousByKey[row.Key])
-	}
-	for _, row := range previousRows {
-		if seen[row.Key] {
-			continue
-		}
-		appendRow(ReportRow{}, row)
-	}
-	sort.SliceStable(merged, func(i, j int) bool {
-		if merged[i].ChangePct != merged[j].ChangePct {
-			return merged[i].ChangePct > merged[j].ChangePct
-		}
-		left, right := sourceMetricValue(merged[i], metric), sourceMetricValue(merged[j], metric)
-		if left != right {
-			return left > right
-		}
-		return merged[i].Key < merged[j].Key
-	})
-	total := int64(len(merged))
-	report.TotalRows = &total
-	limit, offset, err := normalizePagination(filter)
-	if err != nil {
-		return Report{}, err
-	}
-	if offset >= len(merged) {
-		report.Rows = []ReportRow{}
-		return report, nil
-	}
-	end := min(len(merged), offset+limit)
-	report.Rows = merged[offset:end]
+	s.applyRowShares(rows, report.Summary, metric)
+	report.Rows, report.TotalRows = rows, &total
 	return report, nil
-}
-
-func sourceMetricValue(row ReportRow, metric string) int64 {
-	switch metric {
-	case "uv":
-		return row.UV
-	case "ip":
-		return row.IP
-	default:
-		return row.Visits
-	}
 }
 
 func analyticsSearchEngine(domain string) string {

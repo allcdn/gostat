@@ -4,7 +4,10 @@ package analytics
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -131,7 +134,7 @@ func TestSourceAnalysisRecentSearchRiseAndInternalPath(t *testing.T) {
 			VALUES(?,?,?,?)`, siteID, item.key, now.AddDate(0, 0, -index-1).UTC(), "2026-12-05")
 	}
 
-	store := NewWithBaseURL(db, "https://source.invalid")
+	store := NewWithBaseURL(db, "https://stats.invalid")
 	filter := Filter{
 		SiteID: siteID, Timezone: loc.String(), Start: "2026-12-06", End: "2026-12-06",
 		Now: now.Add(time.Hour), Compare: "previous", Metric: "visits", PageSize: 20,
@@ -220,6 +223,58 @@ func TestSourceAnalysisRecentSearchRiseAndInternalPath(t *testing.T) {
 			t.Fatalf("filtered source rise rows = %+v, unavailable = %v, err = %v", rise.Rows, rise.Unavailable, err)
 		}
 	})
+	t.Run("recent search filters, session URLs and stable cursor", func(t *testing.T) {
+		if _, err := db.ExecContext(ctx, `UPDATE sessions SET host='article.invalid',entry_path='/old-entry',exit_path='/old-exit',
+			device='tablet',os='Android',browser='Firefox',country='中国',region='上海',
+			entry_search_keyword='同一搜索',started_at=?,last_seen_at=?
+			WHERE site_id=? AND session_key IN ('search-session-1','search-session-2')`, now.UTC(), now.UTC(), siteID); err != nil {
+			t.Fatal(err)
+		}
+		f := filter
+		f.Compare, f.Source, f.Device, f.OS, f.Browser, f.Region, f.VisitorType = "", "search", "tablet", "Android", "Firefox", "中国 / 上海", "old"
+		f.Keyword, f.PageSize = "同一搜索", 1
+		first, err := store.V2Report(ctx, ReportRecentSearch, f)
+		if err != nil || len(first.Rows) != 1 || first.Rows[0].EntryPath != "https://article.invalid/old-entry" || first.NextCursor == "" {
+			t.Fatalf("first page=%+v cursor=%q err=%v", first.Rows, first.NextCursor, err)
+		}
+		if _, err := db.ExecContext(ctx, `INSERT INTO sessions
+			(site_id,session_key,visitor_key,started_at,last_seen_at,host,entry_path,entry_source_type,entry_search_keyword,device,os,browser,country,region,ip_hash,ip_version,source_type)
+			SELECT site_id,'new-arrival',visitor_key,started_at,last_seen_at,'',entry_path,entry_source_type,entry_search_keyword,device,os,browser,country,region,ip_hash,ip_version,source_type
+			FROM sessions WHERE site_id=? AND session_key='search-session-1'`, siteID); err != nil {
+			t.Fatal(err)
+		}
+		f.Cursor = first.NextCursor
+		second, err := store.V2Report(ctx, ReportRecentSearch, f)
+		if err != nil || len(second.Rows) != 1 || second.Rows[0].Key == first.Rows[0].Key || second.NextCursor != "" {
+			t.Fatalf("second page=%+v cursor=%q err=%v", second.Rows, second.NextCursor, err)
+		}
+		f.Cursor = "invalid"
+		if _, err := store.V2Report(ctx, ReportRecentSearch, f); !errors.Is(err, ErrInvalidFilter) {
+			t.Errorf("invalid cursor: %v", err)
+		}
+		f.Cursor, f.Keyword, f.PageSize = "", "", 20
+		for _, change := range []func(*Filter){
+			func(f *Filter) { f.Source = "direct" }, func(f *Filter) { f.Region = "其他" },
+			func(f *Filter) { f.Browser = "Chrome" }, func(f *Filter) { f.OS = "Windows" },
+			func(f *Filter) { f.Device = "desktop" }, func(f *Filter) { f.VisitorType = "new" },
+		} {
+			other := f
+			change(&other)
+			r, err := store.V2Report(ctx, ReportRecentSearch, other)
+			if err != nil || len(r.Rows) != 0 {
+				t.Errorf("unmatched filters: %d rows, err=%v", len(r.Rows), err)
+			}
+		}
+		live := filter
+		live.Now, live.Device = now.Add(time.Minute), "tablet"
+		for _, kind := range []string{ReportRealtime, ReportVisits, ReportRecentSearch} {
+			r, err := store.V2Report(ctx, kind, live)
+			if err != nil || len(r.Rows) != 3 || r.Rows[0].EntryPath != "https://source.invalid/old-entry" ||
+				r.Rows[1].EntryPath != "https://article.invalid/old-entry" || (kind != ReportRecentSearch && r.Rows[1].ExitPath != "https://article.invalid/old-exit") {
+				t.Errorf("%s legacy paths=%+v err=%v", kind, r.Rows, err)
+			}
+		}
+	})
 	t.Run("expired details do not replace retained engine metrics", func(t *testing.T) {
 		if _, err := db.ExecContext(ctx, "DELETE FROM page_views WHERE site_id=? AND search_engine='Google'", siteID); err != nil {
 			t.Fatal(err)
@@ -230,6 +285,47 @@ func TestSourceAnalysisRecentSearchRiseAndInternalPath(t *testing.T) {
 		}
 		if len(engines.Rows) != 1 || engines.Rows[0].Label != "百度" || len(engines.Warnings) != 1 {
 			t.Fatalf("retained rows = %+v, warnings = %v", engines.Rows, engines.Warnings)
+		}
+	})
+	t.Run("compare every source before ranking and paging", func(t *testing.T) {
+		var values []string
+		var args []any
+		for i := 0; i < MaxPageSize+1; i++ {
+			for _, day := range []string{"2026-12-05", "2026-12-06"} {
+				count := 12
+				if i == MaxPageSize {
+					count = 2
+					if day == "2026-12-06" {
+						count = 8
+					}
+				}
+				host := fmt.Sprintf("https://rank-%04d.invalid", i)
+				values = append(values, "(?,?,'source_domain',?,?,?,?,?,?,UTC_TIMESTAMP(3))")
+				args = append(args, siteID, day, host, host, count, count, count, count)
+			}
+		}
+		_, err := db.ExecContext(ctx, `INSERT INTO dimension_daily
+			(site_id,bucket_date,dimension,dimension_key,label,pv,uv,ip,visits,updated_at) VALUES `+strings.Join(values, ","), args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		page := filter
+		page.PageSize = 1
+		for _, metric := range []string{"visits", "uv", "ip"} {
+			page.Metric = metric
+			r, err := store.V2Report(ctx, ReportSourceRise, page)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(r.Rows) != 1 || r.Rows[0].Key != "https://rank-0500.invalid" || r.Rows[0].ChangePct != 300 ||
+				r.Rows[0].CompareVisits != 2 || r.TotalRows == nil || *r.TotalRows < MaxPageSize+1 {
+				t.Errorf("%s: rows=%+v total=%v", metric, r.Rows, r.TotalRows)
+			}
+		}
+		page.Page, page.PageSize = 3, MaxPageSize
+		r, err := store.V2Report(ctx, ReportSourceRise, page)
+		if err != nil || len(r.Rows) != 0 || r.TotalRows == nil || *r.TotalRows < MaxPageSize+1 {
+			t.Errorf("empty page: rows=%d total=%v err=%v", len(r.Rows), r.TotalRows, err)
 		}
 	})
 }

@@ -3,28 +3,30 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#142128">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#ffffff">
+  <script src="/assets/theme.js?v=20261207.1"></script>
   <title>登录 · gostat</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23d85b3f'/%3E%3Cpath d='M8 23V15M16 23V9M24 23V13' stroke='white' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/assets/app.css?v=20261207.5">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23146b50'/%3E%3Cpath d='M8 23V16M16 23V9M24 23V13' stroke='white' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/assets/app.css?v=20261207.16">
   <script defer src="/assets/login.js?v=20261206.18"></script>
 </head>
 <body class="login-page">
+  <header class="product-bar guest-bar">
+    <div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M5 17.5v-5M12 17.5v-10M19 17.5v-7" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg></span><b class="brand-name">gostat</b></div>
+    <label class="theme-picker" title="外观主题">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17Z" fill="currentColor"/></svg>
+      <select id="theme-mode" aria-label="外观主题"><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select>
+    </label>
+  </header>
   <main class="login-shell">
-    <section class="login-aside">
-      <div class="brand"><span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none"><path d="M5 17.5v-5M12 17.5v-10M19 17.5v-7" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><path d="M3 20h18" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" opacity=".55"/></svg></span><b>gostat</b></div>
-      <h1>网站访问统计</h1>
-      <p class="login-copy">自托管、隐私优先的网站访问统计。</p>
-    </section>
-    <section class="login-card">
-      <h2>登录统计台</h2>
-      <form id="login-form" method="post">
-        <label>用户名<input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" value="gostat" required></label>
-        <label>密码<input id="password" name="password" type="password" autocomplete="current-password" required></label>
-        <button class="primary" type="submit">登录</button>
-      </form>
-      <p id="login-error" class="error-text" role="alert"></p>
-    </section>
+    <h1>登录统计台</h1>
+    <form id="login-form" method="post">
+      <label>用户名<input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" value="gostat" required></label>
+      <label>密码<input id="password" name="password" type="password" autocomplete="current-password" required></label>
+      <button class="solid-button" type="submit">登录</button>
+    </form>
+    <p id="login-error" class="error-text" role="alert"></p>
   </main>
 </body>
 </html>

@@ -118,6 +118,7 @@ func (s *Server) Handler() http.Handler {
 		admin.Post("/api/auth/logout", s.logout)
 		admin.Get("/", s.dashboardPage)
 		admin.Get("/api/admin/bootstrap", s.bootstrap)
+		admin.Get("/api/admin/v2/site-metrics", s.limitedRead("query", s.v2SiteMetrics))
 		admin.Get("/api/admin/v2/overview", s.limitedRead("query", s.v2Overview))
 		admin.Get("/api/admin/v2/report/{reportType}", s.limitedRead("query", s.v2Report))
 		admin.Get("/api/admin/dashboard", func(w http.ResponseWriter, _ *http.Request) {

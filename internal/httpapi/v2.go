@@ -25,6 +25,14 @@ func (s *Server) v2Overview(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, "invalid_filter", err.Error())
 		return
 	}
+	switch r.URL.Query().Get("view") {
+	case "", "full":
+	case "dashboard":
+		filter.Dashboard = true
+	default:
+		jsonError(w, http.StatusBadRequest, "invalid_filter", "概况视图无效")
+		return
+	}
 	store := analytics.NewWithBaseURL(s.Store.DB(), s.publicBaseURL(r))
 	report, err := store.V2Overview(r.Context(), filter)
 	if err != nil {

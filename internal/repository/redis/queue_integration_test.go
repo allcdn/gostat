@@ -403,15 +403,22 @@ func TestQueueFirstMissingPageRetriesOnNextSweep(t *testing.T) {
 }
 
 func TestQueueDeadLetterFailureKeepsOriginal(t *testing.T) {
-	for _, mode := range []string{"wrongtype", "full", "xadd"} {
-		t.Run(mode, func(t *testing.T) {
+	for _, tc := range []struct {
+		mode, wantCode string
+		lastErr        error
+	}{
+		{"wrongtype", "processing_timeout", context.DeadlineExceeded},
+		{"full", "page_view_missing", domain.ErrPageViewPending},
+		{"xadd", "processing_failed", driver.ErrBadConn},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
 			q := testQueue(t)
 			q.deadLimit = 1
 			mustGroup(t, q)
 			ctx := t.Context()
 			var occupied string
 			var err error
-			switch mode {
+			switch tc.mode {
 			case "wrongtype":
 				err = q.client.Set(ctx, q.dead, "test-fault", 0).Err()
 			case "full":
@@ -429,6 +436,9 @@ func TestQueueDeadLetterFailureKeepsOriginal(t *testing.T) {
 			calls := 0
 			fail := func(context.Context, redis.XMessage) error {
 				calls++
+				if calls == MaxDeliveries {
+					return fmt.Errorf("private-test-marker: %w", tc.lastErr)
+				}
 				return errors.New("driver: private-test-marker")
 			}
 			if err := q.readNew(ctx, "worker", -1, fail); err != nil {
@@ -436,7 +446,8 @@ func TestQueueDeadLetterFailureKeepsOriginal(t *testing.T) {
 			}
 			for i := 1; i <= MaxDeliveries; i++ {
 				assertLengths(t, q, 1, 1)
-				if got := pending(t, q, id).Consumer; got != "retry/"+strconv.Itoa(i) {
+				got := pending(t, q, id).Consumer
+				if failures, waiting := ownerState(got); failures != i || !waiting {
 					t.Fatalf("delivery %d parked as %q", i, got)
 				}
 				if calls != i {
@@ -448,14 +459,14 @@ func TestQueueDeadLetterFailureKeepsOriginal(t *testing.T) {
 					t.Fatal(err)
 				}
 				if i >= MaxDeliveries-1 {
-					prefix := map[string]string{"full": "DLQFULL", "wrongtype": "WRONGTYPE", "xadd": "The stream has exhausted"}[mode]
+					prefix := map[string]string{"full": "DLQFULL", "wrongtype": "WRONGTYPE", "xadd": "The stream has exhausted"}[tc.mode]
 					if !redis.HasErrorPrefix(err, prefix) {
-						t.Fatalf("expected %s failure, got %v", mode, err)
+						t.Fatalf("expected %s failure, got %v", tc.mode, err)
 					}
 				}
 			}
 			assertLengths(t, q, 1, 1)
-			if mode != "full" {
+			if tc.mode != "full" {
 				err = q.client.Del(ctx, q.dead).Err()
 			} else {
 				if old, err := q.client.XRange(ctx, q.dead, "-", "+").Result(); err != nil || len(old) != 1 || old[0].ID != occupied {
@@ -466,8 +477,15 @@ func TestQueueDeadLetterFailureKeepsOriginal(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			restarted, err := Open(ctx, q.client.Options().Addr, "", q.client.Options().DB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = restarted.Close() })
+			restarted.stream, restarted.dead, restarted.deadLimit = q.stream, q.dead, q.deadLimit
+			mustGroup(t, restarted)
 			age(t, q, id)
-			if err := q.reclaim(ctx, "recovered", &pendingSweep{}, fail); err != nil {
+			if err := restarted.reclaim(ctx, "recovered", &pendingSweep{}, fail); err != nil {
 				t.Fatal(err)
 			}
 			assertLengths(t, q, 0, 0)
@@ -476,11 +494,53 @@ func TestQueueDeadLetterFailureKeepsOriginal(t *testing.T) {
 				t.Fatalf("dead letters = %v, calls = %d (%v)", entries, calls, err)
 			}
 			v := entries[0].Values
-			if v["_attempts"] != strconv.Itoa(MaxDeliveries) || v["_error"] != "processing_failed" || v["_error_code"] != "processing_failed" || v["_source_id"] != id || v["event_id"] != "bad-event" || v["ip_address"] != nil {
+			if v["_error_code"] != tc.wantCode {
+				t.Errorf("after recovery: _error_code = %v, want %s", v["_error_code"], tc.wantCode)
+			}
+			if v["_attempts"] != strconv.Itoa(MaxDeliveries) || v["_error"] != "processing_failed" || v["_source_id"] != id || v["event_id"] != "bad-event" || v["ip_address"] != nil {
 				t.Fatalf("incorrect dead letter: %v", v)
 			}
 		})
 	}
+}
+
+func TestQueueFullDeadLetterStreamAllowsNewDeliveries(t *testing.T) {
+	q := testQueue(t)
+	q.deadLimit = 1
+	mustGroup(t, q)
+	ctx := t.Context()
+	if err := q.client.XAdd(ctx, &redis.XAddArgs{Stream: q.dead, Values: map[string]any{"event_id": "prior"}}).Err(); err != nil {
+		t.Fatal(err)
+	}
+	const backlog = 2 * readCount
+	for range backlog {
+		mustPublish(t, q, map[string]any{"event_id": "poison"})
+	}
+	// 前一个工作器已处理失败四次，这批消息现在都应重试。
+	for _, msg := range take(t, q, "retry/"+strconv.Itoa(MaxDeliveries-1), backlog) {
+		age(t, q, msg.ID)
+	}
+	good := mustPublish(t, q, map[string]any{"event_id": "healthy"})
+	beforeGood := make(chan int, 1)
+	retries := 0
+	runConsumer(t, q, "replacement", func(_ context.Context, msg redis.XMessage) error {
+		if msg.ID == good {
+			beforeGood <- retries
+			return nil
+		}
+		retries++
+		return driver.ErrBadConn
+	})
+	select {
+	case n := <-beforeGood:
+		if n > readCount {
+			t.Fatalf("processed %d failing retries before the unread event, want at most one batch (%d)", n, readCount)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("unread event stalled behind full dead-letter stream")
+	}
+	waitUntil(t, func() bool { return q.client.XLen(ctx, q.stream).Val() == backlog })
+	assertLengths(t, q, backlog, backlog)
 }
 
 func TestQueueLegacyAttemptsAndDeadLetterReplay(t *testing.T) {

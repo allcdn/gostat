@@ -161,7 +161,11 @@ window.addEventListener("pageshow", (event) => {
 
 const REPORT_PAGE_SIZE = 20;
 const MAX_REPORT_PAGE = 500;
-const SITE_METRICS_CONCURRENCY = 4;
+const SITE_METRICS_BATCH_SIZE = 50;
+const SITE_METRICS_CONCURRENCY = 2;
+const SITE_TOTAL_METRICS = ["pv", "uv", "ip", "visits"];
+const siteDailyMetrics = new WeakMap();
+let siteMetricsRequest = 0;
 const metricNumber = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 0 });
 
 async function init() {
@@ -246,26 +250,28 @@ function bindChrome() {
   document.getElementById("download-tracking-code").addEventListener("click", downloadTracker);
   document.getElementById("add-site-form").addEventListener("submit", addSite);
   document.getElementById("site-config-form").addEventListener("submit", saveSite);
-  document.getElementById("rotate-site-key").addEventListener("click", rotateSiteKey);
+  document.getElementById("reset-site-key").addEventListener("click", () => openSiteAction("reset", state.configSiteID));
   document.getElementById("open-clear-site-data").addEventListener("click", openClearSiteData);
   document.getElementById("clear-site-data-form").addEventListener("submit", submitClearSiteData);
-  document.getElementById("delete-site").addEventListener("click", deleteSite);
+  document.getElementById("delete-site").addEventListener("click", () => openSiteAction("delete", state.configSiteID));
+  document.getElementById("site-action-form").addEventListener("submit", submitSiteAction);
   document.getElementById("account-name").title = "打开账号设置";
   document.getElementById("content").addEventListener("click", handleWorkspaceClick);
   document.getElementById("content").addEventListener("submit", handleWorkspaceSubmit);
-  document.getElementById("content").addEventListener("change", handleTrendControlChange);
+  document.getElementById("content").addEventListener("change", (event) => {
+    if (event.target.id === "settings-section-select") selectSettingsSection(event.target.value);
+    else handleTrendControlChange(event);
+  });
   document.getElementById("content").addEventListener("pointermove", handleChartPointer);
   document.getElementById("content").addEventListener("pointerdown", handleChartPointer);
   document.getElementById("content").addEventListener("pointerout", handleChartPointerOut);
   document.getElementById("content").addEventListener("focusin", handleChartFocusIn);
   document.getElementById("content").addEventListener("focusout", handleChartFocusOut);
   document.getElementById("content").addEventListener("keydown", handleChartKeydown);
+  document.getElementById("content").addEventListener("keydown", handleSettingsTabKey);
   document.getElementById("content").addEventListener("input", (event) => {
     if (event.target.id === "site-search") filterSites();
     if (event.target.id === "admin-login-suffix") updateAdminLoginPreview();
-    if (event.target.closest("#runtime-limits-form")) {
-      event.target.closest("#runtime-limits-form").dataset.dirty = "true";
-    }
     if (event.target.closest("#runtime-settings-form")) {
       renderRuntimeChecks([]);
       if (event.target.matches(".runtime-clear input")) {
@@ -411,6 +417,7 @@ function routeURL(key, extra = {}) {
   }
   params.set("metric", routeMetric(key, state.metric));
   if (key === state.route && key !== "visits" && state.page > 1 && isPaginatedReport(ROUTES[key].report)) params.set("page", String(state.page));
+  if (key === state.route && usesReportCursor(key) && state.visitsCursor) params.set("cursor", state.visitsCursor);
   if (key === "realtime") {
     params.set("realtime_window", String(state.realtimeWindow));
     if (state.route === "realtime") {
@@ -418,7 +425,6 @@ function routeURL(key, extra = {}) {
     }
   }
   if (key === "visits" && state.route === "visits") {
-    if (state.visitsCursor) params.set("cursor", state.visitsCursor);
     for (const [name, value] of Object.entries(state.realtimeFilters)) {
       if (name !== "ip") params.set(name, value);
     }
@@ -457,7 +463,7 @@ function setPreset(preset, refresh = true) {
   else state.range = { start, end };
   state.preset = preset;
   state.page = 1;
-  if (state.route === "visits") resetVisitsPagination();
+  if (usesReportCursor(state.route)) resetVisitsPagination();
   if (refresh) route({ hydrate: false });
 }
 
@@ -506,6 +512,10 @@ function selectSite(id) {
 function resetVisitsPagination() {
   state.visitsCursor = "";
   state.visitsCursorHistory = [""];
+}
+
+function usesReportCursor(key) {
+  return key === "visits" || key === "recent-search";
 }
 
 function rememberSiteSelection() {
@@ -562,13 +572,13 @@ function renderNavigation() {
   }).join("");
   const showReportSections = Boolean(state.site) && ROUTES[state.route]?.type === "report";
   const sections = showReportSections ? NAV : [];
-  root.innerHTML = `<div class="mobile-product-nav"><div class="nav-title">工作台</div>${productLinks}</div>${sections.length ? '<div class="nav-title">统计报表</div>' : ""}` + sections.map((section) => {
+  const reportLinks = sections.map((section) => {
     const expanded = state.expanded.has(section.id);
     const single = section.items.length === 1 && section.items[0][0] === section.id;
     if (single) {
       const [key, label] = section.items[0];
       const current = state.route === key;
-      return `<a class="nav-section direct ${current ? "active" : ""}" href="${escapeAttr(routeURL(key))}" data-nav-key="${key}"${current ? ' aria-current="page"' : ""}><span>${escapeHtml(label)}</span></a>`;
+      return `<a class="nav-section direct ${current ? "active" : ""}" href="${escapeAttr(routeURL(key))}" data-nav-key="${key}"${current ? ' aria-current="page"' : ""}><span class="nav-symbol">${navIcon(section.id)}</span><span>${escapeHtml(label)}</span></a>`;
     }
     const active = section.items.some(([key]) => state.route === key);
     return `<section class="nav-section ${expanded ? "expanded" : ""} ${active ? "active" : ""}">
@@ -579,6 +589,7 @@ function renderNavigation() {
       }).join("")}</div>
     </section>`;
   }).join("");
+  root.innerHTML = `<div class="mobile-product-nav" role="group" aria-label="工作台">${productLinks}</div>${reportLinks ? `<div role="group" aria-label="统计报表">${reportLinks}</div>` : ""}`;
 }
 
 function handleNavClick(event) {
@@ -699,19 +710,22 @@ function reportQuery() {
     metric,
     page_size: String(REPORT_PAGE_SIZE),
   });
+  if (report === "overview") params.set("view", "dashboard");
   if (report !== "realtime") {
     params.set("start", state.range.start);
     params.set("end", state.range.end);
     if (supportsVisitorDates(report) && state.visitor !== "all") params.set("visitor", state.visitor);
     params.set("granularity", report === "trend" ? trendGranularity() : "");
   }
-  if (isPaginatedReport(report) && report !== "visits") params.set("page", String(state.page));
+  if (usesReportCursor(state.route) && state.visitsCursor) params.set("cursor", state.visitsCursor);
+  if (isPaginatedReport(report) && (!usesReportCursor(state.route) || (report === "recent_search" && state.page > 1))) {
+    params.set("page", String(state.page));
+  }
   if (report === "realtime") {
     params.set("window", String(state.realtimeWindow));
     for (const [key, value] of Object.entries(filters)) params.set(key, value);
   }
   if (report === "visits") {
-    if (state.visitsCursor) params.set("cursor", state.visitsCursor);
     for (const [key, value] of Object.entries(filters)) {
       if (key !== "ip") params.set(key, value);
     }
@@ -730,27 +744,29 @@ function supportsVisitorDates(report) {
 
 function renderSitesView() {
   const rows = state.sites.map((site) => siteRow(site)).join("");
-  const accountName = state.account?.name || state.account?.username || "管理员";
   const demoHint = state.sites.some((site) => String(site.name || "").includes("[demo]"))
-    ? '<p class="demo-data-hint">当前含演示数据网站，仅用于界面与功能验证。</p>'
+    ? '<p class="demo-data-hint">汇总包含演示网站。</p>'
     : "";
   const siteCount = number(state.sites.length);
   document.getElementById("content").innerHTML = `
     <div class="sites-page">
       <header class="page-heading">
-        <div><span class="page-kicker">网站管理</span><h1>网站列表</h1><p>${escapeHtml(accountName)}，管理 ${siteCount} 个统计网站，快速查看今日与昨日流量。</p>${demoHint}</div>
+        <h1>网站列表</h1>
         <button class="solid-button" type="button" data-action="open-add-site">添加网站</button>
       </header>
-      <section class="site-kpi-grid" aria-label="全部网站今日汇总">
-        <article><span>今日浏览</span><strong id="site-total-pv">—</strong><small>PV · 全部网站</small></article>
-        <article><span>今日访客</span><strong id="site-total-uv">—</strong><small>UV · 全部网站</small></article>
-        <article><span>今日独立 IP</span><strong id="site-total-ip">—</strong><small>IP · 全部网站</small></article>
-        <article><span>今日访问</span><strong id="site-total-visits">—</strong><small>访问次数 · 全部网站</small></article>
+      <section aria-labelledby="site-totals-heading" aria-describedby="site-metrics-status">
+        <div class="section-heading"><h2 id="site-totals-heading">今日流量</h2><small>全部网站 · 按各网站时区统计</small></div>
+        <div class="site-kpi-grid">
+          <article><span>浏览量（PV）</span><strong id="site-total-pv">—</strong></article>
+          <article><span>访客数（UV）</span><strong id="site-total-uv">—</strong></article>
+          <article><span>独立 IP</span><strong id="site-total-ip">—</strong></article>
+          <article><span>访问次数</span><strong id="site-total-visits">—</strong></article>
+        </div>${demoHint}
       </section>
       <section class="site-list-panel">
         <div class="site-list-tools">
-          <form id="site-search-form"><label>搜索网站<input id="site-search" type="search" value="${escapeAttr(state.siteSearch)}" placeholder="网站名称或域名"></label></form>
-          <span id="site-search-count" role="status">${siteCount} 个网站</span>
+          <h2>站点明细 <small id="site-search-count" role="status">${siteCount} 个网站</small></h2>
+          <form id="site-search-form"><label><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 4.5 4.5"/></svg><input id="site-search" type="search" aria-label="搜索网站" value="${escapeAttr(state.siteSearch)}" placeholder="搜索名称或域名"></label></form>
         </div>
         <div class="table-scroll" tabindex="0" role="region" aria-label="网站列表">
           <table class="site-table">
@@ -758,7 +774,7 @@ function renderSitesView() {
             <tbody>${rows}<tr id="site-search-empty" hidden><td colspan="8" class="site-search-empty">没有匹配的网站</td></tr></tbody>
           </table>
         </div>
-        <div class="site-list-foot"><span>数据按各网站时区统计</span><div><span id="site-metrics-status" role="status"></span><button class="text-button" type="button" data-action="retry-site-metrics" hidden>重试</button></div></div>
+        <div class="site-list-foot"><span id="site-metrics-status" role="status"></span><button class="text-button" type="button" data-action="retry-site-metrics" hidden>重试</button></div>
       </section>
     </div>`;
   filterSites();
@@ -817,11 +833,10 @@ function renderOverview(payload) {
   const yesterdayAtNow = overview.yesterday_at_now_end ? card("yesterday_at_now") : {};
   const comparisonTime = formatDateTime(overview.yesterday_at_now_end);
   const series = payload.series || [];
-  const rank = (key, title, dimension, metric, chart) => rankingCard(title, overview[key] || [], dimension, metric, chart, missing[`overview.${key}`]);
+  const rank = (key, title, dimension, metric, chart) => rankingCard(title, overview.rankings?.[key] || overview[key] || [], dimension, metric, chart, missing[`overview.${key}`]);
   return `<div class="report-page">
     ${reportHeader("网站概况", "查看今日流量、趋势变化与主要来源")}
     ${filterBar()}
-    ${overviewQuickLinks()}
     ${summaryStrip(summary, { sortable: true })}
     <p class="report-scope-note">PV、UV、独立 IP 和访问次数口径不同：UV 按匿名访客去重，独立 IP 按网络地址去重，访问次数按 30 分钟会话计算。</p>
     ${periodCountNote(summary.coverage || payload.coverage)}
@@ -844,17 +859,6 @@ function renderOverview(payload) {
   </div>`;
 }
 
-function overviewQuickLinks() {
-  return `<nav class="report-quick-links" aria-label="分析快捷入口">
-    <a class="outline-button" href="${escapeAttr(routeURL("realtime"))}">实时访客</a>
-    <a class="outline-button" href="${escapeAttr(routeURL("trend"))}">流量趋势</a>
-    <a class="outline-button" href="${escapeAttr(routeURL("referrer"))}">来源分析</a>
-    <a class="outline-button" href="${escapeAttr(routeURL("pages"))}">受访页面</a>
-    <a class="outline-button" href="${escapeAttr(routeURL("visitor"))}">新老访客</a>
-    <a class="outline-button" href="${escapeAttr(routeURL("region"))}">地区分布</a>
-  </nav>`;
-}
-
 function renderReportPage(payload, route) {
   if (route.report === "realtime") return renderRealtimePage(payload);
   if (route.report === "visits") return renderVisitsPage(payload);
@@ -874,11 +878,12 @@ function renderReportPage(payload, route) {
       ${route.report === "spider" ? "" : periodCountNote(summary.coverage || payload.coverage, payload.rows)}
       ${reportScopeNote(route, source)}
     <section class="panel report-list-panel">
-        ${missing.rows ? "" : reportVisual(payload, route)}
       ${panelHeading(presentation.panel || route.label, presentation.description || dimension)}
+      ${missing.rows ? "" : reportVisual(payload, route)}
         ${(payload.warnings || []).map((warning) => `<p class="metric-data-note" role="status">${escapeHtml(warning)}</p>`).join("")}
         ${missing.rows ? unavailableNote(missing.rows) : route.report === "visitor" ? visitorTable(payload) : reportTable(rows, route.report)}
-      ${missing.rows ? "" : reportPagination(rows.length, route, payload.total)}
+      ${missing.rows ? "" : route.report === "recent_search" && state.page === 1
+        ? visitsPagination(rows, payload.next_cursor, route.label) : reportPagination(rows.length, route, payload.total)}
     </section>
   </div>`;
 }
@@ -939,7 +944,7 @@ function visitsDetailTable(rows) {
         return `<tr data-realtime-row>
           <td><button class="realtime-detail-toggle" type="button" aria-expanded="${expanded}" aria-controls="${detailID}" data-row-key="${escapeAttr(row.key)}"><span>${expanded ? "收起" : "详情"}</span></button></td>
           <td>${realtimeCellText(formatDateTime(row.ended_at))}</td>
-          <td><span class="visitor-type ${row.visitor_type === "new" ? "new" : "old"}">${row.visitor_type === "new" ? "新访客" : "老访客"}</span></td>
+          <td>${visitorTypeBadge(row.visitor_type)}</td>
           <td>${realtimeCellText(fullURL(row.host))}</td>
           <td>${realtimeCellText(realtimeRegion(row))}</td>
           <td>${realtimeCellText(row.browser)}</td>
@@ -951,11 +956,11 @@ function visitsDetailTable(rows) {
   </div>`;
 }
 
-function visitsPagination(rows, nextCursor) {
+function visitsPagination(rows, nextCursor, label = "访问明细") {
   const hasPrevious = state.visitsCursorHistory.length > 1;
   const hasNext = Boolean(nextCursor);
   if (!state.visitsCursor && !hasNext && rows.length === 0) return "";
-  return `<nav class="pagination visits-pagination" aria-label="访问明细分页">
+  return `<nav class="pagination visits-pagination" aria-label="${escapeAttr(label)}分页">
     <span>当前页 ${number(rows.length)} 条记录</span>
     <button class="outline-button" type="button" data-visits-page="previous"${state.visitsCursor ? "" : " disabled"}>${!hasPrevious && state.visitsCursor ? "返回首页" : "上一页"}</button>
     <button class="outline-button" type="button" data-visits-page="next"${hasNext ? "" : " disabled"}>下一页</button>
@@ -1064,7 +1069,7 @@ function renderRealtimePage(payload) {
   const windowLabel = coverage?.start && coverage?.end ? `${formatDateTime(coverage.start)} 至 ${formatDateTime(coverage.end)}` : `最近 ${realtimeWindow} 分钟`;
   return `<div class="report-page realtime-page">
     <header class="report-heading realtime-heading">
-      <div><span class="page-kicker">实时数据</span><h1>实时访客</h1><p>每 30 秒刷新 · ${escapeHtml(state.site.timezone)}</p></div>
+      <div><h1>实时访客</h1><p>每 30 秒刷新 · ${escapeHtml(state.site.timezone)}</p></div>
       <div class="realtime-head-actions"><span class="realtime-head-time">查询时间 ${payloadTime()}</span>
         <span class="live-badge"><i></i>自动更新中</span>
         <button class="outline-button" type="button" data-action="refresh-realtime">${refreshIcon()}刷新</button>
@@ -1269,7 +1274,7 @@ function realtimeDetailTable(rows, realtimeWindow) {
       return `<tr data-realtime-row>
       <td><button class="realtime-detail-toggle" type="button" aria-expanded="${expanded}" aria-controls="${detailID}" data-row-key="${escapeAttr(row.key)}"><span>${expanded ? "收起" : "查看"}</span></button></td>
       <td>${escapeHtml(formatDateTime(row.ended_at))}</td>
-      <td><span class="visitor-type ${row.visitor_type === "new" ? "new" : "old"}">${row.visitor_type === "new" ? "新访客" : "老访客"}</span></td>
+      <td>${visitorTypeBadge(row.visitor_type)}</td>
       <td>${realtimeCellText(fullURL(row.host))}</td>
       <td>${realtimeCellText(realtimeRegion(row))}</td>
       <td class="ip-cell">${realtimeCellText(row.ip_display)}</td>
@@ -1295,7 +1300,7 @@ function realtimeRegion(row) {
 }
 
 function realtimeDuration(row) {
-  return row.duration > 0 ? durationLabel(row.duration) : "未回传";
+  return Number.isFinite(row.duration) && row.duration >= 0 ? durationLabel(row.duration) : "未回传";
 }
 
 function deviceLabel(value) {
@@ -1330,7 +1335,7 @@ function realtimeDetailRow(row, id, expanded, columnSpan, showIP = false) {
   const fields = [
     ["本次访问开始", formatDateTime(row.started_at)], ["本次最近活动", formatDateTime(row.ended_at)],
     ["访问页数", `${number(row.page_views)} 页`], ["访问时长", realtimeDuration(row)],
-    ["访客类型", row.visitor_type === "new" ? "新访客" : "老访客"],
+    ["访客类型", visitorTypeName(row.visitor_type)],
     ["第一次来访时间", formatFullDateTime(row.first_seen_at) || "-"],
     ["上次浏览时间", formatFullDateTime(row.previous_seen_at) || "-"],
     ["本次为今日第", row.today_visit_number ? `${number(row.today_visit_number)} 次来访` : "-"],
@@ -1383,7 +1388,7 @@ function realtimePagination(total) {
 }
 
 function reportHeader(title, subtitle) {
-  return `<header class="report-heading"><div><span class="page-kicker">数据分析</span><h1>${escapeHtml(title)}</h1><p>${escapeHtml(subtitle)}</p></div><div class="report-meta"><span>${escapeHtml(state.site.name)}</span><span>${escapeHtml(state.site.timezone)}</span><span>查询时间 ${payloadTime()}</span></div></header>`;
+  return `<header class="report-heading"><div><h1>${escapeHtml(title)}</h1><p>${escapeHtml(subtitle)}</p></div><div class="report-meta"><span>${escapeHtml(state.site.name)}</span><span>${escapeHtml(state.site.timezone)}</span><span>查询时间 ${payloadTime()}</span></div></header>`;
 }
 
 function filterBar(showVisitor = true, showDevice = false) {
@@ -1514,7 +1519,7 @@ function sourceRiseTable(rows) {
       const current = Number(row[metric] || 0);
       const previous = Number(row[compareKey] || 0);
       const change = current > previous ? "metric-up" : current < previous ? "metric-down" : "";
-      return `<tr><td class="rank-cell">${index + 1}</td><td class="label-cell" title="${escapeAttr(row.label || row.key || "")}">${escapeHtml(row.label || row.key || "未知")}</td><td>${number(current)}</td><td>${number(previous)}</td><td class="${change}">${comparisonRate(current, previous)}</td><td>${number(row.uv)}</td><td>${number(row.ip)}</td></tr>`;
+      return `<tr><td class="rank-cell">${number(row.rank || (state.page - 1) * REPORT_PAGE_SIZE + index + 1)}</td><td class="label-cell" title="${escapeAttr(row.label || row.key || "")}">${escapeHtml(row.label || row.key || "未知")}</td><td>${number(current)}</td><td>${number(previous)}</td><td class="${change}">${comparisonRate(current, previous)}</td><td>${number(row.uv)}</td><td>${number(row.ip)}</td></tr>`;
     }).join("")}
   </tbody></table></div>`;
 }
@@ -1673,7 +1678,7 @@ function renderTrend(series, metric, showComparison = false) {
     return `<text class="x-label${first || end ? " chart-edge-label" : ""}" x="${x(index)}" y="${height - 10}" text-anchor="${anchor}">${escapeHtml(trendBucketLabel(point.start, point.end))}</text>`;
   }).join("");
   return `<div class="trend-chart chart-hover-root"><div class="trend-chart-head">${tabs}<div class="chart-legend">${legend}</div></div>${summary}
-    <svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" role="img" tabindex="0" aria-label="${escapeAttr(metricLabel(metric))}趋势，聚焦后使用左右方向键查看各时间点数据" data-chart-mode="trend" data-chart-metric="${escapeAttr(metric)}" data-chart-compare="${showComparison ? escapeAttr(state.compare) : ""}" data-chart-points="${escapeAttr(JSON.stringify(hoverPoints))}" data-plot-left="${pad.left}" data-plot-right="${width - pad.right}" data-plot-top="${pad.top}" data-plot-bottom="${baseline}">
+    <svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" role="img" tabindex="0" aria-label="${escapeAttr(metricLabel(metric))}趋势，聚焦后使用左右方向键查看各时间点数据" data-chart-mode="trend" data-chart-compare="${showComparison ? escapeAttr(state.compare) : ""}" data-chart-points="${escapeAttr(JSON.stringify(hoverPoints))}" data-plot-left="${pad.left}" data-plot-right="${width - pad.right}" data-plot-top="${pad.top}" data-plot-bottom="${baseline}">
       <g class="chart-grid">${scale.ticks.map((tick) => `<line x1="${pad.left}" x2="${width - pad.right}" y1="${y(tick)}" y2="${y(tick)}"/>`).join("")}</g>
       <g class="chart-axis">${scale.ticks.map((tick) => `<text x="${pad.left - 8}" y="${y(tick) + 4}" text-anchor="end">${chartNumber(tick)}</text>`).join("")}</g>
       <path class="chart-area" d="${area}"/>
@@ -1735,40 +1740,94 @@ function trendDetailTable(rows, series, showComparison = state.compare !== "") {
   <div class="trend-detail-mobile">${rows.map((row, index) => `<article class="trend-mobile-row"><header><strong>${escapeHtml(rowLabel(row, index))}</strong>${change(row, index, "span")}</header><div><span>独立 IP<b>${number(row.ip)}</b></span><span>访客数（UV）<b>${number(row.uv)}</b></span><span>浏览量（PV）<b>${number(row.pv)}</b></span><span>访问次数<b>${number(row.visits)}</b></span></div></article>`).join("")}</div>`;
 }
 
+function settingsPageShell(isGlobal, body) {
+  const related = isGlobal ? "account" : state.deploymentAdmin ? "settings" : "sites";
+  return `<div class="settings-page settings-console"><header class="page-heading"><h1>${ROUTES[isGlobal ? "settings" : "account"].label}</h1><a href="${escapeAttr(routeURL(related))}">${escapeHtml(ROUTES[related].label)}</a></header>${body}</div>`;
+}
+
 function renderSettingsView() {
-  const route = ROUTES[state.route];
   const isGlobal = state.route === "settings";
-  const body = isGlobal ? globalSettingsPage() : accountSetting();
-  const kicker = isGlobal ? "系统管理" : "个人账号";
-  const subtitle = isGlobal
-    ? "统一管理数据保留、服务连接、运行状态、访问限流和 IP 地址库。"
-    : "管理登录密码，查看最近的账号和网站操作记录。";
-  document.getElementById("content").innerHTML = `<div class="settings-page"><header class="page-heading"><div><span class="page-kicker">${escapeHtml(kicker)}</span><h1>${escapeHtml(route.label)}</h1><p>${escapeHtml(subtitle)}</p></div><a class="outline-button" href="${escapeAttr(routeURL("sites"))}">返回网站列表</a></header>${body}</div>`;
+  document.getElementById("content").innerHTML = settingsPageShell(isGlobal, isGlobal ? globalSettingsPage() : accountSetting());
   if (isGlobal) refreshIPDBStatus(document.getElementById("ipdb-update-panel"), state.ipdbUpdate);
+}
+
+function settingsWorkspace(sections) {
+  return `<div class="settings-workspace" id="settings-workspace">
+    <div class="settings-nav">
+      <div class="settings-tabs" role="tablist" aria-label="设置分区" aria-orientation="vertical">
+        ${sections.map(([key, title], index) => `<button type="button" role="tab" id="settings-tab-${key}" data-settings-tab="${key}" aria-controls="settings-pane-${key}" aria-selected="${index === 0}" tabindex="${index === 0 ? 0 : -1}">${escapeHtml(title)}</button>`).join("")}
+      </div>
+      <select id="settings-section-select" aria-label="设置分区">${sections.map(([key, title]) => `<option value="${key}">${escapeHtml(title)}</option>`).join("")}</select>
+    </div>
+    <div class="settings-panes">${sections.map(([key, , body], index) => `<div id="settings-pane-${key}" role="tabpanel" aria-labelledby="settings-tab-${key}" tabindex="0"${index ? " hidden" : ""}>${body}</div>`).join("")}</div>
+  </div>`;
+}
+
+function selectSettingsSection(key) {
+  const workspace = document.getElementById("settings-workspace");
+  if (!workspace) return;
+  const tabs = Array.from(workspace.querySelectorAll("[data-settings-tab]"));
+  if (!tabs.some(tab => tab.dataset.settingsTab === key)) return;
+  for (const tab of tabs) {
+    const active = tab.dataset.settingsTab === key;
+    tab.setAttribute("aria-selected", String(active));
+    tab.tabIndex = active ? 0 : -1;
+    document.getElementById(tab.getAttribute("aria-controls")).hidden = !active;
+  }
+  document.getElementById("settings-section-select").value = key;
+  // 长分区滚动后切换时，新分区仍从标题开始。
+  if (workspace.getBoundingClientRect().top < (document.querySelector(".product-bar")?.offsetHeight || 0)) {
+    workspace.scrollIntoView({ block: "start" });
+  }
+}
+
+function handleSettingsTabKey(event) {
+  const tab = event.target.closest("[data-settings-tab]");
+  if (!tab || !["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+  const tabs = Array.from(tab.parentElement.querySelectorAll("[data-settings-tab]"));
+  const current = tabs.indexOf(tab);
+  const index = event.key === "Home" ? 0 : event.key === "End" ? tabs.length - 1
+    : (current + (event.key === "ArrowDown" ? 1 : -1) + tabs.length) % tabs.length;
+  event.preventDefault();
+  selectSettingsSection(tabs[index].dataset.settingsTab);
+  tabs[index].focus({ preventScroll: true });
 }
 
 function globalSettingsPage() {
   const settings = state.globalSettings?.retention || {};
   const runtime = state.globalSettings?.runtime || {};
-  const connections = state.runtimeSettings || {};
-  const database = connections.database || {};
-  const redisSettings = connections.redis || {};
-  const adminLogin = state.globalSettings?.admin_login || {};
-  return `<section class="panel settings-panel global-settings-panel retention-panel"><div class="settings-panel-head"><div><h2>数据保存周期</h2><p>统一控制所有网站的数据保留时长。缩短周期会永久清理超期数据，延长周期无法恢复已删除数据。</p></div><span class="settings-scope">全部网站生效</span></div>
-    <form id="global-retention-form" class="retention-form-grid">
-      <label><span>原始访问事件</span><small>页面浏览和离开事件，用于明细与数据重算</small><span class="input-with-unit"><input id="global-retention-raw" type="number" min="1" max="3650" value="${escapeAttr(settings.raw_event_retention_days ?? 90)}" required><b>天</b></span></label>
-      <label><span>访问会话明细</span><small>会话、页面访问和来源信息</small><span class="input-with-unit"><input id="global-retention-detail" type="number" min="1" max="3650" value="${escapeAttr(settings.detail_retention_days ?? 180)}" required><b>天</b></span></label>
-      <label><span>统计汇总数据</span><small>趋势、来源、地区等报表聚合结果；填 0 表示不自动清理</small><span class="input-with-unit"><input id="global-retention-aggregate" type="number" min="0" max="3650" value="${escapeAttr(settings.aggregate_retention_days ?? 0)}" required><b>天</b></span></label>
-      <label><span>IP 去重记录</span><small>用于计算独立 IP 的按日去重数据</small><span class="input-with-unit"><input id="global-retention-ip" type="number" min="1" max="3650" value="${escapeAttr(settings.ip_fact_retention_days ?? 30)}" required><b>天</b></span></label>
-      <label><span>访客首次访问</span><small>用于判断新访客和老访客；填 0 表示不自动清理</small><span class="input-with-unit"><input id="global-retention-visitor" type="number" min="0" max="3650" value="${escapeAttr(settings.visitor_retention_days ?? 0)}" required><b>天</b></span></label>
-      <div class="retention-form-foot"><div class="form-actions"><button class="solid-button" type="submit">保存周期设置</button></div></div>
+  return settingsWorkspace([
+    ["retention", "数据保存周期", retentionPanel(settings)],
+    ["runtime", "系统运行与限额", runtimeStatusPanel(runtime)],
+    ["connections", "服务连接", connectionSettingsPanel(state.runtimeSettings || {}, runtime)],
+    ["ipdb", "IP 库更新", ipdbUpdatePanel(state.ipdbUpdate || {})],
+    ["login", "后台登录入口", adminLoginPanel(state.globalSettings?.admin_login)],
+  ]);
+}
+
+function retentionPanel(settings) {
+  const rows = [
+    ["raw", "原始访问事件", "页面浏览和离开事件，可用于重算。", 1, settings.raw_event_retention_days ?? 90],
+    ["detail", "访问会话明细", "会话、受访页面和来源记录。", 1, settings.detail_retention_days ?? 180],
+    ["aggregate", "统计汇总数据", "趋势、来源和地区等报表汇总。填 0 表示不自动清理。", 0, settings.aggregate_retention_days ?? 0],
+    ["ip", "IP 去重记录", "独立 IP 的每日去重记录和地址明细。", 1, settings.ip_fact_retention_days ?? 30],
+    ["visitor", "访客首次访问", "用于区分新老访客。填 0 表示不自动清理。", 0, settings.visitor_retention_days ?? 0],
+  ];
+  return `<section class="settings-panel"><div class="settings-panel-head"><div><h2>数据保存周期</h2><p>对全部网站生效。缩短周期会永久删除超期数据。</p></div></div>
+    <form id="global-retention-form">
+      ${rows.map(([key, label, note, min, value]) => `<div class="retention-row"><div><label for="global-retention-${key}">${label}</label><small id="retention-note-${key}">${note}</small></div><span class="input-with-unit"><input id="global-retention-${key}" type="number" min="${min}" max="3650" value="${escapeAttr(value)}" aria-describedby="retention-note-${key} retention-unit-${key}" required><span id="retention-unit-${key}">天</span></span></div>`).join("")}
+      <div class="settings-form-foot"><p>最长 3650 天。会话明细不能短于原始事件，非零的汇总周期不能短于会话明细。</p><button class="solid-button" type="submit">保存周期设置</button></div>
     </form>
-    <div class="notice-box"><strong>填写说明</strong><span>统计汇总数据和访客首次访问填 0 表示不自动清理；其他项目填写 1 至 3650 天。访问会话明细不能短于原始访问事件，有限的统计汇总周期不能短于访问会话明细。</span></div>
-    <div class="panel-title"><h2 id="retention-job-title">清理进度</h2><button class="text-icon-button" id="retention-job-refresh" type="button" aria-label="刷新清理进度" title="刷新清理进度" hidden>${refreshIcon()}</button></div>
+    <div class="panel-title"><h3 id="retention-job-title">清理进度</h3><button class="text-icon-button" id="retention-job-refresh" type="button" aria-label="刷新清理进度" title="刷新清理进度" hidden>${refreshIcon()}</button></div>
     <div id="retention-job-details" aria-live="polite"></div>
     <p id="retention-job-message" class="metric-data-note" role="status"></p>
-  </section>
-  <section class="panel settings-panel global-settings-panel connection-settings-panel"><div class="settings-panel-head"><div><h2>连接配置</h2><p>管理 MariaDB、Redis 和 IP 地址库连接。保存前会验证配置，修改后需重启服务生效。</p></div><span id="runtime-restart-status" class="settings-scope" role="status"${connections.restart_required ? "" : " hidden"}>已保存，重启后生效</span></div>
+  </section>`;
+}
+
+function connectionSettingsPanel(connections, runtime) {
+  const database = connections.database || {};
+  const redisSettings = connections.redis || {};
+  return `<section class="settings-panel"><div class="settings-panel-head"><div><h2>服务连接</h2><p>先测试 MariaDB、Redis 和 IP 库配置。保存后需重启程序才会生效。</p></div><span id="runtime-restart-status" class="settings-scope" role="status"${connections.restart_required ? "" : " hidden"}>已保存，重启后生效</span></div>
     <form id="runtime-settings-form" class="runtime-form">
       <fieldset><legend>MariaDB 数据库</legend><div class="runtime-fields db-fields">
         <label><span>主机地址</span><input id="runtime-db-host" value="${escapeAttr(database.host || "")}" required autocomplete="off"></label>
@@ -1787,24 +1846,19 @@ function globalSettingsPage() {
         <label><span>IP 库文件路径</span><input id="runtime-geo-path" value="${escapeAttr(connections.geo_ipdb_path || runtime.geo_ipdb_path || "")}" required autocomplete="off"></label>
       </div></fieldset>
       <div id="runtime-checks" class="runtime-checks" aria-live="polite"></div>
-      <div class="runtime-form-foot"><div class="runtime-security-note"><strong>配置保存位置</strong><span>配置文件：${escapeHtml(runtime.runtime_config_path || "由 GOSTAT_RUNTIME_CONFIG_PATH 指定")}</span></div><div class="form-actions"><button class="outline-button" type="button" data-action="test-runtime-settings">测试连接</button><button class="solid-button" type="submit">测试并保存</button></div></div>
+      <div class="settings-form-foot"><p>配置文件：${escapeHtml(runtime.runtime_config_path || "由 GOSTAT_RUNTIME_CONFIG_PATH 指定")}</p><div class="form-actions"><button class="outline-button" type="button" data-action="test-runtime-settings">测试连接</button><button class="solid-button" type="submit">测试并保存</button></div></div>
     </form>
-  </section>
-  ${adminLoginPanel(adminLogin)}
-  ${ipdbUpdatePanel(state.ipdbUpdate)}
-  <section class="panel settings-panel global-settings-panel"><div class="settings-panel-head"><div><h2>账号与安全</h2><p>修改登录密码，查看最近的账号和网站操作记录。</p></div><a class="outline-button" href="${escapeAttr(routeURL("account"))}">查看账号与安全</a></div></section>
-  ${runtimeStatusPanel(runtime)}
-  `;
+  </section>`;
 }
 
 function adminLoginPanel(adminLogin = {}) {
   const suffix = adminLogin.suffix || "";
   const loginPath = adminLogin.login_path || (suffix ? `/${suffix}` : "/login");
   const loginURL = adminLogin.login_url || `${state.baseURL}${loginPath}`;
-  return `<section class="panel settings-panel global-settings-panel admin-login-panel">
+  return `<section class="settings-panel admin-login-panel">
     <div class="settings-panel-head"><div><h2>后台登录入口</h2><p>修改登录页地址，减少自动化扫描。该设置只改变入口位置，不替代密码、限流和 HTTPS。</p></div><span class="settings-scope">立即生效</span></div>
     <form id="admin-login-form" class="form-stack admin-login-form">
-      <label><span>登录后缀</span><input id="admin-login-suffix" value="${escapeAttr(suffix)}" minlength="4" maxlength="48" pattern="[A-Za-z0-9_-]{4,48}" placeholder="例如 xionger549" autocomplete="off" autocapitalize="none" spellcheck="false"><small>后缀直接作为根路径访问，例如 xionger549 对应 /xionger549；留空恢复 /login。</small></label>
+      <label><span>登录后缀</span><input id="admin-login-suffix" value="${escapeAttr(suffix)}" minlength="4" maxlength="48" pattern="[A-Za-z0-9_\\-]{4,48}" autocomplete="off" autocapitalize="none" spellcheck="false"><small>可用 4 至 48 位字母、数字、下划线或连字符。留空恢复默认登录地址。</small></label>
       <div class="notice-box"><strong>登录地址预览</strong><span><code id="admin-login-url">${escapeHtml(loginURL)}</code></span></div>
       <p class="metric-data-note">启用自定义后缀后，旧 /login 地址会返回 404。请先记录新地址再保存。</p>
       <div class="form-actions"><button class="solid-button" type="submit">保存登录后缀</button></div>
@@ -1825,37 +1879,38 @@ function runtimeStatusPanel(fallback = {}) {
   const queue = status.queue || {};
   const counts = status.counts || {};
   const deadRetentionDays = Number(queue.dead_retention_days || 30);
-  const cards = [
+  const limitRows = [
     ["collect", "网站采集限额", "每个网站的每个来源地址", limits.collect_rate_per_minute, 1000000],
     ["collect_peer", "来源地址总限额", "同一来源地址跨网站累计", limits.collect_peer_rate_per_minute, 10000000],
     ["login", "登录尝试限额", "每个来源地址", limits.login_rate_per_minute, 100000],
     ["query", "报表查询限额", "每个登录账号", limits.query_rate_per_minute, 1000000],
     ["export", "数据导出限额", "每个登录账号", limits.export_rate_per_minute, 100000],
   ];
-  return `<section class="panel settings-panel global-settings-panel runtime-live-panel">
-    <div class="settings-panel-head"><div><h2>系统运行与限额</h2><p>每 10 秒刷新采集队列和限流使用情况。修改限额后立即生效，并持久保存。</p></div><div class="runtime-live-actions"><span id="runtime-live-updated" class="settings-scope" role="status">正在读取</span><button class="text-icon-button" type="button" data-action="refresh-runtime-status" aria-label="刷新运行状态" title="刷新运行状态">${refreshIcon()}</button></div></div>
+  return `<section class="settings-panel runtime-live-panel">
+    <div class="settings-panel-head"><div><h2>系统运行与限额</h2><p>每 10 秒刷新采集队列和限流使用情况。</p></div><div class="runtime-live-actions"><span id="runtime-live-updated" class="settings-scope" role="status">正在读取</span><button class="text-icon-button" type="button" data-action="refresh-runtime-status" aria-label="刷新运行状态" title="刷新运行状态">${refreshIcon()}</button></div></div>
     <div class="runtime-live-strip" aria-label="实时队列和规模">
       <div><span>待处理采集事件</span><strong id="runtime-queue-length">${queue.available ? number(queue.stream_length) : "暂无"}</strong></div>
       <div><span>处理中事件</span><strong id="runtime-queue-pending">${queue.available ? number(queue.pending) : "暂无"}</strong></div>
       <div><span id="runtime-queue-dead-label">近 ${number(deadRetentionDays)} 天失败事件</span><strong id="runtime-queue-dead" class="${Number(queue.dead || 0) > 0 ? "metric-down" : ""}">${queue.available ? number(queue.dead) : "暂无"}</strong></div>
       <div><span>最久等待时长</span><strong id="runtime-queue-age">${queue.available ? runtimeAge(queue.oldest_age_seconds) : "暂无"}</strong></div>
       <div><span>网站数量</span><strong id="runtime-site-count">${counts.error ? "暂无" : number(counts.sites || 0)}</strong></div>
-      <div><span>采集处理进程</span><strong>${number(process.workers || 0)} 个</strong></div>
+      <div><span>采集并发数</span><strong>${number(process.workers || 0)}</strong></div>
     </div>
-    <p class="runtime-queue-help"><b>近 ${number(deadRetentionDays)} 天失败事件</b>指连续处理 5 次仍失败、已转入失败队列的事件。常见原因是离开事件找不到对应页面浏览、数据库暂时不可用或事件格式异常；系统只保留最近 ${number(deadRetentionDays)} 天，过期记录会自动物理清理。</p>
-    <p class="runtime-queue-help runtime-redis-help"><b>Redis 用途</b>Redis 只负责采集队列、重试和失败事件，历史统计保存在 MariaDB。队列为空时仍会保留相关缓存键，数值为 0 属于正常现象。</p>
+    <details class="runtime-queue-help"><summary>队列指标说明</summary><p>连续处理 5 次仍失败的事件会进入失败队列。系统保留最近 ${number(deadRetentionDays)} 天的记录，过期记录会自动物理清理。</p><p>Redis 只负责采集队列、重试和失败事件，历史统计保存在 MariaDB。队列清空后，数值为 0 属于正常现象。</p></details>
     <form id="runtime-limits-form" class="runtime-limit-form">
-      <div class="runtime-limit-grid">${cards.map(([key, title, note, value, max]) => `<label class="runtime-limit-item" data-runtime-limit="${key}">
-        <span class="runtime-limit-title"><b>${escapeHtml(title)}</b><small>${escapeHtml(note)}</small></span>
-        <span class="runtime-limit-value"><b data-runtime-approved>0</b><em>/</em><input id="runtime-limit-${key}" name="${key}" type="number" min="1" max="${max}" value="${escapeAttr(value || 1)}" required aria-label="${escapeAttr(title)}每分钟上限"><i>次</i></span>
-        <span class="runtime-limit-track" aria-hidden="true"><i data-runtime-bar></i></span>
-        <small class="runtime-limit-caption" data-runtime-caption>本分钟通过 0 次，拒绝 0 次；活跃身份 0 个，单身份最高 0 次，剩余 ${number(value)} 次。</small>
-      </label>`).join("")}</div>
-      <div class="runtime-limit-foot"><span>当前数据来自本应用进程；多实例部署时各实例独立计数，建议在入口代理统一设置限流。</span><button class="solid-button" type="submit">保存限流设置</button></div>
+      <h3>每分钟访问限额</h3><p class="metric-data-note">用量显示本分钟单个限流对象的最高通过次数。多实例部署时，各进程独立计数。</p>
+      <div class="runtime-limit-head" aria-hidden="true"><span>限流对象</span><span>最高用量 / 生效上限</span><span>修改上限</span></div>
+      ${limitRows.map(([key, title, note, value, max]) => `<div class="runtime-limit-item" data-runtime-limit="${key}">
+        <div class="runtime-limit-title"><label for="runtime-limit-${key}">${escapeHtml(title)}</label><small>${escapeHtml(note)}</small></div>
+        <div class="runtime-limit-usage"><span class="runtime-limit-value"><span class="runtime-mobile-label">最高用量 / 生效上限</span><span><b data-runtime-peak>—</b> / <span data-runtime-effective>${number(value)}</span> 次</span></span><span class="runtime-limit-track" aria-hidden="true"><i data-runtime-bar></i></span><small data-runtime-caption>正在读取本分钟用量</small></div>
+        <div class="runtime-limit-edit"><span class="runtime-mobile-label" aria-hidden="true">修改上限</span><span class="input-with-unit"><input id="runtime-limit-${key}" name="${key}" type="number" min="1" max="${max}" value="${escapeAttr(value || 1)}" required aria-label="${escapeAttr(title)}每分钟上限"><span aria-hidden="true">次</span></span></div>
+      </div>`).join("")}
+      <div class="settings-form-foot"><p>新限额保存后立即生效。</p><button class="solid-button" type="submit">保存限流设置</button></div>
     </form>
+    <h3 class="runtime-process-title">部署信息</h3>
     <div class="runtime-grid runtime-process-grid">
       <div><span>对外访问地址</span><strong>${escapeHtml(process.base_url || state.baseURL)}</strong></div>
-      <div><span>访客地址来源</span><strong>${process.trust_proxy_headers ? "优先读取转发头，缺失时使用 TCP 对端" : "TCP 对端"}</strong></div>
+      <div><span>限流使用的来源地址</span><strong>${process.trust_proxy_headers ? "受信代理转发或 TCP 对端" : "TCP 对端地址"}</strong></div>
       <div><span>安全 Cookie</span><strong id="runtime-secure-cookie">${process.secure_cookies ? "已启用" : "未启用"}</strong></div>
       <div><span>监控指标</span><strong id="runtime-metrics">${process.metrics_enabled ? "已启用" : "未开启"}</strong></div>
       <div><span>IP 地址库</span><strong id="runtime-geo-ready">${process.geo_ready ? "已加载" : "未加载"}</strong></div>
@@ -1866,7 +1921,7 @@ function runtimeStatusPanel(fallback = {}) {
 
 function runtimeAge(seconds) {
   const value = Number(seconds || 0);
-  if (value <= 0) return "刚刚";
+  if (value <= 0) return "0 秒";
   if (value < 60) return `${value.toFixed(value < 10 ? 1 : 0)} 秒`;
   if (value < 3600) return `${(value / 60).toFixed(1)} 分钟`;
   return `${(value / 3600).toFixed(1)} 小时`;
@@ -1874,7 +1929,7 @@ function runtimeAge(seconds) {
 
 function ipdbUpdatePanel(status) {
   const intervals = [[0, "不自动更新"], [24, "每天检查一次"], [72, "每 3 天检查一次"], [168, "每 7 天检查一次"]];
-  return `<section class="panel settings-panel global-settings-panel ipdb-settings-panel" id="ipdb-update-panel">
+  return `<section class="settings-panel ipdb-settings-panel" id="ipdb-update-panel">
     <div class="settings-panel-head"><div><h2>IP 库更新</h2><p>从 QQWry 检查标准版 IP 库更新。下载并通过校验后会自动生效，无需重启服务。</p></div><button class="outline-button" type="button" data-action="update-ipdb"${status.running ? " disabled" : ""}>${status.running ? "正在检查更新" : "检查更新"}</button></div>
     <div id="ipdb-update-status" aria-live="polite">${ipdbStatusDetails(status)}</div>
     <form id="ipdb-schedule-form" class="form-stack ipdb-schedule-form"><label>自动更新<select id="ipdb-interval">${intervals.map(([value, label]) => `<option value="${value}"${value === status.interval_hours ? " selected" : ""}>${label}</option>`).join("")}</select></label><button class="solid-button" type="submit">保存自动更新设置</button></form>
@@ -1899,9 +1954,11 @@ function runtimePasswordField(service) {
 }
 
 function accountSetting() {
-  return `<section class="panel settings-panel"><div class="settings-panel-head"><div><h2>账号信息</h2><p>当前登录账号及其可管理的网站。</p></div></div><div class="key-value-list"><div><span>用户名</span><strong>${escapeHtml(state.account?.username || "gostat")}</strong></div><div><span>显示名称</span><strong>${escapeHtml(state.account?.name || "管理员")}</strong></div><div><span>可管理网站</span><strong>${number(state.sites.length)}</strong></div></div></section>
-    <section class="panel settings-panel"><div class="settings-panel-head"><div><h2>修改登录密码</h2><p>新密码需为 8 至 72 字节（UTF-8）。修改成功后当前登录会失效，需要使用新密码重新登录。</p></div></div><form id="account-password-form" class="form-stack"><label>当前密码<input id="password-current" type="password" autocomplete="current-password" required></label><label>新密码<input id="password-new" type="password" autocomplete="new-password" required></label><label>确认新密码<input id="password-confirm" type="password" autocomplete="new-password" required></label><div class="form-actions"><button class="solid-button" type="submit">修改密码</button></div></form></section>
-    <section class="panel settings-panel"><div class="settings-panel-head"><div><h2>操作记录</h2><p>最近 100 条账号和网站操作。</p></div></div><div class="audit-list" id="account-audit"><span class="muted">正在读取操作记录</span></div></section>`;
+  return settingsWorkspace([
+    ["profile", "账号信息", `<section class="settings-panel"><h2>账号信息</h2><dl class="key-value-list"><div><dt>用户名</dt><dd>${escapeHtml(state.account?.username || "—")}</dd></div><div><dt>显示名称</dt><dd>${escapeHtml(state.account?.name || "—")}</dd></div><div><dt>可管理网站</dt><dd>${number(state.sites.length)}</dd></div></dl></section>`],
+    ["password", "修改登录密码", `<section class="settings-panel"><div class="settings-panel-head"><div><h2>修改登录密码</h2><p>新密码需为 8 至 72 字节（UTF-8）。保存后当前登录会失效，请使用新密码重新登录。</p></div></div><form id="account-password-form" class="form-stack"><label>当前密码<input id="password-current" type="password" autocomplete="current-password" required></label><label>新密码<input id="password-new" type="password" autocomplete="new-password" required></label><label>确认新密码<input id="password-confirm" type="password" autocomplete="new-password" required></label><div class="form-actions"><button class="solid-button" type="submit">修改密码</button></div></form></section>`],
+    ["audit", "操作记录", `<section class="settings-panel"><div class="settings-panel-head"><div><h2>操作记录</h2><p>最近 100 条账号和网站操作。</p></div></div><div class="audit-list" id="account-audit"><span class="muted">正在读取操作记录</span></div></section>`],
+  ]);
 }
 
 const AUDIT_ACTION_LABELS = {
@@ -1914,7 +1971,7 @@ const AUDIT_ACTION_LABELS = {
   "site.data.clear.request": "清空网站统计数据",
   "site.delete": "删除网站",
   "site.delete.complete": "完成删除网站",
-  "site.key.rotate": "轮换网站统计密钥",
+  "site.key.rotate": "重置网站统计密钥",
   "site.retention.update": "更新网站数据保存周期",
   "site.update": "修改网站设置",
   "user.password.change": "修改登录密码",
@@ -1992,6 +2049,7 @@ function renderPageState(kind, title, message, action, callback) {
 function renderSignedOutState(title, message) {
   state.initialized = false;
   state.settingsSuspended = true;
+  document.querySelectorAll("dialog[open]").forEach((dialog) => dialog.close());
   state.reportRequest?.abort();
   stopRealtime();
   stopRuntimeStatusPolling();
@@ -2253,6 +2311,8 @@ function hideChartTooltip(root) {
 }
 
 function handleWorkspaceClick(event) {
+  const settingsTab = event.target.closest("[data-settings-tab]");
+  if (settingsTab) return selectSettingsSection(settingsTab.dataset.settingsTab);
   if (event.target.closest("#retention-job-refresh")) return refreshRetentionJob();
   if (event.target.closest('[data-action="refresh-runtime-status"]')) return refreshRuntimeStatus(true);
   const updateIPDB = event.target.closest('[data-action="update-ipdb"]');
@@ -2303,7 +2363,7 @@ function handleWorkspaceClick(event) {
     route({ hydrate: false });
     return;
   }
-  const chartMetric = event.target.closest("[data-chart-metric]");
+  const chartMetric = event.target.closest("button[data-chart-metric]");
   if (chartMetric) {
     state.metric = chartMetric.dataset.chartMetric || "ip";
     syncReportURL();
@@ -2312,7 +2372,7 @@ function handleWorkspaceClick(event) {
       const status = document.querySelector(".report-refresh-status");
       renderReport(state.payload || {});
       document.querySelector(".report-refresh-status").replaceWith(status);
-      document.querySelector(`[data-chart-metric="${state.metric}"]`)?.focus({ preventScroll: true });
+      document.querySelector(`button[data-chart-metric="${state.metric}"]`)?.focus({ preventScroll: true });
     }
     return;
   }
@@ -2367,7 +2427,7 @@ function handleWorkspaceClick(event) {
     if (action.dataset.action === "open-report") openReport(Number(action.dataset.siteId));
     if (action.dataset.action === "open-code") openTrackingCode(Number(action.dataset.siteId));
     if (action.dataset.action === "open-config") openSiteConfig(Number(action.dataset.siteId));
-    if (action.dataset.action === "delete-site") deleteSiteFromList(Number(action.dataset.siteId), action);
+    if (action.dataset.action === "delete-site") openSiteAction("delete", action.dataset.siteId);
     if (action.dataset.action === "retry-site-metrics") loadSiteMetrics();
     if (action.dataset.action === "download-report") downloadReport(action);
     return;
@@ -2382,6 +2442,7 @@ function handleWorkspaceClick(event) {
     state.visitor = visitor.dataset.visitor;
     if (state.route === "trend") state.granularity = "";
     state.page = 1;
+    if (usesReportCursor(state.route)) resetVisitsPagination();
     route({ hydrate: false });
     return;
   }
@@ -2414,7 +2475,7 @@ async function loadGlobalSettings() {
   const requestID = state.requestID;
   const content = document.getElementById("content");
   if (state.route === "settings" && content) {
-    content.innerHTML = `<div class="settings-page"><header class="page-heading"><div><span class="page-kicker">系统管理</span><h1>全局设置</h1><p>正在读取全局配置，请稍候。</p></div><a class="outline-button" href="${escapeAttr(routeURL("sites"))}">返回网站列表</a></header><div class="page-loader"><span class="loader-ring"></span><span>正在加载设置</span></div></div>`;
+    content.innerHTML = settingsPageShell(true, '<div class="page-loader"><span class="loader-ring"></span><span>正在加载设置</span></div>');
   }
   try {
     const [settings, runtime, ipdb, runtimeStatus] = await Promise.all([
@@ -2443,13 +2504,15 @@ async function loadGlobalSettings() {
 
 async function refreshRuntimeStatus(manual = false) {
   if (state.settingsSuspended || state.route !== "settings") return;
+  const requestID = state.requestID;
   const button = document.querySelector('[data-action="refresh-runtime-status"]');
   if (button?.disabled) return;
   if (button) button.disabled = true;
   try {
     const status = await api("/api/admin/runtime-status");
-    if (state.route === "settings") updateRuntimeStatusPanel(status);
+    if (!state.settingsSuspended && state.requestID === requestID) updateRuntimeStatusPanel(status);
   } catch (error) {
+    if (state.settingsSuspended || state.requestID !== requestID) return;
     if (manual) toast(error.message, true);
     const updated = document.getElementById("runtime-live-updated");
     if (updated) updated.textContent = "刷新失败，显示上次数据";
@@ -2481,25 +2544,23 @@ function updateRuntimeStatusPanel(status) {
   setText("runtime-geo-ready", process.geo_ready ? "已加载" : "未加载");
   const dead = document.getElementById("runtime-queue-dead");
   dead?.classList.toggle("metric-down", Number(queue.dead || 0) > 0);
-  const form = document.getElementById("runtime-limits-form");
-  const dirty = form?.dataset.dirty === "true";
   for (const [key, limit] of Object.entries(status.limits || {})) {
     const shortKey = key.replace(/_rate_per_minute$/, "");
-    const usage = status.usage?.[shortKey] || {};
+    const usage = status.usage?.[shortKey];
     const input = document.getElementById(`runtime-limit-${shortKey}`);
-    if (input && !dirty && document.activeElement !== input) input.value = String(limit);
-    const limitValue = Number(input?.value || limit || 0);
+    if (input && input.defaultValue !== String(limit)) {
+      // 每个输入独立保留草稿；其余字段随当前生效的限额更新。
+      if (input.value === input.defaultValue) input.value = String(limit);
+      input.defaultValue = String(limit);
+    }
     const item = document.querySelector?.(`[data-runtime-limit="${shortKey}"]`);
     if (!item) continue;
-    const approved = Number(usage.approved || 0);
-    const rejected = Number(usage.rejected || 0);
-    const peak = Number(usage.peak_key_requests || 0);
-    const remaining = Math.max(0, limitValue - peak);
-    item.querySelector("[data-runtime-approved]").textContent = number(peak);
-    const bar = item.querySelector("[data-runtime-bar]");
-    if (bar) bar.style.width = `${Math.min(100, limitValue > 0 ? peak / limitValue * 100 : 0).toFixed(1)}%`;
-    item.querySelector("[data-runtime-caption]").textContent =
-      `本分钟通过 ${number(approved)} 次，拒绝 ${number(rejected)} 次；${number(usage.active_keys)} 个活跃身份，单身份最高 ${number(peak)} 次，剩余 ${number(remaining)} 次。`;
+    item.querySelector("[data-runtime-effective]").textContent = number(limit);
+    item.querySelector("[data-runtime-peak]").textContent = usage ? number(usage.peak_key_requests) : "—";
+    item.querySelector("[data-runtime-bar]").style.width = `${(100 * (usage?.utilization || 0)).toFixed(1)}%`;
+    item.querySelector("[data-runtime-caption]").textContent = usage
+      ? `通过 ${number(usage.approved)} 次，拒绝 ${number(usage.rejected)} 次。活跃对象 ${number(usage.active_keys)} 个，峰值对象剩余 ${number(usage.remaining)} 次。`
+      : "暂无本分钟用量数据";
   }
   const updated = document.getElementById("runtime-live-updated");
   if (updated && status.updated_at) {
@@ -2589,7 +2650,6 @@ async function saveRuntimeLimits(form) {
   button.textContent = "正在保存";
   try {
     await api("/api/admin/runtime-limits", { method: "PUT", body: JSON.stringify(payload) });
-    form.dataset.dirty = "false";
     toast("访问限流设置已保存并立即生效");
     await refreshRuntimeStatus();
   } catch (error) {
@@ -2757,29 +2817,6 @@ function renderRuntimeChecks(checks) {
   node.innerHTML = checks.map((check) => `<span class="${check.ok ? "ok" : "fail"}"><i></i>${escapeHtml(check.message)}</span>`).join("");
 }
 
-async function deleteSiteFromList(id, button) {
-  const site = state.sites.find((item) => Number(item.id) === id);
-  if (!site || button?.disabled || !window.confirm(`确定删除“${site.name}”吗？网站配置、统计密钥和全部统计数据将永久删除，无法恢复。`)) return;
-  if (button) button.disabled = true;
-  try {
-    await api(`/api/admin/sites/${site.id}`, { method: "DELETE" });
-    state.sites = state.sites.filter((item) => Number(item.id) !== Number(site.id));
-    if (Number(state.site?.id) === Number(site.id)) {
-      state.site = null;
-      if (state.sites.length) selectSite(Number(state.sites[0].id));
-      else rememberSiteSelection();
-    }
-    if (!button) closeDialog("site-config-dialog");
-    toast("网站已删除");
-    if (state.route === "sites") route({ hydrate: false });
-  } catch (error) {
-    if (!button) throw error;
-    toast(error.message, true);
-  } finally {
-    if (button) button.disabled = false;
-  }
-}
-
 function handleWorkspaceSubmit(event) {
   if (event.target.id === "visits-filter-form") {
     event.preventDefault();
@@ -2812,7 +2849,7 @@ function handleWorkspaceSubmit(event) {
     state.range = { start, end };
     state.preset = "custom";
     state.page = 1;
-    if (state.route === "visits") resetVisitsPagination();
+    if (usesReportCursor(state.route)) resetVisitsPagination();
     route({ hydrate: false });
     return;
   }
@@ -2934,7 +2971,7 @@ function openReport(id) {
   navigate("overview");
 }
 
-function openTrackingCode(id) {
+function openTrackingCode(id, notice = "") {
   const site = state.sites.find((item) => Number(item.id) === id);
   if (!site) return;
   state.trackingSite = site;
@@ -2943,7 +2980,7 @@ function openTrackingCode(id) {
   try { scriptURL = new URL("/assets/tracker.js", endpoint); } catch (_) { scriptURL = new URL("/assets/tracker.js", window.location.origin); }
   document.getElementById("tracking-code").textContent = `<script async src="${escapeAttr(scriptURL.href)}"\n  data-site-key="${escapeAttr(site.public_key)}"></script>`;
   document.getElementById("code-dialog-site").textContent = site.name;
-  document.getElementById("code-copy-status").textContent = "";
+  document.getElementById("code-copy-status").textContent = notice;
   openDialog("code-dialog");
 }
 
@@ -2968,8 +3005,6 @@ function openDialog(id) {
   const errorNode = dialog.querySelector(".form-error");
   if (errorNode) errorNode.textContent = "";
   dialog.showModal();
-  if (id === "add-site-dialog") document.getElementById("new-site-name").focus();
-  else dialog.querySelector(".modal-close")?.focus();
 }
 
 function closeDialog(id) {
@@ -3020,19 +3055,65 @@ async function saveSite(event) {
   });
 }
 
-async function rotateSiteKey() {
-  if (!window.confirm("轮换后旧统计代码会立即失效，确定继续吗？")) return;
-  const id = state.configSiteID;
-  await siteDialogRequest("site-config-dialog", async () => {
-    const payload = await api(`/api/admin/sites/${id}/rotate-key`, { method: "POST" });
-    replaceSite(payload);
-    closeDialog("site-config-dialog");
-    toast("统计密钥已轮换");
-  });
+const SITE_ACTIONS = {
+  reset: {
+    title: "重置密钥", confirm: "确认重置", pending: "正在重置…", submit: resetSiteKey,
+    description: "旧统计代码将立即失效，历史数据会保留。请用新代码替换网站上的统计代码，以继续采集访问数据。",
+  },
+  delete: {
+    title: "删除网站", confirm: "永久删除", pending: "正在删除…", submit: deleteSite,
+    description: "网站配置和统计密钥会立即删除，全部统计数据将在后台永久清除。此操作无法撤销。",
+  },
+};
+
+function openSiteAction(operation, siteID) {
+  const site = state.sites.find((item) => Number(item.id) === Number(siteID));
+  const dialog = document.getElementById("site-action-dialog");
+  if (!site || dialog.open) return;
+  const action = SITE_ACTIONS[operation];
+  dialog.dataset.operation = operation;
+  dialog.dataset.siteId = String(site.id);
+  document.getElementById("site-action-title").textContent = action.title;
+  document.getElementById("site-action-name").textContent = site.name;
+  document.getElementById("site-action-domain").textContent = site.domain;
+  document.getElementById("site-action-description").textContent = action.description;
+  document.getElementById("confirm-site-action").textContent = action.confirm;
+  openDialog(dialog.id);
 }
 
-async function deleteSite() {
-  await siteDialogRequest("site-config-dialog", () => deleteSiteFromList(Number(state.configSiteID)));
+function submitSiteAction(event) {
+  event.preventDefault();
+  const dialog = event.currentTarget.closest("dialog");
+  if (!dialog.open) return;
+  const action = SITE_ACTIONS[dialog.dataset.operation];
+  const id = Number(dialog.dataset.siteId);
+  return siteDialogRequest(dialog.id, () => action.submit(id), action.pending);
+}
+
+async function resetSiteKey(id) {
+  const site = await api(`/api/admin/sites/${id}/rotate-key`, { method: "POST" });
+  if (Number(site.id) !== id || !site.public_key) throw new Error("无法读取新密钥，请刷新网站列表并重新获取统计代码");
+  replaceSite(site);
+  closeDialog("site-action-dialog");
+  openTrackingCode(id, "密钥已重置，请将新代码替换到网站上。");
+}
+
+async function deleteSite(id) {
+  await api(`/api/admin/sites/${id}`, { method: "DELETE" });
+  state.sites = state.sites.filter((site) => Number(site.id) !== id);
+  if (Number(state.site?.id) === id) {
+    state.site = null;
+    if (state.sites.length) selectSite(Number(state.sites[0].id));
+    else rememberSiteSelection();
+  }
+  closeDialog("site-action-dialog");
+  closeDialog("site-config-dialog");
+  toast("网站已删除");
+  if (state.route === "sites") {
+    await route({ hydrate: false });
+    const next = document.getElementById("site-search") || document.querySelector('#content [data-action="open-add-site"]');
+    next?.focus({ preventScroll: true });
+  }
 }
 
 function syncClearDataButton(site) {
@@ -3087,6 +3168,7 @@ async function submitClearSiteData(event) {
       body: JSON.stringify({ confirmation }),
     });
     site.clearing_at = job.created_at || new Date().toISOString();
+    if (state.route === "sites") loadSiteMetrics(site.id);
     syncClearDataButton(site);
     document.getElementById("clear-data-progress").hidden = false;
     renderClearDataJob(job);
@@ -3148,7 +3230,7 @@ function completeSiteDataClear() {
   dialog.removeAttribute("aria-busy");
   closeDialog("clear-site-data-dialog");
   toast("站点统计数据已清空");
-  if (state.route === "sites") loadSiteMetrics();
+  if (state.route === "sites") loadSiteMetrics(state.clearDataSiteID);
   else loadReport();
 }
 
@@ -3162,13 +3244,16 @@ function failSiteDataClear() {
   button.textContent = "重新清空";
 }
 
-async function siteDialogRequest(id, request) {
+async function siteDialogRequest(id, request, pendingLabel = "正在保存…") {
   const dialog = document.getElementById(id);
   if (dialog.getAttribute("aria-busy") === "true") return;
   const controls = dialog.querySelectorAll("button, input, select");
+  const submit = dialog.querySelector('button[type="submit"]');
+  const label = submit.textContent;
   const errorNode = dialog.querySelector(".form-error");
   errorNode.textContent = "";
   dialog.setAttribute("aria-busy", "true");
+  submit.textContent = pendingLabel;
   controls.forEach((control) => { control.disabled = true; });
   try {
     await request();
@@ -3176,7 +3261,9 @@ async function siteDialogRequest(id, request) {
     if (!error.auth) errorNode.textContent = error.message;
   } finally {
     dialog.removeAttribute("aria-busy");
+    submit.textContent = label;
     controls.forEach((control) => { control.disabled = false; });
+    if (dialog.open) submit.focus();
   }
 }
 
@@ -3221,47 +3308,64 @@ function downloadFile(file, filename) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-async function loadSiteMetrics() {
+function writeSiteMetricRow(row, entry) {
+  const today = entry?.today;
+  for (const cell of row.querySelectorAll("[data-metric]")) {
+    const key = cell.dataset.metric;
+    cell.textContent = number(key.startsWith("yesterday_") ? entry?.yesterday?.[key.slice(10)] : today?.[key]);
+  }
+  if (SITE_TOTAL_METRICS.every(key => Number.isFinite(today?.[key]))) siteDailyMetrics.set(row, today);
+  else siteDailyMetrics.delete(row);
+}
+
+async function loadSiteMetrics(invalidateSiteID) {
   const status = document.getElementById("site-metrics-status");
   const retry = document.querySelector('[data-action="retry-site-metrics"]');
-  if (!status || retry.disabled) return;
-  const pending = [...document.querySelectorAll("[data-site-row]:not([data-metrics-loaded])")];
+  if (!status || !retry || (retry.disabled && invalidateSiteID == null)) return;
+  const rows = [...document.querySelectorAll("[data-site-row]")];
+  if (invalidateSiteID != null) {
+    const row = rows.find(row => row.dataset.siteRow === String(invalidateSiteID));
+    if (row) writeSiteMetricRow(row, null);
+    updateSiteTotals({});
+  }
+  const pending = rows.filter(row => !siteDailyMetrics.has(row));
+  const request = ++siteMetricsRequest;
+  let next = 0, signedOut = false;
+  const active = () => status.isConnected && request === siteMetricsRequest && !signedOut;
   retry.disabled = true;
   retry.hidden = true;
   status.textContent = "正在加载今日流量";
-  let failed = 0;
-  const totals = { pv: 0, uv: 0, ip: 0, visits: 0 };
   const read = async () => {
-    while (status.isConnected && pending.length) {
-      const row = pending.shift();
-      const site = state.sites.find(({ id }) => String(id) === row.dataset.siteRow);
-      if (!site) continue;
+    while (active() && next < pending.length) {
+      const batch = pending.slice(next, next + SITE_METRICS_BATCH_SIZE);
+      next += batch.length;
       try {
-        const today = siteLocalDate(site.timezone);
-        const query = new URLSearchParams({ site_id: String(site.id), start: today, end: today, compare: "none" });
-        const payload = await api(`/api/admin/v2/overview?${query}`);
-        const metrics = { ...payload.overview?.today };
-        const yesterday = payload.overview?.yesterday || {};
-        for (const metric of ["pv", "uv", "ip"]) metrics[`yesterday_${metric}`] = yesterday[metric];
-        for (const cell of row.querySelectorAll("[data-metric]")) cell.textContent = number(metrics[cell.dataset.metric]);
-        for (const metric of ["pv", "uv", "ip", "visits"]) totals[metric] += Number(metrics[metric] || 0);
-        updateSiteTotals(totals);
-        row.setAttribute("data-metrics-loaded", "");
+        const query = new URLSearchParams({ site_ids: batch.map(row => row.dataset.siteRow).join(",") });
+        const payload = await api(`/api/admin/v2/site-metrics?${query}`);
+        if (!active()) return;
+        const entries = new Map(payload.sites.map(entry => [String(entry.site_id), entry]));
+        for (const row of batch) writeSiteMetricRow(row, entries.get(row.dataset.siteRow));
       } catch (error) {
-        if (error.auth) return;
-        failed++;
+        if (error.auth) signedOut = true;
       }
     }
   };
-  await Promise.all(Array.from({ length: Math.min(pending.length, SITE_METRICS_CONCURRENCY) }, read));
-  if (!status.isConnected) return;
-  status.textContent = failed ? `${number(failed)} 个网站的流量读取失败` : "";
+  const batches = Math.ceil(pending.length / SITE_METRICS_BATCH_SIZE);
+  await Promise.all(Array.from({ length: Math.min(batches, SITE_METRICS_CONCURRENCY) }, read));
+  if (!active()) return;
+  const failed = rows.reduce((count, row) => count + Number(!siteDailyMetrics.has(row)), 0);
+  const totals = {};
+  if (!failed) {
+    for (const key of SITE_TOTAL_METRICS) totals[key] = rows.reduce((sum, row) => sum + siteDailyMetrics.get(row)[key], 0);
+  }
+  updateSiteTotals(totals);
+  status.textContent = failed ? `${number(failed)} 个网站的今日数据未能读取，暂不显示全部网站汇总。` : "";
   retry.hidden = !failed;
   retry.disabled = false;
 }
 
 function updateSiteTotals(totals) {
-  for (const metric of ["pv", "uv", "ip", "visits"]) {
+  for (const metric of SITE_TOTAL_METRICS) {
     const target = document.getElementById(`site-total-${metric}`);
     if (target) target.textContent = number(totals[metric]);
   }
@@ -3392,6 +3496,17 @@ function metricLabel(key) {
 
 function visitorLabel() {
   return { all: "全部访客", new: "新访客", old: "老访客" }[state.visitor];
+}
+
+function visitorTypeName(type) {
+  if (type === "new") return "新访客";
+  if (type === "old") return "老访客";
+  return "未知";
+}
+
+function visitorTypeBadge(type) {
+  const style = type === "new" || type === "old" ? " " + type : "";
+  return `<span class="visitor-type${style}">${visitorTypeName(type)}</span>`;
 }
 
 function rangeLabel() {

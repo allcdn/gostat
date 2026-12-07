@@ -163,28 +163,12 @@ func (s *Store) jointRows(ctx context.Context, r resolvedFilter, filters []dimen
 	if err := s.requireDetail(ctx, r, r.StartAt, r.EndAt); err != nil {
 		return nil, err
 	}
-	where, args, err := detailWhere(r.SiteID, r.StartAt, r.EndAt, filters)
+	query, args, err := jointDimensionQuery(r, filters, dimensions)
 	if err != nil {
 		return nil, err
 	}
-	var names, keys []string
-	var dims []any
-	for _, dim := range dimensions {
-		key, err := detailDimension(dim)
-		if err != nil {
-			return nil, err
-		}
-		names = append(names, "SELECT ? AS dimension")
-		keys = append(keys, "WHEN '"+dim+"' THEN "+key)
-		dims = append(dims, dim)
-	}
-	query := `SELECT dimension,dimension_key,COALESCE(MAX(NULLIF(title,'')),dimension_key) label,
-		COUNT(*) pv,COUNT(DISTINCT visitor_key) uv,COUNT(DISTINCT NULLIF(ip_hash,'')) ip,COUNT(IF(entry_hit,1,NULL)) visits
-		FROM (SELECT dimension,BINARY CASE dimension ` + strings.Join(keys, " ") + ` END AS dimension_key,
-		IF(dimension='page',p.title,'') title,p.visitor_key,p.ip_hash,(` + detailEntry + `) entry_hit` +
-		detailJoins + " CROSS JOIN (" + strings.Join(names, " UNION ALL ") + ") dims" + where + `) hits
-		WHERE dimension_key<>'' GROUP BY dimension,dimension_key ORDER BY ` + order + " LIMIT ? OFFSET ?"
-	rows, err := s.reader().QueryContext(ctx, query, append(append(dims, args...), limit, offset)...)
+	query += " ORDER BY " + order + " LIMIT ? OFFSET ?"
+	rows, err := s.reader().QueryContext(ctx, query, append(args, limit, offset)...)
 	if err != nil {
 		return nil, fmt.Errorf("query joint dimension: %w", err)
 	}
@@ -198,4 +182,29 @@ func (s *Store) jointRows(ctx context.Context, r resolvedFilter, filters []dimen
 		out = append(out, row)
 	}
 	return out, rows.Err()
+}
+
+func jointDimensionQuery(r resolvedFilter, filters []dimensionFilter, dimensions []string) (string, []any, error) {
+	where, args, err := detailWhere(r.SiteID, r.StartAt, r.EndAt, filters)
+	if err != nil {
+		return "", nil, err
+	}
+	var names, keys []string
+	var dims []any
+	for _, dim := range dimensions {
+		key, err := detailDimension(dim)
+		if err != nil {
+			return "", nil, err
+		}
+		names = append(names, "SELECT ? AS dimension")
+		keys = append(keys, "WHEN '"+dim+"' THEN "+key)
+		dims = append(dims, dim)
+	}
+	query := `SELECT dimension,dimension_key,COALESCE(MAX(NULLIF(title,'')),dimension_key) label,
+		COUNT(*) pv,COUNT(DISTINCT visitor_key) uv,COUNT(DISTINCT NULLIF(ip_hash,'')) ip,COUNT(IF(entry_hit,1,NULL)) visits
+		FROM (SELECT dimension,BINARY CASE dimension ` + strings.Join(keys, " ") + ` END AS dimension_key,
+		IF(dimension='page',p.title,'') title,p.visitor_key,p.ip_hash,(` + detailEntry + `) entry_hit` +
+		detailJoins + " CROSS JOIN (" + strings.Join(names, " UNION ALL ") + ") dims" + where + `) hits
+		WHERE dimension_key<>'' GROUP BY dimension,dimension_key`
+	return query, append(dims, args...), nil
 }

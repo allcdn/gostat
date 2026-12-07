@@ -31,7 +31,8 @@
   var cookieSuffix = siteKey.slice(0, 12);
   var visitorCookie = "gostat_v_" + cookieSuffix;
   var storageKey = "gostat:visitor:" + siteKey;
-  var visitorId = storageGet("local", storageKey) || readCookie(visitorCookie);
+  var visitorId = storageGet("local", storageKey);
+  if (!validClientID(visitorId)) visitorId = readCookie(visitorCookie);
   if (!validClientID(visitorId)) {
     visitorId = randomID();
   }
@@ -43,14 +44,22 @@
   var sessionId, pageViewId, startedAt, pageReferrer;
   var sentLeave = true;
 
+  function sessionTime(id, timestamp, now) {
+    var at = Number(timestamp);
+    return validClientID(id) && at > 0 && at <= now && now - at <= 30 * 60 * 1000 ? at : 0;
+  }
+
   function startPageView(referrer) {
     if (optedOut()) return;
     var now = Date.now();
-    sessionId = storageGet("session", sessionKey) || readCookie(sessionCookie);
-    var sessionAt = Number(storageGet("session", sessionKey + ":at") || readCookie(sessionAtCookie) || 0);
-    if (!validClientID(sessionId) || !Number.isFinite(sessionAt) || sessionAt <= 0 || now - sessionAt > 30 * 60 * 1000) {
-      sessionId = randomID();
-    }
+    var tabId = storageGet("session", sessionKey);
+    var sharedId = readCookie(sessionCookie);
+    var tabAt = sessionTime(tabId, storageGet("session", sessionKey + ":at"), now);
+    var sharedAt = sessionTime(sharedId, readCookie(sessionAtCookie), now);
+    // 多个标签页共用 Cookie，但各自保留会话存储，以最近一次有效活动为准。
+    if (sharedAt && sharedAt >= tabAt) sessionId = sharedId;
+    else if (tabAt) sessionId = tabId;
+    else sessionId = randomID();
     storageSet("session", sessionKey, sessionId);
     storageSet("session", sessionKey + ":at", String(now));
     writeCookie(sessionCookie, sessionId, 30 * 60);

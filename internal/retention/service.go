@@ -11,8 +11,7 @@ import (
 )
 
 type Service struct {
-	DB    *sql.DB
-	Store *mariadb.Store
+	DB *sql.DB
 }
 
 type siteFailure struct {
