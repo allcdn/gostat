@@ -4,11 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
-  <meta name="theme-color" content="#182224">
+  <meta name="theme-color" content="#142128">
   <title>网站统计</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23d85b3f'/%3E%3Cpath d='M8 23V15M16 23V9M24 23V13' stroke='white' stroke-width='3' stroke-linecap='round'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/assets/app.css?v=20261202.4">
-  <script defer src="/assets/app.js?v=20261203.1"></script>
+  <link rel="stylesheet" href="/assets/app.css?v=20261207.5">
+  <script defer src="/assets/app.js?v=20261207.8"></script>
 </head>
 <body class="analytics-page">
   <a class="skip-link" href="#content">跳到主要内容</a>
@@ -93,9 +93,34 @@
         <div class="form-actions"><button class="solid-button" type="submit">保存设置</button></div>
       </form>
       <div class="danger-zone">
-        <div><h3>统计密钥与网站生命周期</h3><p>轮换密钥后旧统计代码立即失效；删除网站会停止采集并进入后台清理。</p></div>
-        <div class="danger-actions"><button class="outline-button danger" id="rotate-site-key" type="button">轮换密钥</button><button class="outline-button danger" id="delete-site" type="button">删除网站</button></div>
+        <div class="danger-copy"><h3>统计密钥、数据与网站生命周期</h3><p>轮换密钥后旧统计代码立即失效；清空数据会删除全部统计记录；删除网站会永久移除网站及其全部数据。</p></div>
+        <div class="danger-actions"><button class="outline-button danger" id="rotate-site-key" type="button">轮换密钥</button><button class="outline-button danger danger-clear" id="open-clear-site-data" type="button">清空数据</button><button class="outline-button danger danger-delete" id="delete-site" type="button">删除网站</button></div>
       </div>
+    </div>
+  </dialog>
+
+  <dialog class="modal modal-compact" id="clear-site-data-dialog" aria-labelledby="clear-site-data-title">
+    <div class="modal-head">
+      <div><span class="modal-kicker">不可恢复操作</span><h2 id="clear-site-data-title">清空统计数据</h2></div>
+      <button class="modal-close" data-close-dialog="clear-site-data-dialog" type="button" aria-label="关闭清空数据确认">×</button>
+    </div>
+    <div class="modal-body">
+      <form id="clear-site-data-form" class="form-stack">
+        <div class="clear-data-warning">
+          <strong>此操作会永久删除统计数据</strong>
+          <p>站点 <b id="clear-data-site-name"></b> 的 PV、UV、IP、访问明细、来源、地域、终端和聚合数据都会被删除。</p>
+        </div>
+        <label>输入网站域名以确认<input id="clear-data-confirmation" maxlength="255" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder=""></label>
+        <div class="clear-data-progress" id="clear-data-progress" role="status" hidden>
+          <div><span id="clear-data-status">等待执行</span><strong id="clear-data-count">已处理 0 条</strong></div>
+          <p>清空期间该站点会暂停采集，完成后自动恢复。</p>
+        </div>
+        <p class="form-error" role="alert"></p>
+        <div class="form-actions clear-data-actions">
+          <button class="outline-button" type="button" data-close-dialog="clear-site-data-dialog">取消</button>
+          <button class="solid-button danger-delete" id="confirm-clear-site-data" type="submit">清空统计数据</button>
+        </div>
+      </form>
     </div>
   </dialog>
 

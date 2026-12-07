@@ -53,8 +53,16 @@ func TestRetentionSettingsJob(t *testing.T) {
 	handler, session := reportTestSession(t, store)
 	ctx := t.Context()
 	service := retention.Service{DB: store.DB(), Store: store}
+	if _, err := store.DB().ExecContext(ctx, `INSERT INTO auth_sessions(id,user_id,expires_at,created_at)
+		VALUES(REPEAT('e',64),1,UTC_TIMESTAMP(3)-INTERVAL 1 DAY,UTC_TIMESTAMP(3)-INTERVAL 8 DAY)`); err != nil {
+		t.Fatal(err)
+	}
 	if err := service.Cleanup(ctx); err != nil {
 		t.Fatal(err)
+	}
+	var expiredSessions int
+	if err := store.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM auth_sessions WHERE id=REPEAT('e',64)`).Scan(&expiredSessions); err != nil || expiredSessions != 0 {
+		t.Fatalf("expired session cleanup count=%d err=%v", expiredSessions, err)
 	}
 	if _, err := store.DB().ExecContext(ctx, `INSERT INTO page_leave_events(site_id,page_view_id,event_id,duration_ms,received_at)
 		VALUES(1,'old','old',1,UTC_TIMESTAMP(3)-INTERVAL 5 DAY),(1,'keep','keep',1,UTC_TIMESTAMP(3))`); err != nil {

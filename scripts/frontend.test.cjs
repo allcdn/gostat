@@ -9,12 +9,16 @@ function frontEnd() {
   const document = {
     addEventListener() {},
     getElementById(id) { return id === "report-nav" ? reportNavigation : null; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
   };
   const windowEvents = {};
   const window = {
     addEventListener(name, handler) { windowEvents[name] = handler; },
     location: new URL("https://stats.example.com/"),
     matchMedia() { return { matches: false }; },
+    setInterval() { return 1; },
+    clearInterval() {},
   };
   const context = createContext({ document, window, URL, URLSearchParams, TextEncoder });
   runInContext(readFileSync(resolve(__dirname, "../web/app.js"), "utf8"), context);
@@ -37,6 +41,236 @@ test("report navigation shows workspace links and the active report group", () =
   assert.match(navigation, /设置/);
   assert.match(navigation, /nav-section expanded active/);
   assert.match(navigation, /aria-current="page">访问明细/);
+  assert.match(navigation, /nav-symbol"><svg/);
+  assert.match(navigation, /来源分类/);
+  assert.match(navigation, /最近搜索/);
+  assert.match(navigation, /来路域名/);
+  assert.match(navigation, /来路页面/);
+  assert.match(navigation, /来源升降榜/);
+  assert.doesNotMatch(navigation, /来源汇总/);
+  assert.match(navigation, /受访分析/);
+  assert.match(navigation, /页面语言/);
+  assert.match(navigation, /屏幕分辨率/);
+  assert.match(navigation, /热点图/);
+  assert.match(navigation, /忠诚度/);
+  assert.match(navigation, /活跃度/);
+});
+
+test("mobile navigation hides report sections outside report routes", () => {
+  const evaluate = frontEnd();
+  evaluate(`state.site = {id: 1}; state.route = "sites"; renderNavigation()`);
+  let navigation = evaluate.reportNavigation.innerHTML;
+  assert.match(navigation, /网站列表/);
+  assert.match(navigation, /账号与安全/);
+  assert.doesNotMatch(navigation, /统计报表/);
+  assert.doesNotMatch(navigation, /实时访客|访问明细|来源分类/);
+
+  evaluate(`state.route = "realtime"; renderNavigation()`);
+  navigation = evaluate.reportNavigation.innerHTML;
+  assert.match(navigation, /统计报表/);
+  assert.match(navigation, /实时访客/);
+  assert.match(navigation, /访问明细/);
+});
+
+test("site list exposes cross-site daily totals and updated navigation icons", () => {
+  const evaluate = frontEnd();
+  evaluate(`
+    const elements = {
+      content: {innerHTML: ""},
+      "site-total-pv": {textContent: ""},
+      "site-total-uv": {textContent: ""},
+      "site-total-ip": {textContent: ""},
+      "site-total-visits": {textContent: ""}
+    };
+    document.getElementById = id => elements[id] || null;
+    filterSites = () => {};
+    state.sites = [{id: 1, name: "演示", domain: "demo.example"}];
+    renderSitesView();
+    updateSiteTotals({pv: 12, uv: 8, ip: 7, visits: 9});
+  `);
+  assert.match(evaluate("elements.content.innerHTML"), /site-kpi-grid/);
+  assert.match(evaluate("elements.content.innerHTML"), /site-total-pv/);
+  assert.equal(evaluate('elements["site-total-pv"].textContent'), "12");
+  assert.equal(evaluate('elements["site-total-visits"].textContent'), "9");
+  assert.match(evaluate('navIcon("traffic")'), /<svg/);
+});
+
+test("site settings expose clear data and require the exact domain", async () => {
+  const evaluate = frontEnd();
+  await evaluate(`
+    state.sites = [{id: 7, name: "示例站点", domain: "stats.example.com", clearing_at: null}];
+    state.clearDataSiteID = 7;
+    const elements = {
+      "clear-site-data-dialog": {getAttribute: () => null, setAttribute() {}, removeAttribute() {}, querySelector: () => error},
+      "clear-data-site-name": {textContent: ""},
+      "clear-data-confirmation": {value: "", placeholder: ""},
+      "clear-data-progress": {hidden: true},
+      "clear-data-status": {textContent: ""},
+      "clear-data-count": {textContent: ""},
+      "confirm-clear-site-data": {disabled: false, textContent: "清空统计数据"}
+    };
+    const error = {textContent: ""};
+    let request = null;
+    let polled = null;
+    document.getElementById = id => elements[id] || null;
+    api = async (path, options) => {
+      request = {path, method: options.method, body: JSON.parse(options.body)};
+      return {id: 19, site_id: 7, status: "scheduled", deleted_rows: 0, created_at: "2026-12-06T14:00:00Z"};
+    };
+    pollClearDataJob = id => { polled = id; };
+  `);
+  const event = {preventDefault() {}};
+  await evaluate('elements["clear-data-confirmation"].value = "wrong.example"; submitClearSiteData({preventDefault(){}})');
+  assert.match(evaluate("error.textContent"), /完整网站域名/);
+  assert.equal(evaluate("request"), null);
+
+  await evaluate('elements["clear-data-confirmation"].value = "STATS.EXAMPLE.COM"; submitClearSiteData({preventDefault(){}})');
+  assert.deepEqual(JSON.parse(evaluate("JSON.stringify(request)")), {
+    path: "/api/admin/sites/7/clear-data",
+    method: "POST",
+    body: {confirmation: "STATS.EXAMPLE.COM"},
+  });
+  assert.equal(evaluate("polled"), 19);
+  assert.equal(evaluate('elements["clear-data-progress"].hidden'), false);
+  assert.match(evaluate('elements["clear-data-status"].textContent'), /等待执行/);
+  assert.equal(evaluate('elements["confirm-clear-site-data"].disabled'), true);
+  assert.equal(evaluate("state.sites[0].clearing_at"), "2026-12-06T14:00:00Z");
+  assert.ok(event);
+});
+
+test("site danger actions include Chinese clear and permanent delete buttons", () => {
+  const html = readFileSync(resolve(__dirname, "../web/index.html"), "utf8");
+  assert.match(html, /id="open-clear-site-data"[^>]*>清空数据</);
+  assert.match(html, /id="delete-site"[^>]*>删除网站</);
+  assert.match(html, /id="clear-site-data-dialog"/);
+  assert.match(html, /清空期间该站点会暂停采集/);
+});
+
+test("runtime settings combine live usage with editable limits", () => {
+  const evaluate = frontEnd();
+  const html = evaluate(`runtimeStatusPanel({
+    base_url: "https://stats.example.com",
+    workers: 4
+  })`);
+  assert.match(html, /系统运行与限额/);
+  assert.match(html, /每 10 秒刷新采集队列和限流使用情况/);
+  assert.match(html, /待处理采集事件/);
+  assert.match(html, /近 30 天失败事件/);
+  assert.match(html, /连续处理 5 次仍失败/);
+  assert.match(html, /过期记录会自动物理清理/);
+  assert.doesNotMatch(html, /累计失败事件/);
+  assert.match(html, /Redis 只负责采集队列、重试和失败事件/);
+  assert.match(html, /数值为 0 属于正常现象/);
+  assert.match(html, /runtime-limit-collect/);
+  assert.match(html, /runtime-limit-query/);
+  assert.match(html, /保存限流设置/);
+});
+
+test("settings copy uses clear user-facing terminology", () => {
+  const evaluate = frontEnd();
+  evaluate(`
+    state.account = {username: "gostat", name: "管理员"};
+    state.sites = [{id: 1}, {id: 2}];
+    state.globalSettings = {retention: {}, runtime: {}, admin_login: {suffix: "manage-7f3k", login_path: "/manage-7f3k"}};
+    state.runtimeSettings = {};
+    state.runtimeStatus = null;
+    state.ipdbUpdate = {interval_hours: 24};
+  `);
+  const globalCopy = evaluate("globalSettingsPage()");
+  assert.match(globalCopy, /全部网站生效/);
+  assert.match(globalCopy, /原始访问事件/);
+  assert.match(globalCopy, /保存周期设置/);
+  assert.match(globalCopy, /后台登录入口/);
+  assert.match(globalCopy, /admin-login-form/);
+  assert.match(globalCopy, /https:\/\/stats\.example\.com\/manage-7f3k/);
+  assert.match(globalCopy, /检查更新/);
+  assert.match(globalCopy, /保存自动更新设置/);
+  assert.doesNotMatch(globalCopy, /日级 sketch|死信|Stream 键|已关闭|清除已保存密码/);
+
+  const accountCopy = evaluate("accountSetting()");
+  assert.match(accountCopy, /修改登录密码/);
+  assert.match(accountCopy, /当前登录会失效/);
+  assert.match(accountCopy, /修改密码/);
+  assert.equal(evaluate("auditActionLabel('site.update')"), "修改网站设置");
+  assert.equal(evaluate("auditTargetLabel({target_type:'global', target_id:0})"), "全局设置");
+});
+
+test("admin login suffix saves and updates the effective login path", async () => {
+  const evaluate = frontEnd();
+  await evaluate(`
+    state.baseURL = "https://stats.example.com";
+    state.globalSettings = {admin_login: {suffix: "old-entry", login_path: "/old-entry"}};
+    const input = {value: "manage-7f3k", focus() {}};
+    const url = {textContent: ""};
+    const button = {disabled: false, textContent: "保存登录后缀"};
+    const form = {isConnected: true, querySelector: () => button};
+    const notices = [];
+    let request, confirmation = "";
+    document.getElementById = id => id === "admin-login-suffix" ? input : id === "admin-login-url" ? url : null;
+    window.confirm = text => { confirmation = text; return true; };
+    toast = message => notices.push(message);
+    api = async (path, options) => {
+      request = {path, method: options.method, body: JSON.parse(options.body)};
+      return {suffix: "manage-7f3k", login_path: "/manage-7f3k", login_url: "https://stats.example.com/manage-7f3k"};
+    };
+    updateAdminLoginPreview();
+    (async () => saveAdminLoginSuffix(form))();
+  `);
+  assert.deepEqual(JSON.parse(evaluate("JSON.stringify(request)")), {
+    path: "/api/admin/login-settings",
+    method: "PUT",
+    body: {suffix: "manage-7f3k"},
+  });
+  assert.match(evaluate("confirmation"), /https:\/\/stats\.example\.com\/manage-7f3k/);
+  assert.equal(evaluate("url.textContent"), "https://stats.example.com/manage-7f3k");
+  assert.equal(evaluate("url.textContent"), "https://stats.example.com/manage-7f3k");
+  assert.match(evaluate("notices.at(-1)"), /已保存并立即生效/);
+});
+
+test("expired sessions show a signed-out state without revealing the login path", async () => {
+  const evaluate = frontEnd();
+  await evaluate(`
+    const content = {innerHTML: ""};
+    document.getElementById = id => id === "content" ? content : null;
+    let requests = 0;
+    fetch = async () => { requests++; return {ok: false, status: 401, json: async () => ({})}; };
+  `);
+  await assert.rejects(evaluate('apiResponse("/api/test")'), /登录已过期/);
+  assert.equal(evaluate("requests"), 1);
+  assert.match(evaluate("content.innerHTML"), /不会自动跳转/);
+  assert.match(evaluate("content.innerHTML"), /后台登录地址/);
+});
+
+test("runtime limit form saves all five rate limits", async () => {
+  const evaluate = frontEnd();
+  await evaluate(`
+    state.route = "settings";
+    const values = {collect: "700", collect_peer: "260000", login: "30", query: "300", export: "20"};
+    var notices = [];
+    let saved;
+    document.getElementById = id => {
+      const key = id.replace("runtime-limit-", "");
+      return Object.hasOwn(values, key) ? {value: values[key]} : null;
+    };
+    api = async (path, options) => {
+      saved = {path, method: options.method, body: JSON.parse(options.body)};
+      return {saved: true};
+    };
+    refreshRuntimeStatus = async () => {};
+    toast = message => notices.push(message);
+    const button = {disabled: false, textContent: ""};
+    (async () => saveRuntimeLimits({dataset: {}, querySelector: () => button}))();
+  `);
+  assert.equal(evaluate("saved.path"), "/api/admin/runtime-limits");
+  assert.equal(evaluate("saved.method"), "PUT");
+  assert.deepEqual(JSON.parse(evaluate("JSON.stringify(saved.body)")), {
+    collect_rate_per_minute: 700,
+    collect_peer_rate_per_minute: 260000,
+    login_rate_per_minute: 30,
+    query_rate_per_minute: 300,
+    export_rate_per_minute: 20,
+  });
+  assert.match(evaluate("notices.at(-1)"), /立即生效/);
 });
 
 test("an ordinary owner opening general settings gets their account and audit only", async () => {
@@ -100,6 +334,11 @@ function retentionSettings() {
         return {retention: policy, config_version: version};
       }
       if (path === "/api/admin/runtime-settings" || path === "/api/admin/ipdb-updates") return {};
+      if (path === "/api/admin/runtime-status") return {
+        limits: {collect_rate_per_minute: 600, collect_peer_rate_per_minute: 240000,
+          login_rate_per_minute: 20, query_rate_per_minute: 240, export_rate_per_minute: 12},
+        usage: {}, queue: {}, counts: {}, process: {}, updated_at: "2026-12-06T08:00:00Z"
+      };
       if (path.startsWith("/api/admin/retention-jobs/")) return readJob(Number(path.split("/").pop()));
       throw new Error("Unexpected API: " + path);
     };
@@ -110,18 +349,18 @@ function retentionSettings() {
 test("saving retention shows its job, respects unlimited values and confirms shortening", async () => {
   const evaluate = retentionSettings();
   await evaluate("loadGlobalSettings()");
-  assert.match(evaluate("message.textContent"), /暂无配置清理任务/);
-  assert.equal(evaluate("requests.length"), 3);
+  assert.match(evaluate("message.textContent"), /当前没有需要执行的清理任务/);
+  assert.equal(evaluate("requests.length"), 4);
   await evaluate('elements["global-retention-aggregate"].value = "179"; save()');
-  assert.match(evaluate("notices.at(-1)"), /有限.*不能短于会话明细/);
-  assert.equal(evaluate("requests.length"), 3);
+  assert.match(evaluate("notices.at(-1)"), /有限.*不能短于访问会话明细/);
+  assert.equal(evaluate("requests.length"), 4);
   await evaluate('elements["global-retention-aggregate"].value = elements["global-retention-visitor"].value = "0"; save()');
   assert.equal(evaluate("policy.aggregate_retention_days"), 0);
   assert.equal(evaluate("policy.visitor_retention_days"), 0);
   assert.equal(evaluate("confirmations"), 0);
   assert.equal(evaluate("requests.at(-1)"), "GET /api/admin/retention-jobs/1");
   assert.match(evaluate("details.innerHTML"), /等待执行/);
-  assert.match(evaluate("details.innerHTML"), /已删除行数<\/dt><dd>0</);
+  assert.match(evaluate("details.innerHTML"), /已清理数据行数<\/dt><dd>0</);
   await evaluate('elements["global-retention-aggregate"].value = "180"; save()');
   assert.equal(evaluate("confirmations"), 1);
   assert.equal(evaluate("version"), 1);
@@ -131,7 +370,7 @@ test("saving retention shows its job, respects unlimited values and confirms sho
 });
 
 test("reopening loads the saved job and manual refresh keeps drafts and distinguishes terminal states", async () => {
-  for (const [status, label] of [["complete", "已完成"], ["failed", "清理失败"], ["superseded", "已被新配置替换"]]) {
+  for (const [status, label] of [["complete", "清理完成"], ["failed", "清理失败，请查看错误详情"], ["superseded", "已被新的保留设置替代"]]) {
     const evaluate = retentionSettings();
     await evaluate('version = 42; readJob = id => ({...scheduled, id, status: "running", deleted_rows: 3}); loadGlobalSettings()');
     assert.equal(evaluate("requests.at(-1)"), "GET /api/admin/retention-jobs/42");
@@ -143,20 +382,20 @@ test("reopening loads the saved job and manual refresh keeps drafts and distingu
       readJob = () => { throw new Error("暂不可用"); };
       click();
     `);
-    assert.match(evaluate("message.textContent"), /读取失败.*仍显示上次结果.*暂不可用/);
+    assert.match(evaluate("message.textContent"), /读取失败.*当前仍显示上次结果.*暂不可用/);
     assert.match(evaluate("details.innerHTML"), /正在清理/);
     await evaluate(`readJob = id => ({...scheduled, id, status: ${JSON.stringify(status)}, deleted_rows: 17,
       finished_at: "2026-12-02T05:06:07Z", error: ${status === "failed" ? '"<batch>"' : '""'}}); click()`);
     const progress = evaluate("details.innerHTML");
     assert.ok(progress.includes(label));
-    assert.match(progress, /已删除行数<\/dt><dd>17</);
-    assert.match(progress, /结束时间<\/dt><dd>[^—<]+</);
-    if (status === "failed") assert.match(progress, /错误摘要：&lt;batch&gt;/);
+    assert.match(progress, /已清理数据行数<\/dt><dd>17</);
+    assert.match(progress, /完成时间<\/dt><dd>[^<]+</);
+    if (status === "failed") assert.match(progress, /错误详情：&lt;batch&gt;/);
     assert.equal(evaluate("message.textContent"), "");
     assert.equal(evaluate("elements.content.innerHTML === originalPage"), true);
     assert.equal(evaluate('elements["global-retention-detail"].value'), "200");
     assert.equal(evaluate('elements["runtime-db-host"].value'), "draft.test");
-    assert.deepEqual(Array.from(evaluate("requests.slice(4)")), Array(2).fill("GET /api/admin/retention-jobs/42"));
+  assert.deepEqual(Array.from(evaluate("requests.slice(4)")), Array(3).fill("GET /api/admin/retention-jobs/42"));
   }
 });
 
@@ -194,9 +433,10 @@ test("restoring cached settings picks up another tab's job while preserving the 
   evaluate('elements["global-retention-detail"].value = "220"');
   evaluate.windowEvents.pagehide();
   await evaluate("version = 12; click()");
-  assert.equal(evaluate("requests.length"), 3);
+  assert.equal(evaluate("requests.length"), 4);
   await evaluate.windowEvents.pageshow({persisted: true});
   assert.deepEqual(Array.from(evaluate("requests.slice(3)")), [
+    "GET /api/admin/runtime-status", "GET /api/admin/runtime-status",
     "GET /api/admin/global-settings", "GET /api/admin/retention-jobs/12",
   ]);
   assert.match(evaluate("title.textContent"), /#12$/);
@@ -216,29 +456,61 @@ test("password changes validate UTF-8 bytes at both boundaries", async () => {
     window.location = { replace() {} };
     const formEvent = { target: { querySelector() { return {}; } } };
   `);
-  for (const value of ["x".repeat(11), "密".repeat(4), "密".repeat(24), "密".repeat(24) + "a"]) {
+  for (const value of ["x".repeat(7), "密".repeat(3), "密".repeat(24), "密".repeat(24) + "a"]) {
     await evaluate(`candidate = ${JSON.stringify(value)}; changePassword(formEvent)`);
   }
-  assert.deepEqual(Array.from(evaluate("sent")), ["密".repeat(4), "密".repeat(24)]);
-  assert.equal(evaluate('messages.filter(m => m.includes("12 至 72 字节")).length'), 2);
+  assert.deepEqual(Array.from(evaluate("sent")), ["密".repeat(3), "密".repeat(24)]);
+  assert.equal(evaluate('messages.filter(m => m.includes("8 至 72 字节")).length'), 2);
+});
+
+test("API errors expose request ids and malformed cookies remain readable", async () => {
+  const evaluate = frontEnd();
+  evaluate(`
+    fetch = async () => ({
+      status: 500,
+      ok: false,
+      json: async () => ({message: "服务暂时不可用", request_id: "request-123"})
+    });
+    document.cookie = "gostat_csrf=%E0%A4%A";
+  `);
+  await assert.rejects(evaluate('apiResponse("/api/test")'), /请求编号：request-123/);
+  assert.equal(evaluate('readCookie("gostat_csrf")'), "%E0%A4%A");
 });
 
 function runTracker(options = {}) {
   const requests = [], storageCalls = [], events = {};
+  const stored = { ...(options.storage || {}) };
   const attributes = { "data-site-key": "test-site", ...options.attributes };
+  let cookie = options.cookie || "";
   const document = {
     currentScript: { src: "https://stats.example.test/assets/tracker.js", getAttribute: key => attributes[key] ?? null },
-    title: "Page", referrer: options.referrer || "", referrerPolicy: options.policy || "",
+    title: options.title || "Page", referrer: options.referrer || "", referrerPolicy: options.policy || "",
     documentElement: { scrollHeight: 600 },
     addEventListener(name, fn) { events[name] = fn; },
   };
+  Object.defineProperty(document, "cookie", {
+    get() { return cookie; },
+    set(value) {
+      const name = String(value).split("=")[0];
+      const kept = cookie.split(";").map(part => part.trim()).filter(part => part && part.split("=")[0] !== name);
+      cookie = [...kept, String(value)].join("; ");
+    },
+  });
   const window = {
     screen: { width: 640, height: 480 }, innerHeight: 480, scrollY: 0,
     addEventListener(name, fn) { events[name] = fn; }, ...options.window,
   };
   const storage = {
-    getItem(key) { storageCalls.push(key); return null; },
-    setItem(key) { storageCalls.push(key); },
+    getItem(key) {
+      storageCalls.push(key);
+      if (options.storageError) throw new Error("storage blocked");
+      return Object.hasOwn(stored, key) ? stored[key] : null;
+    },
+    setItem(key, value) {
+      storageCalls.push(key);
+      if (options.storageError) throw new Error("storage blocked");
+      stored[key] = String(value);
+    },
   };
   const navigator = {
     language: "zh-CN",
@@ -253,8 +525,8 @@ function runTracker(options = {}) {
     requests.push({ transport: "fetch", endpoint, ...init });
     return Promise.resolve();
   };
-  runInContext(trackerScript, createContext({ document, window, location, navigator, localStorage: storage, sessionStorage: storage, fetch, URL }));
-  return { requests, storageCalls, events, window, document };
+  runInContext(trackerScript, createContext({ document, window, location, navigator, localStorage: storage, sessionStorage: storage, fetch, URL, Date: options.Date || Date }));
+  return { requests, storageCalls, events, window, document, storage: stored };
 }
 
 test("tracker respects privacy signals before accessing storage or sending events", () => {
@@ -290,6 +562,33 @@ test("tracker falls back to fetch with the same event and sends only one leave",
   assert.deepEqual(runTracker().requests.map(r => r.transport), ["beacon"]);
 });
 
+test("tracker records a new page view when the browser restores a cached page", () => {
+  let clock = Date.now();
+  class TrackerDate extends Date {
+    static now() { return clock; }
+  }
+  const { requests, events } = runTracker({ Date: TrackerDate, referrer: "https://www.google.com/" });
+  events.pageshow?.({ persisted: false });
+  clock += 2000;
+  events.pagehide({ persisted: true });
+  clock += 31 * 60 * 1000;
+  events.pageshow?.({ persisted: true });
+  clock += 3000;
+  events.pagehide({ persisted: false });
+
+  const payloads = requests.map(request => JSON.parse(request.body));
+  assert.deepEqual(payloads.map(event => event.event_name), ["page_view", "page_leave", "page_view", "page_leave"]);
+  const [view, leave, restored, restoredLeave] = payloads;
+  assert.equal(view.referrer, "https://www.google.com/");
+  assert.equal(restored.referrer, "");
+  assert.equal(view.page_view_id, leave.page_view_id);
+  assert.equal(restored.page_view_id, restoredLeave.page_view_id);
+  assert.notEqual(view.page_view_id, restored.page_view_id);
+  assert.equal(view.visitor_id, restored.visitor_id);
+  assert.notEqual(view.session_id, restored.session_id);
+  assert.equal(restoredLeave.duration_ms, 3000);
+});
+
 test("tracker strips page secrets and keeps only allowlisted search terms", () => {
   const url = "https://site.example.test/article?token=page-secret#fragment";
   for (const [referrer, want] of [
@@ -312,10 +611,48 @@ test("tracker strips page secrets and keeps only allowlisted search terms", () =
   assert.equal(runTracker({ url, policy: "no-referrer" }).requests[0].transport, "beacon");
 });
 
+test("tracker replaces corrupt stored identities and bounds page titles", () => {
+  const siteKey = "test-site";
+  const { requests } = runTracker({
+    title: "长".repeat(500),
+    storage: {
+      [`gostat:visitor:${siteKey}`]: "bad id with spaces",
+      [`gostat:session:${siteKey}`]: "also invalid!",
+      [`gostat:session:${siteKey}:at`]: "not-a-timestamp",
+    },
+  });
+  const body = JSON.parse(requests[0].body);
+  assert.match(body.visitor_id, /^[A-Za-z0-9._:-]{1,64}$/);
+  assert.match(body.session_id, /^[A-Za-z0-9._:-]{1,64}$/);
+  assert.equal(body.title.length, 160);
+});
+
+test("tracker falls back to first-party cookies when browser storage is blocked", () => {
+  const visitor = "a".repeat(32);
+  const session = "b".repeat(32);
+  const now = Date.now();
+  const tracker = runTracker({
+    storageError: true,
+    cookie: `gostat_v_test-site=${visitor}; gostat_s_test-site=${session}; gostat_s_test-site_at=${now}`,
+  });
+  const body = JSON.parse(tracker.requests[0].body);
+  assert.equal(body.visitor_id, visitor);
+  assert.equal(body.session_id, session);
+  assert.match(tracker.document.cookie, new RegExp(`gostat_v_test-site=${visitor}`));
+  assert.match(tracker.document.cookie, new RegExp(`gostat_s_test-site=${session}`));
+  assert.match(tracker.document.cookie, /SameSite=Lax/);
+  assert.match(tracker.document.cookie, /Secure/);
+});
+
 test("overview uses the selected range and distinguishes missing values from zero", () => {
   const evaluate = frontEnd();
   const report = evaluate(`renderOverview({ summary: { ip: 42 }, overview: { today: { ip: 999 } } })`);
-  assert.match(report, /class="metric-highlight"[^]*?<strong>42<\/strong>/);
+  assert.match(report, /class="summary-strip"[^]*?data-summary-metric="ip"[^]*?<strong>42<\/strong>/);
+  assert.match(report, /访客数（UV）/);
+  assert.match(report, /独立 IP/);
+  assert.match(report, /访问次数/);
+  assert.match(report, /UV<\/b>按匿名访客 ID 去重/);
+  assert.match(report, /IP<\/b>按网络出口地址去重/);
   assert.equal((report.match(/id="date-range-form"/g) || []).length, 1);
   assert.equal(evaluate("number(undefined)"), "—");
   assert.equal(evaluate("number(0)"), "0");
@@ -399,10 +736,10 @@ test("visit details route is in traffic analysis and requests cursor-based histo
 test("visit details device tabs filter results and persist across detail form submissions", () => {
   const evaluate = frontEnd();
   const filterBar = evaluate(`state.route = "visits"; state.realtimeFilters = { device: "tablet" }; filterBar(false, true)`);
-  assert.match(filterBar, /全部设备/);
+  assert.match(filterBar, /全部客户端/);
   assert.match(filterBar, /手机/);
   assert.match(filterBar, /平板/);
-  assert.match(filterBar, /PC/);
+  assert.match(filterBar, /计算机/);
   assert.match(filterBar, /data-visits-device="tablet" aria-pressed="true"/);
   const detailFilters = evaluate("visitsDetailFilters()");
   assert.match(detailFilters, /type="hidden" name="device" value="tablet"/);
@@ -446,11 +783,25 @@ test("historical visit details retain session data and never render a supplied a
     page_views: 3,
     duration: 60,
     entry_path: "https://example.com/start",
+    user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36",
+    first_seen_at: "2026-12-06T21:32:25Z",
+    previous_seen_at: "2026-12-05T18:20:10+08:00",
+    first_source_type: "search",
+    first_source_domain: "www.baidu.com",
+    first_referrer: "https://www.baidu.com/s?wd=gostat",
+    today_visit_number: 1,
   };
   const table = evaluate(`state.route = "visits"; visitsDetailTable([${JSON.stringify(row)}])`);
   assert.match(table, /aria-label="访问明细"/);
   assert.doesNotMatch(table, /2001:db8::1234|IP 地址|脱敏 IP/);
   assert.match(table, /https:\/\/example.com\/start/);
+  assert.match(table, /第一次来访时间/);
+  assert.match(table, /上次浏览时间/);
+  assert.match(table, /本次为今日第/);
+  assert.match(table, /第一次来自/);
+  assert.match(table, /https:\/\/www\.baidu\.com\/s\?wd=gostat/);
+  assert.match(table, /完整 UA/);
+  assert.match(table, /Mozilla\/5\.0 \(Windows NT 10\.0/);
   assert.match(table, /colspan="8"/);
   assert.match(evaluate('visitsPagination([{}], "next-token")'), /data-visits-page="next"/);
   assert.match(evaluate('visitsPagination([{}], "")'), /data-visits-page="previous" disabled/);
@@ -467,6 +818,8 @@ test("trend controls use automatic granularity and a simple comparison selector"
   assert.match(controls, /value="last_week"/);
   assert.equal((controls.match(/<select/g) || []).length, 2);
   assert.doesNotMatch(controls, /data-granularity="|data-compare="/);
+  assert.doesNotMatch(controls, /按 7 天|按 30 天|value="week"|value="month"/);
+  assert.match(controls, /value="hour"/);
 
   const visitorScoped = evaluate('state.visitor = "new"; granularityControl()');
   assert.match(visitorScoped, /<select[^>]*disabled/);
@@ -481,8 +834,25 @@ test("trend controls use automatic granularity and a simple comparison selector"
   `));
   assert.equal(automaticQuery.get("granularity"), "day");
   assert.equal(automaticQuery.get("compare"), "previous");
-  const manualQuery = new URLSearchParams(evaluate('state.granularity = "month"; reportQuery()'));
-  assert.equal(manualQuery.get("granularity"), "month");
+  const manualQuery = new URLSearchParams(evaluate('state.granularity = "day"; reportQuery()'));
+  assert.equal(manualQuery.get("granularity"), "day");
+
+  const longRange = evaluate(`
+    state.range = {start: "2026-11-01", end: "2026-11-30"};
+    state.granularity = "hour";
+    ({control: granularityControl(), query: reportQuery()});
+  `);
+  assert.doesNotMatch(longRange.control, /value="hour"/);
+  assert.match(longRange.control, /自动（当前按天）/);
+  assert.equal(new URLSearchParams(longRange.query).get("granularity"), "day");
+
+  const weekly = evaluate(`
+    state.range = {start: "2026-01-01", end: "2026-06-30"};
+    state.granularity = "month";
+    granularityControl();
+  `);
+  assert.match(weekly, /自动（当前按周）/);
+  assert.doesNotMatch(weekly, /value="month"/);
 });
 
 test("realtime visit details display the full IP address", () => {
@@ -491,11 +861,20 @@ test("realtime visit details display the full IP address", () => {
     key: "session-1",
     ip_display: "2001:db8::1234",
     visitor_type: "new",
-    page_views: 1
+    page_views: 1,
+    first_seen_at: "2026-12-06T21:32:25Z",
+    today_visit_number: 1,
+    first_source_type: "direct",
+    user_agent: "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) Version/17.5 Mobile/15E148 Safari/604.1"
   }], 5)`);
   assert.match(html, /<th scope="col">IP 地址<\/th>/);
   assert.match(html, /2001:db8::1234/);
   assert.doesNotMatch(html, /脱敏 IP/);
+  assert.match(html, /2026-12-06 21:32:25/);
+  assert.match(html, /直接访问/);
+  assert.match(html, /1 次来访/);
+  assert.match(html, /完整 UA/);
+  assert.match(html, /Version\/17\.5 Mobile\/15E148 Safari\/604\.1/);
 });
 
 test("spider metrics distinguish a missing filter combination from zero crawls", () => {
@@ -503,7 +882,7 @@ test("spider metrics distinguish a missing filter combination from zero crawls",
   const unavailable = evaluate('state.route = "spider"; renderReportPage({spider: {crawl_count: 0}, unavailable: {spider: "joint_dimension_unavailable", rows: "joint_dimension_unavailable"}}, ROUTES.spider)');
   assert.match(unavailable, /蜘蛛统计的数据不可用/);
   assert.doesNotMatch(unavailable, /spider-summary-strip/);
-  assert.match(evaluate('spiderSummaryStrip({crawl_count: 0})'), /爬取次数<\/span><strong>0<\/strong>/);
+  assert.match(evaluate('spiderSummaryStrip({crawl_count: 0})'), /抓取次数<\/span><strong>0<\/strong>/);
 });
 
 test("source shares use visits, report paging uses the API total when available", () => {
@@ -516,6 +895,83 @@ test("source shares use visits, report paging uses the API total when available"
   assert.match(second, /第 21–31 条/);
   assert.match(second, /data-report-page="3" disabled/);
   assert.match(evaluate('state.page = 1; reportPagination(20, ROUTES.pages)'), /data-report-page="2">下一页/);
+});
+
+test("source analysis renders recent searches, referrer paths, source rise, and legacy routes", () => {
+  const evaluate = frontEnd();
+  const recent = evaluate(`recentSearchTable([
+    {key: "1", keyword: "gostat", search_engine: "百度", started_at: "2026-12-06T08:00:00Z", entry_path: "https://example.com/landing", source_domain: "www.baidu.com"}
+  ])`);
+  assert.match(recent, /最近搜索记录/);
+  assert.match(recent, /gostat/);
+  assert.match(recent, /百度/);
+  assert.match(recent, /https:\/\/example\.com\/landing/);
+
+  evaluate('state.metric = "visits"');
+  const rise = evaluate(`sourceRiseTable([
+    {key: "https://news.example.com", label: "https://news.example.com", visits: 10, compare_visits: 4, uv: 8, ip: 6}
+  ])`);
+  assert.match(rise, /来源升降榜/);
+  assert.match(rise, /\+150\.00%/);
+  assert.match(rise, /https:\/\/news\.example\.com/);
+
+  const chart = evaluate(`reportVisual({rows: [{key: "百度", label: "百度", visits: 8, uv: 6, ip: 5, share: 0.8}]}, ROUTES.engine)`);
+  assert.match(chart, /horizontal-bars/);
+  assert.match(chart, /百度/);
+  const partial = evaluate(`state.route = "engine"; renderReportPage(
+    {rows: [{key: "百度", label: "百度", visits: 8}], warnings: ["部分日期缺少汇总 <提示>"]}, ROUTES.engine)`);
+  assert.match(partial, /部分日期缺少汇总 &lt;提示&gt;/);
+  assert.match(partial, /百度/);
+  assert.equal(evaluate('LEGACY_ROUTES["/external"]'), "referrer");
+  assert.equal(evaluate('LEGACY_ROUTES["/internal"]'), "referrer-path");
+  assert.equal(evaluate('LEGACY_ROUTES["/recent_search"]'), "recent-search");
+  assert.equal(evaluate('LEGACY_ROUTES["/source_rise"]'), "source-rise");
+  assert.equal(evaluate('ROUTES["referrer-path"].report'), "internal");
+  const riseQuery = new URLSearchParams(evaluate('state.route = "source-rise"; state.metric = "uv"; reportQuery()'));
+  assert.equal(riseQuery.get("metric"), "uv");
+  assert.equal(riseQuery.get("compare"), "previous");
+  const riseLink = evaluate('state.route = "trend"; state.metric = "pv"; routeURL("source-rise")');
+  assert.equal(new URL(riseLink, "https://stats.example.test").searchParams.get("metric"), "visits");
+  assert.equal(new URLSearchParams(evaluate('state.route = "source-rise"; reportQuery()')).get("metric"), "visits");
+});
+
+test("core analytics modules render heat, visitor buckets, and spider details", () => {
+  const evaluate = frontEnd();
+  const heat = evaluate(`state.route = "hotspot"; reportVisual({rows: [
+    {key: "https://example.com/a", label: "首页", pv: 12, uv: 7, ip: 6, visits: 8}
+  ]}, ROUTES.hotspot)`);
+  assert.match(heat, /horizontal-bars/);
+  assert.match(heat, /浏览量（PV）/);
+
+  const loyalty = evaluate(`visitorBucketTable([
+    {label: "1 次", uv: 8, visits: 8, share: 0.8},
+    {label: "2 次", uv: 2, visits: 4, share: 0.2}
+  ], "loyalty")`);
+  assert.match(loyalty, /访客忠诚度|访问次数/);
+  assert.match(loyalty, /1 次/);
+  const activity = evaluate(`visitorBucketTable([
+    {label: "3-5 天", uv: 4, active_days: 20, share: 1}
+  ], "activity")`);
+  assert.match(activity, /累计活跃天数/);
+  assert.match(activity, /3-5 天/);
+
+  const spider = evaluate(`state.route = "spider"; reportTable([
+    {rank: 0, label: "百度蜘蛛", crawl_count: 9, crawl_pages: 5, crawler_ips: 3, share: 0.9, started_at: "2026-12-06T08:00:00Z", ended_at: "2026-12-06T09:00:00Z"}
+  ], "spider")`);
+  assert.match(spider, /抓取占比/);
+  assert.match(spider, /首次抓取/);
+  assert.match(spider, /最近抓取/);
+  const spiderTooltip = evaluate(`reportChartTooltipRows({
+    crawl_count: 9, crawl_pages: 5, crawler_ips: 3, share: 0.9
+  }, "crawl_count", "spider")`);
+  assert.equal(JSON.stringify(spiderTooltip.map((item) => [item.label, item.value])), JSON.stringify([
+    ["抓取次数", "9"],
+    ["抓取页面数", "5"],
+    ["独立爬虫 IP", "3"],
+    ["抓取占比", "90.00%"],
+  ]));
+  assert.equal(evaluate('ROUTES.loyalty.report'), "loyalty");
+  assert.equal(evaluate('ROUTES.hotspot.report'), "page");
 });
 
 test("period comparison and URLs use consistent display rules", () => {

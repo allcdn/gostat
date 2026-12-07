@@ -27,8 +27,11 @@ func (s Service) Run(ctx context.Context) error {
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 	for ctx.Err() == nil {
+		if err := s.clearSiteData(ctx); err != nil && ctx.Err() == nil {
+			slog.Warn("site data clear failed; will retry", "error", err)
+		}
 		if err := s.cleanup(ctx, false); err != nil && ctx.Err() == nil {
-			slog.Warn("retention pass failed; will retry")
+			slog.Warn("retention pass failed; will retry", "error", err)
 		}
 		select {
 		case <-ctx.Done():
@@ -87,7 +90,7 @@ func (s Service) cleanup(ctx context.Context, force bool) error {
 	if err != nil {
 		return err
 	}
-	runErr := pass.cleanSites(ctx)
+	runErr := errors.Join(pass.cleanExpiredSessions(ctx), pass.cleanSites(ctx))
 	if errors.Is(runErr, errSuperseded) {
 		return nil
 	}

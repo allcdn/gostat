@@ -14,7 +14,7 @@ func (s *Store) ipAddressCutoff(ctx context.Context, siteID int64) (time.Time, e
 	err := s.reader().QueryRowContext(ctx, `SELECT s.timezone,ip.setting_value,detail.setting_value
 		FROM sites s JOIN app_settings ip ON ip.setting_key='ip_fact_retention_days'
 		JOIN app_settings detail ON detail.setting_key='detail_retention_days'
-		WHERE s.id=? AND s.deleted_at IS NULL`, siteID).Scan(&zone, &ipDays, &detailDays)
+		WHERE s.id=?`, siteID).Scan(&zone, &ipDays, &detailDays)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("read address retention policy: %w", err)
 	}

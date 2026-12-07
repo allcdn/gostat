@@ -53,6 +53,8 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
+      args:
+        GOPROXY: ${GOPROXY:-https://goproxy.cn,direct}
     entrypoint: ["/app/gostat-demo"]
     environment:
       GOSTAT_DB_DSN: "${DEMO_MARIADB_USER:-gostat_demo}:${DEMO_MARIADB_PASSWORD:-gostat-demo-password}@tcp(demo-db:3306)/${DEMO_MARIADB_DATABASE:-gostat_demo}?parseTime=true&loc=UTC&charset=utf8mb4"
@@ -65,6 +67,8 @@ services:
     build:
       context: ..
       dockerfile: deploy/Dockerfile
+      args:
+        GOPROXY: ${GOPROXY:-https://goproxy.cn,direct}
     environment:
       GOSTAT_ADDR: ":8080"
       GOSTAT_BASE_URL: ${GOSTAT_BASE_URL:-http://localhost:8080}

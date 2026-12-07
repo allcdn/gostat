@@ -73,6 +73,7 @@ type visit struct {
 	device      string
 	os          string
 	browser     string
+	userAgent   string
 	screen      string
 	language    string
 	country     string
@@ -95,7 +96,7 @@ func Seed(ctx context.Context, db *sql.DB, options Options) (Result, error) {
 	defer tx.Rollback()
 
 	var name, host, timezone string
-	if err := tx.QueryRowContext(ctx, `SELECT name,domain,timezone FROM sites WHERE id=? AND deleted_at IS NULL FOR UPDATE`, options.SiteID).Scan(&name, &host, &timezone); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT name,domain,timezone FROM sites WHERE id=? FOR UPDATE`, options.SiteID).Scan(&name, &host, &timezone); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Result{}, fmt.Errorf("demo site %d not found", options.SiteID)
 		}
@@ -271,11 +272,12 @@ func (s *seeder) day(dayIndex int, day time.Time, sessionCount int) error {
 		sourcePath, engine := sourceURL.String(), searchEngine(entry.sourceHost)
 		res, err := s.tx.ExecContext(s.ctx, `INSERT INTO sessions
 			(site_id,session_key,visitor_key,started_at,last_seen_at,ended_at,entry_path,exit_path,page_views,duration_ms,
-			 scroll_depth,is_bounce,is_robot,ip_hash,ip_version,source_type,source_domain,device,os,browser,
+			 scroll_depth,is_bounce,is_robot,ip_hash,ip_version,source_type,source_domain,device,os,browser,user_agent,
 			 country,region,city,isp,host,entry_source_type,entry_source_domain,entry_search_keyword,entry_referrer)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			s.siteID, sessionKey, visitor, entry.at, ended, ended, entry.path, exit.path, len(items), ended.Sub(entry.at).Milliseconds(),
 			100, len(items) == 1, isRobot, ipHash, 4, entry.sourceType, entry.sourceHost, entry.device, entry.os, entry.browser,
+			entry.userAgent,
 			entry.country, entry.region, entry.city, entry.isp, s.host, entry.sourceType, entry.sourceHost, entry.searchWords, entry.referrer)
 		if err != nil {
 			return fmt.Errorf("insert demo session: %w", err)
@@ -360,6 +362,7 @@ func (s *seeder) robotSessionPlan(start time.Time, dayIndex, sessionIndex int) [
 	item.device = "desktop"
 	item.os = "Linux"
 	item.browser = name
+	item.userAgent = robotUserAgent(name)
 	item.screen = ""
 	item.language = ""
 	item.referrer = ""
@@ -386,8 +389,41 @@ func (s *seeder) baseVisit(path string, at time.Time) visit {
 	profile := profiles[s.intn(len(profiles))]
 	return visit{
 		at: at, path: path, title: pageTitle(path), device: profile.device, os: profile.os,
-		browser: profile.browser, screen: profile.screen, language: profile.language,
+		browser: profile.browser, userAgent: demoUserAgent(profile.device, profile.os, profile.browser),
+		screen: profile.screen, language: profile.language,
 		country: profile.country, region: profile.region, city: profile.city, isp: profile.isp,
+	}
+}
+
+func demoUserAgent(device, os, browser string) string {
+	switch {
+	case os == "iOS" && browser == "Safari":
+		return "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1"
+	case os == "Android" && browser == "Chrome":
+		return "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36"
+	case os == "macOS" && browser == "Safari":
+		return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15"
+	case browser == "Edge":
+		return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 Edg/126.0.0.0"
+	case browser == "Chrome" && device == "desktop":
+		return "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+	default:
+		return "Mozilla/5.0 (compatible; gostat-demo/1.0)"
+	}
+}
+
+func robotUserAgent(name string) string {
+	switch name {
+	case "百度蜘蛛":
+		return "Mozilla/5.0 (compatible; Baiduspider/2.0; +http://www.baidu.com/search/spider.html)"
+	case "Googlebot":
+		return "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
+	case "Bingbot":
+		return "Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)"
+	case "Bytespider":
+		return "Mozilla/5.0 (compatible; Bytespider; spider-feedback@bytedance.com)"
+	default:
+		return "Mozilla/5.0 (compatible; gostat-bot/1.0)"
 	}
 }
 
@@ -418,9 +454,22 @@ func (s *seeder) aggregateDay(day time.Time) error {
 		query string
 		args  []any
 	}{
-		{"visitor_first_seen", `INSERT INTO visitor_first_seen(site_id,visitor_key,first_valid_at,first_bucket,version)
-			SELECT ?,p.visitor_key,MIN(p.event_time),?,1 FROM page_views p` + humanViews + ` GROUP BY p.visitor_key
-			ON DUPLICATE KEY UPDATE visitor_key=VALUES(visitor_key)`, []any{s.siteID, date, s.siteID, start, end}},
+		{"visitor_first_seen", `INSERT INTO visitor_first_seen
+				(site_id,visitor_key,first_valid_at,first_bucket,first_source_type,first_source_domain,first_referrer,version)
+			SELECT ?,first_page.visitor_key,first_page.event_time,?,first_page.source_type,first_page.source_domain,first_page.referrer,1
+			FROM (
+				SELECT p.visitor_key,p.event_time,p.source_type,p.source_domain,p.referrer,
+					ROW_NUMBER() OVER (PARTITION BY p.visitor_key ORDER BY p.event_time,p.id) AS session_row_number
+				FROM page_views p` + humanViews + `
+			) first_page
+			WHERE first_page.session_row_number=1
+			ON DUPLICATE KEY UPDATE
+				first_bucket=IF(VALUES(first_valid_at)<first_valid_at,VALUES(first_bucket),first_bucket),
+				first_source_type=IF(VALUES(first_valid_at)<first_valid_at,VALUES(first_source_type),first_source_type),
+				first_source_domain=IF(VALUES(first_valid_at)<first_valid_at,VALUES(first_source_domain),first_source_domain),
+				first_referrer=IF(VALUES(first_valid_at)<first_valid_at,VALUES(first_referrer),first_referrer),
+				first_valid_at=LEAST(first_valid_at,VALUES(first_valid_at))`,
+			[]any{s.siteID, date, s.siteID, start, end}},
 		{"metric_identity_hours", `INSERT INTO metric_identity_hours(site_id,bucket_date,bucket_hour,kind,identity_key,first_page_id)
 			SELECT ?,?,` + utcHour + ` hour,kind,IF(kind='v',p.visitor_key,p.ip_hash) member_key,MIN(p.id)
 			FROM page_views p` + identityKinds + humanViews + " GROUP BY hour,kind,member_key", []any{s.siteID, date, s.siteID, start, end}},
@@ -514,7 +563,7 @@ func clearSiteData(ctx context.Context, tx *sql.Tx, siteID int64) error {
 	tables := []string{
 		"metric_identity_days", "metric_identity_hours", "dimension_identity_days",
 		"page_leave_events", "visitor_first_seen", "ip_sketches", "daily_metrics", "hourly_metrics",
-		"dimension_daily", "event_facts", "conversion_facts", "click_facts", "ip_dimensions", "page_views", "sessions",
+		"dimension_daily", "ip_dimensions", "page_views", "sessions",
 	}
 	for _, table := range tables {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE site_id=?", siteID); err != nil {
@@ -543,7 +592,7 @@ func Status(ctx context.Context, db *sql.DB, siteID int64) (Result, error) {
 	var result Result
 	var timezone string
 	result.SiteID = siteID
-	if err := db.QueryRowContext(ctx, `SELECT name,timezone FROM sites WHERE id=? AND deleted_at IS NULL`, siteID).Scan(&result.SiteName, &timezone); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT name,timezone FROM sites WHERE id=?`, siteID).Scan(&result.SiteName, &timezone); err != nil {
 		return Result{}, err
 	}
 	var first, last sql.NullTime

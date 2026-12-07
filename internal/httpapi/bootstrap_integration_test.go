@@ -185,6 +185,9 @@ func TestBootstrapAdminLegacyBindingAndAccess(t *testing.T) {
 				if got := get("/api/admin/global-settings").Code; got != 200 {
 					t.Fatalf("global settings: %d", got)
 				}
+				if got := get("/api/admin/runtime-status").Code; got != 200 {
+					t.Fatalf("runtime status: %d", got)
+				}
 				if got := get("/api/admin/v2/report/ip?site_id=1").Code; got != 403 {
 					t.Fatalf("cross-site IP: %d", got)
 				}
@@ -195,8 +198,9 @@ func TestBootstrapAdminLegacyBindingAndAccess(t *testing.T) {
 			}
 			for _, endpoint := range []struct{ method, path string }{
 				{"GET", "global-settings"}, {"PUT", "global-settings"}, {"GET", "runtime-settings"},
+				{"PUT", "login-settings"},
 				{"POST", "runtime-settings/test"}, {"PUT", "runtime-settings"}, {"GET", "ipdb-updates"},
-				{"PUT", "ipdb-updates"}, {"POST", "ipdb-updates"},
+				{"PUT", "ipdb-updates"}, {"POST", "ipdb-updates"}, {"GET", "runtime-status"}, {"PUT", "runtime-limits"},
 			} {
 				if got := adminRequest(handler, endpoint.method, "/api/admin/"+endpoint.path, session, "{}", true).Code; got != 403 {
 					t.Fatalf("%s %s: %d", endpoint.method, endpoint.path, got)

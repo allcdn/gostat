@@ -69,7 +69,7 @@ if redis.call('XLEN', KEYS[2]) >= tonumber(ARGV[5]) then
 	return redis.error_reply('DLQFULL dead-letter stream full')
 end
 local entry = redis.call('XRANGE', KEYS[1], ARGV[2], ARGV[2])
-local fields = {'_source_id', ARGV[2], '_attempts', ARGV[6], '_error', 'processing_failed'}
+	local fields = {'_source_id', ARGV[2], '_attempts', ARGV[6], '_error', 'processing_failed', '_error_code', ARGV[7]}
 for i = 1, #entry[1][2], 2 do
 	local key = entry[1][2][i]
 	if string.sub(key, 1, 1) ~= '_' and key ~= 'ip_address' then

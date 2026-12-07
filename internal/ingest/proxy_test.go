@@ -2,10 +2,51 @@ package ingest
 
 import (
 	"net/http/httptest"
+	"net/netip"
 	"testing"
 
 	"gostat/internal/domain"
 )
+
+func TestTrustedClientIPUsesValidatedHeaderChain(t *testing.T) {
+	trusted := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}
+	r := httptest.NewRequest("POST", "/api/collect", nil)
+	r.RemoteAddr = "10.0.0.2:1234"
+	r.Header.Set("Forwarded", `for=198.51.100.8, for=10.0.0.9`)
+	r.Header.Set("X-Forwarded-For", "203.0.113.9, 10.0.0.2")
+	r.Header.Set("X-Real-IP", "192.0.2.9")
+	got := ResolveTrustedClientIP(r, trusted)
+	if got.Source != "forwarded" || got.Addr.String() != "198.51.100.8" {
+		t.Fatalf("Forwarded client = %+v", got)
+	}
+
+	r.Header.Del("Forwarded")
+	got = ResolveTrustedClientIP(r, trusted)
+	if got.Source != "xff" || got.Addr.String() != "203.0.113.9" {
+		t.Fatalf("XFF client = %+v", got)
+	}
+
+	r.Header.Del("X-Forwarded-For")
+	got = ResolveTrustedClientIP(r, trusted)
+	if got.Source != "x_real_ip" || got.Addr.String() != "192.0.2.9" {
+		t.Fatalf("X-Real-IP client = %+v", got)
+	}
+}
+
+func TestTrustedClientIPRejectsUntrustedPeerAndMalformedChain(t *testing.T) {
+	trusted := []netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")}
+	r := httptest.NewRequest("POST", "/api/collect", nil)
+	r.RemoteAddr = "8.8.8.8:1234"
+	r.Header.Set("X-Forwarded-For", "1.1.1.1")
+	if got := ResolveTrustedClientIP(r, trusted); got.Source != "tcp" || got.Addr.String() != "8.8.8.8" {
+		t.Fatalf("untrusted peer used header: %+v", got)
+	}
+	r.RemoteAddr = "10.0.0.2:1234"
+	r.Header.Set("X-Forwarded-For", "1.1.1.1, invalid")
+	if got := ResolveTrustedClientIP(r, trusted); got.Source != "tcp" || got.Addr.String() != "10.0.0.2" {
+		t.Fatalf("malformed chain did not fall back: %+v", got)
+	}
+}
 
 func TestForwardedPriority(t *testing.T) {
 	r := httptest.NewRequest("POST", "/api/collect", nil)

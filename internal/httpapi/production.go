@@ -10,19 +10,20 @@ import (
 	"net/http"
 	"net/netip"
 	"strconv"
-	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"gostat/internal/config"
 	"gostat/internal/ingest"
-	redisrepo "gostat/internal/repository/redis"
 )
 
 const csrfCookieName = "gostat_csrf"
 
 const maxRateLimiterEntries = 100_000
+
+var requestSequence atomic.Uint64
 
 type rateWindow struct {
 	key   string
@@ -102,6 +103,28 @@ func (s *Server) ensureRuntimeDefaults() {
 	if s.ExportRatePerMinute <= 0 {
 		s.ExportRatePerMinute = config.DefaultExportRate
 	}
+	s.setRuntimeLimits(s.runtimeLimitDefaults())
+}
+
+func (s *Server) requestID(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := newRequestID()
+		w.Header().Set("X-Request-ID", id)
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), requestIDKey, id)))
+	})
+}
+
+func newRequestID() string {
+	var value [16]byte
+	if _, err := rand.Read(value[:]); err == nil {
+		return hex.EncodeToString(value[:])
+	}
+	return fmt.Sprintf("%x-%x", time.Now().UnixNano(), requestSequence.Add(1))
+}
+
+func requestIDFrom(r *http.Request) string {
+	value, _ := r.Context().Value(requestIDKey).(string)
+	return value
 }
 
 func csrfToken(r *http.Request) string {
@@ -114,23 +137,37 @@ func csrfToken(r *http.Request) string {
 	return ""
 }
 
-func (s *Server) issueCSRF(w http.ResponseWriter, r *http.Request) string {
-	if cookie, err := r.Cookie(csrfCookieName); err == nil && len(cookie.Value) == 64 {
-		return cookie.Value
+func (s *Server) issueCSRF(w http.ResponseWriter, r *http.Request) (string, error) {
+	if cookie, err := r.Cookie(csrfCookieName); err == nil && validCSRFToken(cookie.Value) {
+		return cookie.Value, nil
 	}
 	buf := make([]byte, 32)
-	_, _ = rand.Read(buf)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
 	token := hex.EncodeToString(buf)
 	http.SetCookie(w, &http.Cookie{
 		Name: csrfCookieName, Value: token, Path: "/", HttpOnly: false,
 		SameSite: http.SameSiteLaxMode, Secure: s.SecureCookies || r.TLS != nil, MaxAge: 7 * 24 * 3600,
 	})
-	return token
+	return token, nil
+}
+
+func validCSRFToken(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	_, err := hex.DecodeString(value)
+	return err == nil
 }
 
 func (s *Server) requireCSRF(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		token := s.issueCSRF(w, r)
+		token, err := s.issueCSRF(w, r)
+		if err != nil {
+			jsonError(w, http.StatusInternalServerError, "csrf_error", "无法创建请求校验令牌")
+			return
+		}
 		r = r.WithContext(context.WithValue(r.Context(), csrfKey, token))
 		switch r.Method {
 		case http.MethodGet, http.MethodHead, http.MethodOptions:
@@ -139,7 +176,8 @@ func (s *Server) requireCSRF(next http.Handler) http.Handler {
 		}
 		header := r.Header.Get("X-CSRF-Token")
 		cookie, err := r.Cookie(csrfCookieName)
-		if err != nil || header == "" || cookie.Value == "" || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(header)) != 1 {
+		if err != nil || !validCSRFToken(header) || !validCSRFToken(cookie.Value) ||
+			subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(header)) != 1 {
 			jsonError(w, http.StatusForbidden, "csrf_failed", "请求校验失败，请刷新页面后重试")
 			return
 		}
@@ -148,36 +186,10 @@ func (s *Server) requireCSRF(next http.Handler) http.Handler {
 }
 
 func (s *Server) rateIdentity(r *http.Request) ingest.ClientIP {
-	peer := ingest.ResolveClientIP(&http.Request{RemoteAddr: r.RemoteAddr})
-	if !s.TrustProxyHeaders || !s.trustedPeer(peer.Addr) {
-		return peer
+	if !s.TrustProxyHeaders {
+		return ingest.ResolveTrustedClientIP(r, nil)
 	}
-	// 安全判断统一使用一个入口地址头。从传输层对端向客户端方向遍历，
-	// 遇到第一个不可信的代理节点时停止。
-	lines := r.Header.Values("X-Forwarded-For")
-	for i := len(lines) - 1; i >= 0; i-- {
-		line := lines[i]
-		for {
-			k := strings.LastIndexByte(line, ',')
-			addr, err := netip.ParseAddr(strings.TrimSpace(line[k+1:]))
-			if err != nil || addr.Zone() != "" || addr.IsUnspecified() || addr.IsMulticast() {
-				return peer
-			}
-			addr = addr.Unmap()
-			if !s.trustedPeer(addr) {
-				version := 6
-				if addr.Is4() {
-					version = 4
-				}
-				return ingest.ClientIP{Addr: addr, Source: "xff", Version: version}
-			}
-			if k < 0 {
-				break
-			}
-			line = line[:k]
-		}
-	}
-	return peer
+	return ingest.ResolveTrustedClientIP(r, s.TrustedProxyCIDRs)
 }
 
 func (s *Server) trustedPeer(addr netip.Addr) bool {
@@ -190,18 +202,27 @@ func (s *Server) trustedPeer(addr netip.Addr) bool {
 }
 
 func (s *Server) collectSiteLimit(identity ingest.ClientIP) int {
+	limits := s.runtimeLimitSnapshot()
 	if identity.Source == "tcp" && (identity.Addr.IsPrivate() || identity.Addr.IsLoopback() || s.trustedPeer(identity.Addr)) {
 		// Docker 网关可能代表整个站点的流量。配额仅由传输层对端决定，
 		// 绝不由调用方提供的请求头决定。
-		return s.CollectPeerRatePerMinute
+		return limits.CollectPeerRatePerMinute
 	}
-	return s.CollectRatePerMinute
+	return limits.CollectRatePerMinute
 }
 
-func (s *Server) limitedRead(kind string, perMinute int, next http.HandlerFunc) http.HandlerFunc {
+func (s *Server) limitedRead(kind string, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		key := kind + ":" + strconv.FormatInt(userFrom(r).ID, 10)
-		if !s.adminReadLimiter.Allow(key, perMinute) {
+		userID := strconv.FormatInt(userFrom(r).ID, 10)
+		key := kind + ":" + userID
+		limits := s.runtimeLimitSnapshot()
+		perMinute := limits.QueryRatePerMinute
+		if kind == "export" {
+			perMinute = limits.ExportRatePerMinute
+		}
+		allowed := s.adminReadLimiter.Allow(key, perMinute)
+		s.recordRuntimeUsage(kind, userID, allowed)
+		if !allowed {
 			w.Header().Set("Retry-After", "60")
 			jsonError(w, http.StatusTooManyRequests, "rate_limited", "请求过于频繁，请稍后重试")
 			return
@@ -217,12 +238,15 @@ func collectCORS(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Vary", "Origin")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-Site-Key")
 		w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
+		w.Header().Set("Access-Control-Max-Age", "86400")
 	}
 }
 
 func (s *Server) loginAllowed(w http.ResponseWriter, r *http.Request) bool {
-	key := s.rateIdentity(r).Addr.String()
-	if !s.loginLimiter.Allow(key, s.LoginRatePerMinute) {
+	identity := s.rateIdentity(r).Addr.String()
+	allowed := s.loginLimiter.Allow(identity, s.runtimeLimitSnapshot().LoginRatePerMinute)
+	s.recordRuntimeUsage("login", identity, allowed)
+	if !allowed {
 		w.Header().Set("Retry-After", "60")
 		jsonError(w, http.StatusTooManyRequests, "rate_limited", "登录尝试过于频繁")
 		return false
@@ -256,32 +280,26 @@ func (s *Server) metrics(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
-	pipe := s.Queue.Client().Pipeline()
-	streamLen := pipe.XLen(ctx, redisrepo.StreamName)
-	pending := pipe.XPending(ctx, redisrepo.StreamName, redisrepo.GroupName)
-	dead := pipe.XLen(ctx, redisrepo.DeadLetterStream)
-	oldest := s.Queue.PipeOldestAgeMillis(ctx, pipe)
-	_, pipeErr := pipe.Exec(ctx)
-	ageMillis, ageErr := oldest.Int64()
-	if pipeErr != nil || ageErr != nil || pending.Val() == nil {
+	queue, err := s.Queue.Status(ctx)
+	if err != nil {
 		http.Error(w, "metrics unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	var users, sites int64
-	err := s.Store.DB().QueryRowContext(ctx, `SELECT
+	err = s.Store.DB().QueryRowContext(ctx, `SELECT
 		(SELECT COUNT(*) FROM users),
-		(SELECT COUNT(*) FROM sites WHERE deleted_at IS NULL)`).Scan(&users, &sites)
+		(SELECT COUNT(*) FROM sites)`).Scan(&users, &sites)
 	if err != nil {
 		http.Error(w, "metrics unavailable", http.StatusServiceUnavailable)
 		return
 	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
-	_, _ = fmt.Fprintf(w, "# HELP gostat_stream_len Current Redis stream length.\n# TYPE gostat_stream_len gauge\ngostat_stream_len %d\n", streamLen.Val())
-	_, _ = fmt.Fprintf(w, "# HELP gostat_stream_pending Pending consumer messages.\n# TYPE gostat_stream_pending gauge\ngostat_stream_pending %d\n", pending.Val().Count)
-	_, _ = fmt.Fprintf(w, "# HELP gostat_stream_oldest_age_seconds Time since Redis received the oldest entry in the ingestion stream.\n# TYPE gostat_stream_oldest_age_seconds gauge\ngostat_stream_oldest_age_seconds %g\n", float64(ageMillis)/1000)
+	_, _ = fmt.Fprintf(w, "# HELP gostat_stream_len Current Redis stream length.\n# TYPE gostat_stream_len gauge\ngostat_stream_len %d\n", queue.Length)
+	_, _ = fmt.Fprintf(w, "# HELP gostat_stream_pending Pending consumer messages.\n# TYPE gostat_stream_pending gauge\ngostat_stream_pending %d\n", queue.Pending)
+	_, _ = fmt.Fprintf(w, "# HELP gostat_stream_oldest_age_seconds Time since Redis received the oldest entry in the ingestion stream.\n# TYPE gostat_stream_oldest_age_seconds gauge\ngostat_stream_oldest_age_seconds %g\n", queue.OldestAge.Seconds())
 	_, _ = fmt.Fprintf(w, "# HELP gostat_users Total users.\n# TYPE gostat_users gauge\ngostat_users %d\n", users)
 	_, _ = fmt.Fprintf(w, "# HELP gostat_sites Active sites.\n# TYPE gostat_sites gauge\ngostat_sites %d\n", sites)
-	_, _ = fmt.Fprintf(w, "# HELP gostat_stream_dead Dead-letter messages.\n# TYPE gostat_stream_dead gauge\ngostat_stream_dead %d\n", dead.Val())
+	_, _ = fmt.Fprintf(w, "# HELP gostat_stream_dead Dead-letter messages.\n# TYPE gostat_stream_dead gauge\ngostat_stream_dead %d\n", queue.Dead)
 }
 
 func (s *Server) ready(w http.ResponseWriter, r *http.Request) {

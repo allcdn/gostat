@@ -59,7 +59,63 @@ func TestFreshDatabaseMigration(t *testing.T) {
 	if !foundUsername {
 		t.Fatal("fresh database missing username column")
 	}
+	siteColumns, err := db.QueryContext(ctx, `SHOW COLUMNS FROM sites`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer siteColumns.Close()
+	foundEpoch, foundClearing := false, false
+	foundLegacyRetention := false
+	for siteColumns.Next() {
+		var field, columnType string
+		var nullable, key string
+		var defaultValue sql.NullString
+		var extra string
+		if err := siteColumns.Scan(&field, &columnType, &nullable, &key, &defaultValue, &extra); err != nil {
+			t.Fatal(err)
+		}
+		switch field {
+		case "analytics_epoch":
+			foundEpoch = true
+		case "clearing_at":
+			foundClearing = true
+		case "deleted_at":
+			t.Fatal("fresh database still contains deleted_at")
+		case "raw_event_retention_days", "detail_retention_days", "aggregate_retention_days", "ip_fact_retention_days", "visitor_retention_days":
+			foundLegacyRetention = true
+		}
+	}
+	if !foundEpoch || !foundClearing || foundLegacyRetention {
+		t.Fatal("fresh database has incorrect site data clear or legacy retention columns")
+	}
+	var redundantTables int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.TABLES
+		WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN
+		('event_definitions','event_facts','conversion_definitions','conversion_facts','click_facts','report_bookmarks')`).Scan(&redundantTables); err != nil || redundantTables != 0 {
+		t.Fatalf("redundant tables=%d err=%v", redundantTables, err)
+	}
+	var redundantIndexes int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.STATISTICS
+		WHERE TABLE_SCHEMA=DATABASE() AND
+		((TABLE_NAME='sessions' AND INDEX_NAME='idx_sessions_site_visitor') OR
+		 (TABLE_NAME='hourly_metrics' AND INDEX_NAME='idx_hourly_bucket') OR
+		 (TABLE_NAME='sites' AND INDEX_NAME='idx_sites_domain'))`).Scan(&redundantIndexes); err != nil || redundantIndexes != 0 {
+		t.Fatalf("redundant indexes=%d err=%v", redundantIndexes, err)
+	}
 	store := &Store{db: db}
+	loginSuffix, err := store.AdminLoginSuffix(ctx)
+	if err != nil || loginSuffix != domain.DefaultAdminLoginSuffix {
+		t.Fatalf("default admin login suffix=%q err=%v", loginSuffix, err)
+	}
+	if saved, err := store.SaveAdminLoginSuffix(ctx, "manage-test-7f3k"); err != nil || saved != "manage-test-7f3k" {
+		t.Fatalf("save admin login suffix=%q err=%v", saved, err)
+	}
+	if loginSuffix, err = store.AdminLoginSuffix(ctx); err != nil || loginSuffix != "manage-test-7f3k" {
+		t.Fatalf("read admin login suffix=%q err=%v", loginSuffix, err)
+	}
+	defer func() {
+		_, _ = store.SaveAdminLoginSuffix(context.Background(), domain.DefaultAdminLoginSuffix)
+	}()
 	settings, err := store.GlobalSettings(ctx)
 	if err != nil {
 		t.Fatalf("read default global settings: %v", err)
@@ -98,6 +154,29 @@ func TestFreshDatabaseMigration(t *testing.T) {
 		settings.IPFactRetentionDays != updated.IPFactRetentionDays ||
 		settings.VisitorRetentionDays != updated.VisitorRetentionDays {
 		t.Fatalf("updated global settings = %+v, want %+v", settings, updated)
+	}
+
+	defaultLimits := domain.RuntimeLimits{
+		CollectRatePerMinute: 600, CollectPeerRatePerMinute: 240000,
+		LoginRatePerMinute: 20, QueryRatePerMinute: 240, ExportRatePerMinute: 12,
+	}
+	limits, err := store.RuntimeLimits(ctx, defaultLimits)
+	if err != nil || limits != defaultLimits {
+		t.Fatalf("default runtime limits = %+v, %v", limits, err)
+	}
+	updatedLimits := domain.RuntimeLimits{
+		CollectRatePerMinute: 1200, CollectPeerRatePerMinute: 480000,
+		LoginRatePerMinute: 30, QueryRatePerMinute: 360, ExportRatePerMinute: 18,
+	}
+	if err := store.SaveRuntimeLimits(ctx, updatedLimits); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = store.SaveRuntimeLimits(context.Background(), defaultLimits)
+	}()
+	limits, err = store.RuntimeLimits(ctx, defaultLimits)
+	if err != nil || limits != updatedLimits {
+		t.Fatalf("updated runtime limits = %+v, %v", limits, err)
 	}
 }
 
@@ -206,7 +285,7 @@ func TestPageViewIngestRecordsFirstVisitWithoutCountingPageViews(t *testing.T) {
 		t.Fatal(err)
 	}
 	leave := func(page, session, id string, ms int64) error {
-		return store.ApplySessionPageLeave(ctx, siteID, session, page, id, ms, 0, now.Add(time.Second))
+		return store.ApplySessionPageLeave(ctx, siteID, 0, session, page, id, ms, 0, now.Add(time.Second))
 	}
 	if err := leave("later", "later-session", "early-leave", 9); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("leave before PV must be retriable: %v", err)

@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +25,37 @@ func TestSecurityHeaders(t *testing.T) {
 	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatal("missing nosniff header")
 	}
+	if rec.Header().Get("Permissions-Policy") == "" {
+		t.Fatal("missing permissions policy")
+	}
+	if csp := rec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "script-src 'self'") ||
+		strings.Contains(csp, "script-src 'self' 'unsafe-inline'") {
+		t.Fatalf("admin CSP permits inline scripts: %q", csp)
+	}
+
+	login := httptest.NewRecorder()
+	handler.ServeHTTP(login, httptest.NewRequest(http.MethodGet, "/login", nil))
+	if csp := login.Header().Get("Content-Security-Policy"); strings.Contains(csp, "unsafe-inline") {
+		t.Fatalf("login CSP contains inline allowances: %q", csp)
+	}
+
+	api := httptest.NewRecorder()
+	handler.ServeHTTP(api, httptest.NewRequest(http.MethodPost, "/api/collect", nil))
+	if api.Header().Get("Cache-Control") != "no-store" || api.Header().Get("Content-Security-Policy") != "" ||
+		api.Header().Get("Permissions-Policy") != "" {
+		t.Fatalf("API headers = %v", api.Header())
+	}
+}
+
+func TestLoginPageUsesStrictContentSecurityPolicy(t *testing.T) {
+	s := &Server{}
+	response := httptest.NewRecorder()
+	s.loginPage(response, httptest.NewRequest(http.MethodGet, "/xionger549", nil))
+	csp := response.Header().Get("Content-Security-Policy")
+	if response.Code != http.StatusOK || strings.Contains(csp, "unsafe-inline") ||
+		!strings.Contains(csp, "script-src 'self'") || !strings.Contains(csp, "frame-ancestors 'none'") {
+		t.Fatalf("login page status=%d csp=%q", response.Code, csp)
+	}
 }
 
 func TestCollectPreflightWorksWithoutSiteOrJSON(t *testing.T) {
@@ -44,6 +76,9 @@ func TestCollectPreflightWorksWithoutSiteOrJSON(t *testing.T) {
 	if got := response.Header().Get("Access-Control-Allow-Methods"); !strings.Contains(got, "POST") {
 		t.Fatalf("allowed methods = %q", got)
 	}
+	if got := response.Header().Get("Access-Control-Max-Age"); got != "86400" {
+		t.Fatalf("preflight max age = %q", got)
+	}
 }
 
 func TestStaticAssetsEmbeddedFromWeb(t *testing.T) {
@@ -55,6 +90,8 @@ func TestStaticAssetsEmbeddedFromWeb(t *testing.T) {
 	}{
 		{path: "/assets/app.js", contentType: "application/javascript"},
 		{path: "/assets/app.css", contentType: "text/css"},
+		{path: "/assets/login.js", contentType: "application/javascript"},
+		{path: "/assets/tracker-test.js", contentType: "application/javascript"},
 		{path: "/assets/tracker.js", contentType: "application/javascript"},
 	}
 	for _, asset := range assets {
@@ -74,12 +111,18 @@ func TestStaticAssetsEmbeddedFromWeb(t *testing.T) {
 			if etag == "" || rec.Header().Get("Content-Length") != strconv.Itoa(rec.Body.Len()) {
 				t.Fatal("missing cache validator or incorrect body length")
 			}
+			if rec.Header().Get("Cache-Control") != "public, max-age=300" {
+				t.Fatalf("unversioned cache control = %q", rec.Header().Get("Cache-Control"))
+			}
 			revalidated := httptest.NewRequest(http.MethodGet, asset.path+"?v=test", nil)
 			revalidated.Header.Set("If-None-Match", "W/"+etag)
 			cached := httptest.NewRecorder()
 			handler.ServeHTTP(cached, revalidated)
 			if cached.Code != http.StatusNotModified || cached.Body.Len() != 0 || cached.Header().Get("ETag") != etag {
 				t.Fatalf("revalidated asset returned %d (%d bytes)", cached.Code, cached.Body.Len())
+			}
+			if cached.Header().Get("Cache-Control") != "public, max-age=31536000, immutable" {
+				t.Fatalf("versioned cache control = %q", cached.Header().Get("Cache-Control"))
 			}
 			head := httptest.NewRecorder()
 			handler.ServeHTTP(head, httptest.NewRequest(http.MethodHead, asset.path, nil))
@@ -166,6 +209,50 @@ func TestGeoStatusReadyWithoutResolver(t *testing.T) {
 	s := &Server{}
 	if s.geoStatusReady() {
 		t.Fatal("server without resolver must not report geo ready")
+	}
+}
+
+func TestNormalizeSiteFields(t *testing.T) {
+	name, domainName, timezone, err := normalizeSiteFields(" 测试站点 ", " Example.COM ", "")
+	if err != nil || name != "测试站点" || domainName != "example.com" || timezone != "Asia/Shanghai" {
+		t.Fatalf("normalized fields = %q %q %q %v", name, domainName, timezone, err)
+	}
+	for _, test := range []struct{ name, domain, timezone string }{
+		{"", "example.com", "Asia/Shanghai"},
+		{strings.Repeat("站", 121), "example.com", "Asia/Shanghai"},
+		{"站点", "https://example.com/path", "Asia/Shanghai"},
+		{"站点", "example.com", "Mars/Olympus"},
+	} {
+		if _, _, _, err := normalizeSiteFields(test.name, test.domain, test.timezone); err == nil {
+			t.Fatalf("accepted invalid site fields %+v", test)
+		}
+	}
+}
+
+func TestHealthDoesNotDependOnDatabaseOrRedis(t *testing.T) {
+	response := httptest.NewRecorder()
+	(&Server{}).health(response, httptest.NewRequest(http.MethodGet, "/api/health", nil))
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"status":"ok"`) {
+		t.Fatalf("health response = %d %s", response.Code, response.Body.String())
+	}
+}
+
+func TestReportErrorDistinguishesCancellationAndTimeout(t *testing.T) {
+	cancelled := httptest.NewRequest(http.MethodGet, "/api/admin/v2/report/trend", nil).WithContext(context.Background())
+	cancelContext, cancel := context.WithCancel(cancelled.Context())
+	cancel()
+	cancelled = cancelled.WithContext(cancelContext)
+	cancelledResponse := httptest.NewRecorder()
+	reportError(cancelledResponse, cancelled, "trend", context.Canceled)
+	if cancelledResponse.Body.Len() != 0 {
+		t.Fatalf("cancelled request body = %q", cancelledResponse.Body.String())
+	}
+
+	timedOut := httptest.NewRequest(http.MethodGet, "/api/admin/v2/report/trend", nil)
+	timedOutResponse := httptest.NewRecorder()
+	reportError(timedOutResponse, timedOut, "trend", context.DeadlineExceeded)
+	if timedOutResponse.Code != http.StatusGatewayTimeout {
+		t.Fatalf("timeout status = %d", timedOutResponse.Code)
 	}
 }
 

@@ -17,6 +17,7 @@ func TestNormalizeRedactsSensitiveQueryAndExtractsSearch(t *testing.T) {
 		EventName: "page_view", URL: "https://example.com/a?token=secret&ok=1",
 		Path: "/a", Host: "example.com", Referrer: "https://www.baidu.com/s?wd=gostat",
 		IP: "114.114.114.114", ClientTime: time.Now().UTC(),
+		UserAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0.0.0 Safari/537.36",
 	}, site)
 	if err != nil {
 		t.Fatal(err)
@@ -32,6 +33,19 @@ func TestNormalizeRedactsSensitiveQueryAndExtractsSearch(t *testing.T) {
 	}
 	if got := ev.IngestMessage()["ip_address"]; got != "114.114.114.114" {
 		t.Fatalf("stream ip_address = %#v", got)
+	}
+	if got := ev.IngestMessage()["user_agent"]; got != ev.UserAgent || got == "" {
+		t.Fatalf("stream user_agent = %#v", got)
+	}
+}
+
+func TestCleanUserAgentRemovesControlsAndBoundsLength(t *testing.T) {
+	if got, want := cleanUserAgent("  Mozilla/5.0\tChrome/126\x00  "), "Mozilla/5.0Chrome/126"; got != want {
+		t.Fatalf("cleanUserAgent control characters = %q, want %q", got, want)
+	}
+	value := strings.Repeat("界", 2050)
+	if got := cleanUserAgent(value); len([]rune(got)) != 2048 {
+		t.Fatalf("cleanUserAgent length = %d, want 2048", len([]rune(got)))
 	}
 }
 
@@ -110,8 +124,24 @@ func TestNormalizeSourcePathDropsQueryButKeepsAbsoluteURL(t *testing.T) {
 }
 
 func TestClassifyRegularChromeIsNotRobot(t *testing.T) {
-	if isRobot("Mozilla/5.0 Chrome/120.0 Safari/537.36") {
+	if classifyUserAgent("Mozilla/5.0 Chrome/120.0 Safari/537.36").Robot != "" {
 		t.Fatal("regular Chrome must not be classified as robot")
+	}
+}
+
+func TestNormalizeKeepsCubotAsHumanTraffic(t *testing.T) {
+	processor := Processor{HMACSecret: []byte("01234567890123456789012345678901")}
+	event, err := processor.Normalize(domain.Event{
+		EventID: "cubot-event", PageViewID: "cubot-view", VisitorID: "cubot-visitor", SessionID: "cubot-session",
+		EventName: "page_view", URL: "https://example.com/article", Path: "/article", Host: "example.com",
+		UserAgent: "Mozilla/5.0 (Linux; Android 9; CUBOT X19) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36",
+		IP:        "114.114.114.114",
+	}, domain.Site{ID: 7, Timezone: "Asia/Shanghai"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if event.IsRobot || event.Device != "mobile" || event.OS != "Android" || event.Browser != "Chrome" {
+		t.Fatalf("CUBOT classification = %+v", event)
 	}
 }
 
@@ -131,12 +161,201 @@ func TestRobotClassificationUsesSearchCrawlerName(t *testing.T) {
 	tests := map[string]string{
 		"Mozilla/5.0 (compatible; Baiduspider/2.0; +http://www.baidu.com/search/spider.html)": "百度蜘蛛",
 		"Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)":            "Googlebot",
-		"Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36":         "其他蜘蛛/爬虫",
+		"Mozilla/5.0 (compatible; GPTBot/1.0; +https://openai.com/gptbot)":                    "OpenAI 爬虫",
+		"Mozilla/5.0 (compatible; AcmeBot/1.0; +https://example.com/bot)":                     "其他蜘蛛/爬虫",
 	}
 	for ua, want := range tests {
-		if got := classifyRobot(ua); got != want {
-			t.Fatalf("classifyRobot(%q) = %q, want %q", ua, got, want)
+		if got := classifyUserAgent(ua).Robot; got != want {
+			t.Fatalf("classifyUserAgent(%q).Robot = %q, want %q", ua, got, want)
 		}
+	}
+}
+
+func TestClassifyUserAgent(t *testing.T) {
+	tests := []struct {
+		name, ua, device, os, browser, robot string
+	}{
+		{
+			name:    "Windows Chrome",
+			ua:      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36",
+			device:  "desktop",
+			os:      "Windows",
+			browser: "Chrome",
+		},
+		{
+			name:    "CUBOT Android is not a bot",
+			ua:      "Mozilla/5.0 (Linux; Android 9; CUBOT X19) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36",
+			device:  "mobile",
+			os:      "Android",
+			browser: "Chrome",
+		},
+		{
+			name:    "Android tablet without mobile token",
+			ua:      "Mozilla/5.0 (Linux; Android 13; SM-X700) AppleWebKit/537.36 Chrome/125.0.0.0 Safari/537.36",
+			device:  "tablet",
+			os:      "Android",
+			browser: "Chrome",
+		},
+		{
+			name:    "iPad",
+			ua:      "Mozilla/5.0 (iPad; CPU OS 17_5 like Mac OS X) AppleWebKit/605.1.15 Version/17.5 Mobile/15E148 Safari/604.1",
+			device:  "tablet",
+			os:      "iPadOS",
+			browser: "Safari",
+		},
+		{
+			name:    "iPad desktop mode",
+			ua:      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15) AppleWebKit/605.1.15 Version/17.5 Mobile/15E148 Safari/604.1",
+			device:  "tablet",
+			os:      "iPadOS",
+			browser: "Safari",
+		},
+		{
+			name:    "iPhone WeChat",
+			ua:      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 MicroMessenger/8.0.49",
+			device:  "mobile",
+			os:      "iOS",
+			browser: "微信",
+		},
+		{
+			name:    "Samsung Internet",
+			ua:      "Mozilla/5.0 (Linux; Android 14; SM-S9210) AppleWebKit/537.36 Chrome/125.0.0.0 Mobile Safari/537.36 SamsungBrowser/25.0",
+			device:  "mobile",
+			os:      "Android",
+			browser: "Samsung Internet",
+		},
+		{
+			name:    "Edge iOS",
+			ua:      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 EdgiOS/126.0",
+			device:  "mobile",
+			os:      "iOS",
+			browser: "Edge",
+		},
+		{
+			name:    "Firefox iOS",
+			ua:      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 FxiOS/127.0",
+			device:  "mobile",
+			os:      "iOS",
+			browser: "Firefox",
+		},
+		{
+			name:    "QQ browser",
+			ua:      "Mozilla/5.0 (Linux; Android 13; V2244A) AppleWebKit/537.36 Chrome/114.0.0.0 Mobile Safari/537.36 MQQBrowser/14.6",
+			device:  "mobile",
+			os:      "Android",
+			browser: "QQ 浏览器",
+		},
+		{
+			name:    "UC browser",
+			ua:      "Mozilla/5.0 (Linux; U; Android 12; zh-CN; V2134A) AppleWebKit/537.36 Version/4.0 Chrome/100.0.0.0 Mobile Safari/537.36 UCBrowser/15.5",
+			device:  "mobile",
+			os:      "Android",
+			browser: "UC 浏览器",
+		},
+		{
+			name:    "Android WebView",
+			ua:      "Mozilla/5.0 (Linux; Android 13; Pixel 7; wv) AppleWebKit/537.36 Version/4.0 Chrome/125.0.0.0 Mobile Safari/537.36",
+			device:  "mobile",
+			os:      "Android",
+			browser: "WebView",
+		},
+		{
+			name:    "iOS WebView",
+			ua:      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+			device:  "mobile",
+			os:      "iOS",
+			browser: "WebView",
+		},
+		{
+			name:    "360 browser",
+			ua:      "Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 Chrome/86.0.4240.198 Safari/537.36 QIHU 360SE",
+			device:  "desktop",
+			os:      "Windows",
+			browser: "360 浏览器",
+		},
+		{
+			name:    "ChromeOS",
+			ua:      "Mozilla/5.0 (X11; CrOS x86_64 15917.71.0) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
+			device:  "desktop",
+			os:      "ChromeOS",
+			browser: "Chrome",
+		},
+		{
+			name:    "HarmonyOS",
+			ua:      "Mozilla/5.0 (Phone; HarmonyOS 4.0) AppleWebKit/537.36 Chrome/114.0.0.0 Mobile Safari/537.36",
+			device:  "mobile",
+			os:      "HarmonyOS",
+			browser: "Chrome",
+		},
+		{
+			name:    "Windows Phone",
+			ua:      "Mozilla/5.0 (Mobile; Windows Phone 10.0; Android 4.2.1; ARM; Touch; rv:11.0) like Android 4.1.1",
+			device:  "mobile",
+			os:      "Windows Phone",
+			browser: "unknown",
+		},
+		{
+			name:    "Smart TV",
+			ua:      "Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 Chrome/79.0.3945.79 Safari/537.36",
+			device:  "other",
+			os:      "webOS",
+			browser: "Chrome",
+		},
+		{
+			name:    "Xbox console",
+			ua:      "Mozilla/5.0 (Windows NT 10.0; Win64; x64; Xbox; Xbox One) AppleWebKit/537.36 Chrome/70.0 Safari/537.36 Edge/18.19041",
+			device:  "other",
+			os:      "Xbox",
+			browser: "Edge",
+		},
+		{
+			name:    "Apple Watch",
+			ua:      "Mozilla/5.0 (Apple Watch; CPU WatchOS 10_5 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+			device:  "other",
+			os:      "watchOS",
+			browser: "Safari",
+		},
+		{
+			name:    "Yandex Browser is not a bot",
+			ua:      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 YaBrowser/24.4 Safari/537.36",
+			device:  "desktop",
+			os:      "Windows",
+			browser: "Yandex Browser",
+		},
+		{
+			name:    "Baidu spider",
+			ua:      "Mozilla/5.0 (compatible; Baiduspider/2.0; +http://www.baidu.com/search/spider.html)",
+			device:  "other",
+			os:      "unknown",
+			browser: "unknown",
+			robot:   "百度蜘蛛",
+		},
+		{
+			name:    "unknown bot product",
+			ua:      "AcmeBot/1.0 (+https://example.com/bot)",
+			device:  "other",
+			os:      "unknown",
+			browser: "unknown",
+			robot:   "其他蜘蛛/爬虫",
+		},
+		{
+			name:    "empty user agent",
+			ua:      "",
+			device:  "other",
+			os:      "unknown",
+			browser: "unknown",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got := classifyUserAgent(test.ua)
+			if got.Device != test.device || got.OS != test.os || got.Browser != test.browser || got.Robot != test.robot {
+				t.Fatalf("classifyUserAgent(%q) = %+v", test.ua, got)
+			}
+			if (got.Robot != "") != (test.robot != "") {
+				t.Fatalf("classifyUserAgent(%q) returned inconsistent robot state %+v", test.ua, got)
+			}
+		})
 	}
 }
 
@@ -144,5 +363,24 @@ func TestSearchDetails(t *testing.T) {
 	engine, keyword := searchDetails("https://www.baidu.com/s?wd=%E7%BB%9F%E8%AE%A1")
 	if engine != "百度" || keyword != "统计" {
 		t.Fatalf("unexpected search details: %q %q", engine, keyword)
+	}
+}
+
+func BenchmarkClassifyUserAgent(b *testing.B) {
+	cases := []struct {
+		name string
+		ua   string
+	}{
+		{"chrome-windows", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36"},
+		{"wechat-ios", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 MicroMessenger/8.0.49"},
+		{"googlebot", "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"},
+	}
+	for _, test := range cases {
+		b.Run(test.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				classifyUserAgent(test.ua)
+			}
+		})
 	}
 }

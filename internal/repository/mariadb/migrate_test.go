@@ -169,6 +169,100 @@ func TestVisitDetailCursorMigration(t *testing.T) {
 	}
 }
 
+func TestVisitDetailContextMigration(t *testing.T) {
+	body, err := os.ReadFile("../../../migrations/018_visit_detail_context.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(body)
+	for _, want := range []string{
+		"ADD COLUMN IF NOT EXISTS user_agent VARCHAR(2048)",
+		"idx_sessions_site_visitor_time",
+		"first_source_type VARCHAR(32)",
+		"first_source_domain VARCHAR(255)",
+		"first_referrer VARCHAR(2048)",
+		"ROW_NUMBER() OVER (PARTITION BY s.site_id,s.visitor_key",
+	} {
+		if !strings.Contains(source, want) {
+			t.Fatalf("visit detail context migration missing %q", want)
+		}
+	}
+}
+
+func TestSiteDataClearMigrationRemovesSoftDelete(t *testing.T) {
+	body, err := os.ReadFile("../../../migrations/019_site_data_clear.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(body)
+	for _, want := range []string{
+		"analytics_epoch BIGINT UNSIGNED",
+		"clearing_at DATETIME(3)",
+		"CREATE TABLE IF NOT EXISTS site_data_clear_jobs",
+		"DELETE FROM sites WHERE deleted_at IS NOT NULL",
+		"DROP INDEX IF EXISTS idx_sites_deleted",
+		"DROP COLUMN IF EXISTS deleted_at",
+	} {
+		if !strings.Contains(source, want) {
+			t.Fatalf("site data clear migration missing %q", want)
+		}
+	}
+}
+
+func TestSchemaCleanupMigrationDropsRedundantObjects(t *testing.T) {
+	body, err := os.ReadFile("../../../migrations/020_schema_cleanup.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(body)
+	for _, want := range []string{
+		"DROP INDEX IF EXISTS idx_sessions_site_visitor",
+		"DROP INDEX IF EXISTS idx_hourly_bucket",
+		"DROP INDEX IF EXISTS idx_sites_domain",
+		"DROP COLUMN IF EXISTS raw_event_retention_days",
+		"DROP TABLE IF EXISTS click_facts",
+		"DROP TABLE IF EXISTS conversion_facts",
+		"DROP TABLE IF EXISTS conversion_definitions",
+		"DROP TABLE IF EXISTS event_facts",
+		"DROP TABLE IF EXISTS event_definitions",
+		"DROP TABLE IF EXISTS report_bookmarks",
+	} {
+		if !strings.Contains(source, want) {
+			t.Fatalf("schema cleanup migration missing %q", want)
+		}
+	}
+}
+
+func TestAdminLoginSuffixMigration(t *testing.T) {
+	body, err := os.ReadFile("../../../migrations/021_admin_login_suffix.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(body)
+	for _, want := range []string{
+		"INSERT INTO app_settings(setting_key,setting_value,updated_at)",
+		"VALUES('admin_login_suffix','',UTC_TIMESTAMP(3))",
+		"ON DUPLICATE KEY UPDATE setting_key=VALUES(setting_key)",
+	} {
+		if !strings.Contains(source, want) {
+			t.Fatalf("admin login suffix migration missing %q", want)
+		}
+	}
+	rollback, err := os.ReadFile("../../../scripts/rollback-021-admin-login-suffix.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rollbackSource := string(rollback)
+	for _, want := range []string{
+		"DELETE FROM app_settings WHERE setting_key='admin_login_suffix'",
+		"DELETE FROM schema_migrations WHERE version='021_admin_login_suffix'",
+	} {
+		if !strings.Contains(rollbackSource, want) {
+			t.Fatalf("admin login suffix rollback missing %q", want)
+		}
+	}
+}
+
 func TestRobotFactsStayOutsideFirstSeenAndIPDimensions(t *testing.T) {
 	body, err := os.ReadFile("ingest.go")
 	if err != nil {

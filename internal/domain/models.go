@@ -1,7 +1,6 @@
 package domain
 
 import (
-	"encoding/json"
 	"strconv"
 	"time"
 )
@@ -16,19 +15,29 @@ type User struct {
 	CreatedAt time.Time `json:"created_at"`
 }
 
+type SiteDataClearJob struct {
+	ID          int64      `json:"id"`
+	SiteID      int64      `json:"site_id"`
+	Status      string     `json:"status"`
+	DeletedRows int64      `json:"deleted_rows"`
+	Attempts    int        `json:"attempts"`
+	CreatedAt   time.Time  `json:"created_at"`
+	StartedAt   *time.Time `json:"started_at,omitempty"`
+	FinishedAt  *time.Time `json:"finished_at,omitempty"`
+	RequestedBy int64      `json:"-"`
+	ErrorText   string     `json:"-"`
+}
+
 type Site struct {
-	ID                     int64     `json:"id"`
-	Name                   string    `json:"name"`
-	Domain                 string    `json:"domain"`
-	Timezone               string    `json:"timezone"`
-	PublicKey              string    `json:"public_key"`
-	RawEventRetentionDays  int       `json:"raw_event_retention_days"`
-	DetailRetentionDays    int       `json:"detail_retention_days"`
-	AggregateRetentionDays int       `json:"aggregate_retention_days"`
-	IPFactRetentionDays    int       `json:"ip_fact_retention_days"`
-	VisitorRetentionDays   int       `json:"visitor_retention_days"`
-	CreatedAt              time.Time `json:"created_at"`
-	UpdatedAt              time.Time `json:"updated_at"`
+	ID             int64      `json:"id"`
+	Name           string     `json:"name"`
+	Domain         string     `json:"domain"`
+	Timezone       string     `json:"timezone"`
+	PublicKey      string     `json:"public_key"`
+	AnalyticsEpoch uint64     `json:"-"`
+	ClearingAt     *time.Time `json:"clearing_at,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
 }
 
 type GlobalSettings struct {
@@ -38,6 +47,14 @@ type GlobalSettings struct {
 	IPFactRetentionDays    int       `json:"ip_fact_retention_days"`
 	VisitorRetentionDays   int       `json:"visitor_retention_days"`
 	UpdatedAt              time.Time `json:"updated_at"`
+}
+
+type RuntimeLimits struct {
+	CollectRatePerMinute     int `json:"collect_rate_per_minute"`
+	CollectPeerRatePerMinute int `json:"collect_peer_rate_per_minute"`
+	LoginRatePerMinute       int `json:"login_rate_per_minute"`
+	QueryRatePerMinute       int `json:"query_rate_per_minute"`
+	ExportRatePerMinute      int `json:"export_rate_per_minute"`
 }
 
 func DefaultGlobalSettings() GlobalSettings {
@@ -51,61 +68,53 @@ func DefaultGlobalSettings() GlobalSettings {
 }
 
 type Event struct {
-	SiteTimezone    string          `json:"-"`
-	SiteKey         string          `json:"site_id"`
-	SiteID          int64           `json:"-"`
-	EventID         string          `json:"event_id"`
-	PageViewID      string          `json:"page_view_id"`
-	EventName       string          `json:"event_name"`
-	URL             string          `json:"url"`
-	Path            string          `json:"path"`
-	Host            string          `json:"host"`
-	Referrer        string          `json:"referrer"`
-	Title           string          `json:"title"`
-	ClientTime      time.Time       `json:"client_time"`
-	VisitorID       string          `json:"visitor_id"`
-	SessionID       string          `json:"session_id"`
-	Screen          string          `json:"screen"`
-	Language        string          `json:"language"`
-	EventType       string          `json:"event_type"`
-	DurationMS      int64           `json:"duration_ms"`
-	ScrollDepth     int             `json:"scroll_depth"`
-	ReceivedAt      time.Time       `json:"-"`
-	UserAgent       string          `json:"-"`
-	IP              string          `json:"-"`
-	IPVersion       int             `json:"-"`
-	IPSource        string          `json:"-"`
-	IPHash          string          `json:"-"`
-	GeoCountry      string          `json:"-"`
-	GeoRegion       string          `json:"-"`
-	GeoCity         string          `json:"-"`
-	GeoDistrict     string          `json:"-"`
-	GeoISP          string          `json:"-"`
-	GeoStatus       string          `json:"-"`
-	Device          string          `json:"-"`
-	OS              string          `json:"-"`
-	Browser         string          `json:"-"`
-	SourceType      string          `json:"-"`
-	SourceDomain    string          `json:"-"`
-	SourcePath      string          `json:"-"`
-	SearchEngine    string          `json:"-"`
-	SearchKeyword   string          `json:"-"`
-	IsRobot         bool            `json:"-"`
-	Payload         json.RawMessage `json:"-"`
-	EventKey        string          `json:"event_key,omitempty"`
-	EventProperties json.RawMessage `json:"properties,omitempty"`
-	ConversionKey   string          `json:"conversion_key,omitempty"`
-	ConversionStep  int             `json:"conversion_step,omitempty"`
-	ClickXPercent   float64         `json:"click_x_percent,omitempty"`
-	ClickYPercent   float64         `json:"click_y_percent,omitempty"`
-	ViewportWidth   int             `json:"viewport_width,omitempty"`
-	ViewportHeight  int             `json:"viewport_height,omitempty"`
-	TargetSelector  string          `json:"target_selector,omitempty"`
+	SiteTimezone   string    `json:"-"`
+	SiteKey        string    `json:"site_id"`
+	SiteID         int64     `json:"-"`
+	AnalyticsEpoch uint64    `json:"-"`
+	EventID        string    `json:"event_id"`
+	PageViewID     string    `json:"page_view_id"`
+	EventName      string    `json:"event_name"`
+	URL            string    `json:"url"`
+	Path           string    `json:"path"`
+	Host           string    `json:"host"`
+	Referrer       string    `json:"referrer"`
+	Title          string    `json:"title"`
+	ClientTime     time.Time `json:"client_time"`
+	VisitorID      string    `json:"visitor_id"`
+	SessionID      string    `json:"session_id"`
+	Screen         string    `json:"screen"`
+	Language       string    `json:"language"`
+	EventType      string    `json:"event_type"`
+	DurationMS     int64     `json:"duration_ms"`
+	ScrollDepth    int       `json:"scroll_depth"`
+	ReceivedAt     time.Time `json:"-"`
+	UserAgent      string    `json:"-"`
+	IP             string    `json:"-"`
+	IPVersion      int       `json:"-"`
+	IPSource       string    `json:"-"`
+	IPHash         string    `json:"-"`
+	GeoCountry     string    `json:"-"`
+	GeoRegion      string    `json:"-"`
+	GeoCity        string    `json:"-"`
+	GeoDistrict    string    `json:"-"`
+	GeoISP         string    `json:"-"`
+	GeoStatus      string    `json:"-"`
+	Device         string    `json:"-"`
+	OS             string    `json:"-"`
+	Browser        string    `json:"-"`
+	SourceType     string    `json:"-"`
+	SourceDomain   string    `json:"-"`
+	SourcePath     string    `json:"-"`
+	SearchEngine   string    `json:"-"`
+	SearchKeyword  string    `json:"-"`
+	IsRobot        bool      `json:"-"`
 }
 
 func (e Event) IngestMessage() map[string]any {
 	return map[string]any{
 		"site_id":         strconv.FormatInt(e.SiteID, 10),
+		"analytics_epoch": strconv.FormatUint(e.AnalyticsEpoch, 10),
 		"timezone":        e.SiteTimezone,
 		"event_id":        e.EventID,
 		"page_view_id":    e.PageViewID,
@@ -124,6 +133,7 @@ func (e Event) IngestMessage() map[string]any {
 		"device":          e.Device,
 		"os":              e.OS,
 		"browser":         e.Browser,
+		"user_agent":      e.UserAgent,
 		"screen":          e.Screen,
 		"language":        e.Language,
 		"ip_hash":         e.IPHash,
@@ -140,14 +150,5 @@ func (e Event) IngestMessage() map[string]any {
 		"scroll_depth":    strconv.Itoa(e.ScrollDepth),
 		"visitor_key":     e.VisitorID,
 		"session_key":     e.SessionID,
-		"event_key":       e.EventKey,
-		"properties":      string(e.EventProperties),
-		"conversion_key":  e.ConversionKey,
-		"conversion_step": strconv.Itoa(e.ConversionStep),
-		"click_x_percent": strconv.FormatFloat(e.ClickXPercent, 'f', 3, 64),
-		"click_y_percent": strconv.FormatFloat(e.ClickYPercent, 'f', 3, 64),
-		"viewport_width":  strconv.Itoa(e.ViewportWidth),
-		"viewport_height": strconv.Itoa(e.ViewportHeight),
-		"target_selector": e.TargetSelector,
 	}
 }

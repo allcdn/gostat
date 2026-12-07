@@ -38,7 +38,7 @@ func TestQueueMariaDBLeaveRecoversAfterPoolTimeout(t *testing.T) {
 	// 这些表只会在当前连接上遮蔽真实表。让该连接保持占用，
 	// 可使首次投递时的 BeginTx 在任何写入前超时。
 	for _, query := range []string{
-		`CREATE TEMPORARY TABLE sites (id BIGINT PRIMARY KEY, timezone VARCHAR(64))`,
+		`CREATE TEMPORARY TABLE sites (id BIGINT PRIMARY KEY, timezone VARCHAR(64), analytics_epoch BIGINT UNSIGNED NOT NULL DEFAULT 0, clearing_at DATETIME(3) NULL)`,
 		`CREATE TEMPORARY TABLE sessions (id BIGINT PRIMARY KEY, site_id BIGINT, session_key VARCHAR(64), started_at DATETIME(3),
 			last_seen_at DATETIME(3), ended_at DATETIME(3), page_views INT, exit_path TEXT, duration_ms BIGINT DEFAULT 0,
 			scroll_depth INT DEFAULT 0, is_bounce BOOL)`,
@@ -48,7 +48,7 @@ func TestQueueMariaDBLeaveRecoversAfterPoolTimeout(t *testing.T) {
 			duration_ms BIGINT, scroll_depth INT, received_at DATETIME(3), PRIMARY KEY(site_id,page_view_id))`,
 		`CREATE TEMPORARY TABLE daily_metrics (site_id BIGINT, bucket_date DATE, total_duration_ms BIGINT,
 			sessions_closed BIGINT, pv_depth_total BIGINT, PRIMARY KEY(site_id,bucket_date))`,
-		`INSERT INTO sites VALUES(1,'UTC')`,
+		`INSERT INTO sites VALUES(1,'UTC',0,NULL)`,
 		`INSERT INTO sessions(id,site_id,session_key,started_at,last_seen_at,page_views)
 			VALUES(2,1,'test-session','2025-12-01 16:00:00','2025-12-01 16:00:00',1)`,
 		`INSERT INTO page_views(site_id,page_view_id,session_id,path,is_robot) VALUES(1,'test-page',2,'/test',0)`,

@@ -6,8 +6,10 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"gostat/internal/config"
+	"gostat/internal/domain"
 )
 
 func TestRuntimePasswordsStayWithConfiguredDestination(t *testing.T) {
@@ -73,5 +75,63 @@ func TestCSVSiteNameText(t *testing.T) {
 		if csvSiteName(name) != name {
 			t.Errorf("changed a text name %q", name)
 		}
+	}
+}
+
+func TestNewPasswordLengthUsesUTF8Bytes(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		password string
+		valid    bool
+	}{
+		{"seven ASCII bytes", "1234567", false},
+		{"eight ASCII bytes", "12345678", true},
+		{"seventy-two ASCII bytes", strings.Repeat("a", 72), true},
+		{"seventy-three ASCII bytes", strings.Repeat("a", 73), false},
+		{"two Chinese characters", "密码", false},
+		{"three Chinese characters", "统计码", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := validNewPassword(tc.password); got != tc.valid {
+				t.Fatalf("validNewPassword(%q) = %t, want %t", tc.password, got, tc.valid)
+			}
+		})
+	}
+}
+
+func TestRuntimeLimitsValidation(t *testing.T) {
+	valid := domain.RuntimeLimits{
+		CollectRatePerMinute: 600, CollectPeerRatePerMinute: 240000,
+		LoginRatePerMinute: 20, QueryRatePerMinute: 240, ExportRatePerMinute: 12,
+	}
+	if err := validateRuntimeLimits(valid); err != nil {
+		t.Fatal(err)
+	}
+	for _, limits := range []domain.RuntimeLimits{
+		{CollectRatePerMinute: 0, CollectPeerRatePerMinute: 1, LoginRatePerMinute: 1, QueryRatePerMinute: 1, ExportRatePerMinute: 1},
+		{CollectRatePerMinute: 1, CollectPeerRatePerMinute: -1, LoginRatePerMinute: 1, QueryRatePerMinute: 1, ExportRatePerMinute: 1},
+		{CollectRatePerMinute: 1, CollectPeerRatePerMinute: 1, LoginRatePerMinute: 100001, QueryRatePerMinute: 1, ExportRatePerMinute: 1},
+	} {
+		if err := validateRuntimeLimits(limits); err == nil {
+			t.Fatalf("accepted invalid runtime limits %+v", limits)
+		}
+	}
+}
+
+func TestUsageWindowTracksMinuteAndResets(t *testing.T) {
+	var usage usageWindow
+	now := time.Date(2026, 12, 6, 8, 0, 20, 0, time.UTC)
+	usage.record("a", true, now)
+	usage.record("a", true, now)
+	usage.record("b", true, now)
+	usage.record("c", false, now)
+	view := usage.snapshot(3, now)
+	if view.Approved != 3 || view.Rejected != 1 || view.ActiveKeys != 2 ||
+		view.PeakKeyRequests != 2 || view.Remaining != 1 || view.Utilization != 2.0/3.0 {
+		t.Fatalf("usage = %+v", view)
+	}
+	view = usage.snapshot(3, now.Add(time.Minute))
+	if view.Approved != 0 || view.Rejected != 0 || view.Remaining != 3 {
+		t.Fatalf("expired usage = %+v", view)
 	}
 }

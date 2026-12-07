@@ -1,7 +1,9 @@
 package httpapi
 
 import (
+	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -26,7 +28,7 @@ func (s *Server) v2Overview(w http.ResponseWriter, r *http.Request) {
 	store := analytics.NewWithBaseURL(s.Store.DB(), s.publicBaseURL(r))
 	report, err := store.V2Overview(r.Context(), filter)
 	if err != nil {
-		reportError(w, err)
+		reportError(w, r, "overview", err)
 		return
 	}
 	report.URLBase = s.publicBaseURL(r)
@@ -59,7 +61,7 @@ func (s *Server) v2Report(w http.ResponseWriter, r *http.Request) {
 	store := analytics.NewWithBaseURL(s.Store.DB(), s.publicBaseURL(r))
 	report, err := store.V2Report(r.Context(), reportType, filter)
 	if err != nil {
-		reportError(w, err)
+		reportError(w, r, reportType, err)
 		return
 	}
 	if report.Type == analytics.ReportVisits {
@@ -79,14 +81,22 @@ func (s *Server) v2Report(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, report)
 }
 
-func reportError(w http.ResponseWriter, err error) {
+func reportError(w http.ResponseWriter, r *http.Request, report string, err error) {
 	switch {
+	case errors.Is(err, context.Canceled):
+		return
+	case errors.Is(err, context.DeadlineExceeded):
+		slog.WarnContext(r.Context(), "analytics report timed out",
+			"request_id", requestIDFrom(r), "report", report)
+		jsonError(w, http.StatusGatewayTimeout, "report_timeout", "报表查询超时")
 	case errors.Is(err, analytics.ErrDateRangeTooLong):
 		jsonError(w, http.StatusBadRequest, "date_range_too_large", "日期范围过大")
 	case errors.Is(err, analytics.ErrInvalidDateRange), errors.Is(err, analytics.ErrInvalidSort),
 		errors.Is(err, analytics.ErrPageOutOfRange), errors.Is(err, analytics.ErrInvalidFilter):
 		jsonError(w, http.StatusBadRequest, "invalid_filter", "报表筛选条件无效")
 	default:
+		slog.ErrorContext(r.Context(), "analytics report failed",
+			"request_id", requestIDFrom(r), "report", report, "error", err)
 		jsonError(w, http.StatusInternalServerError, "report_error", "读取报表失败")
 	}
 }

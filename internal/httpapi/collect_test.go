@@ -94,6 +94,8 @@ func TestRateIdentityAndPrivateGatewayThroughput(t *testing.T) {
 		}
 	}
 	r.RemoteAddr = "10.0.0.2:1234"
+	r.Header.Del("Forwarded")
+	r.Header.Del("X-Real-IP")
 	r.Header.Set("X-Forwarded-For", "9.9.9.9, 1.1.1.1, 10.0.0.2")
 	client := s.rateIdentity(r)
 	if client.Source != "xff" || client.Addr.String() != "1.1.1.1" || s.collectSiteLimit(client) != 600 {
@@ -107,6 +109,49 @@ func TestRateIdentityAndPrivateGatewayThroughput(t *testing.T) {
 	r.Header.Set("X-Forwarded-For", "1.1.1.1")
 	if s.rateIdentity(r).Source != "tcp" {
 		t.Fatal("disabled trusted headers affected rate limit")
+	}
+}
+
+func TestCollectUsesForwardingHeadersForStatsBehindProxy(t *testing.T) {
+	s := &Server{}
+	s.ensureRuntimeDefaults()
+	r := httptest.NewRequest(http.MethodPost, "/api/collect", strings.NewReader(trackerEventBody))
+	r.RemoteAddr = "203.0.113.20:35000"
+	r.Header.Set("Forwarded", "for=8.8.8.8")
+	w := httptest.NewRecorder()
+	s.collectEvent(w, r, func(context.Context, string) (domain.Site, error) {
+		return domain.Site{ID: 7, Timezone: "UTC"}, nil
+	}, func(_ context.Context, msg map[string]any) (string, error) {
+		if msg["ip_address"] != "8.8.8.8" {
+			t.Fatalf("forwarding header did not reach stats IP: %#v", msg["ip_address"])
+		}
+		return "", nil
+	})
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("collect status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestCollectAcknowledgesRobotPageLeaveWithoutPublishing(t *testing.T) {
+	s := &Server{}
+	s.ensureRuntimeDefaults()
+	body := strings.Replace(trackerEventBody, `"page_view"`, `"page_leave"`, 1)
+	r := httptest.NewRequest(http.MethodPost, "/api/collect", strings.NewReader(body))
+	r.RemoteAddr = "203.0.113.20:35000"
+	r.Header.Set("User-Agent", "Mozilla/5.0 HeadlessChrome/130.0.0.0")
+	w := httptest.NewRecorder()
+	published := false
+	s.collectEvent(w, r, func(context.Context, string) (domain.Site, error) {
+		return domain.Site{ID: 7, Timezone: "UTC"}, nil
+	}, func(context.Context, map[string]any) (string, error) {
+		published = true
+		return "", nil
+	})
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+	if published {
+		t.Fatal("robot page leave was published")
 	}
 }
 

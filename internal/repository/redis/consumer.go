@@ -2,6 +2,7 @@ package redisrepo
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"log/slog"
 	"strconv"
@@ -31,7 +32,17 @@ type pendingSweep struct {
 func (q *Queue) Consume(ctx context.Context, consumer string, fn handler) error {
 	var sweep pendingSweep
 	var nextSweep, nextWarning time.Time
+	nextDeadCleanup := time.Now()
 	for ctx.Err() == nil {
+		if !time.Now().Before(nextDeadCleanup) {
+			now := time.Now()
+			if err := q.trimDeadLetters(ctx, now); err != nil {
+				slog.WarnContext(ctx, "failed to clean expired dead letters; will retry", "error", err)
+				nextDeadCleanup = now.Add(deadLetterCleanupRetry)
+			} else {
+				nextDeadCleanup = now.Add(deadLetterCleanupInterval)
+			}
+		}
 		block := q.poll
 		more, err := q.cleanAcknowledged(ctx)
 		if err == nil && (sweep.end != "" || !time.Now().Before(nextSweep)) {
@@ -56,7 +67,7 @@ func (q *Queue) Consume(ctx context.Context, consumer string, fn handler) error 
 			}
 		}
 		if !time.Now().Before(nextWarning) {
-			slog.WarnContext(ctx, "ingestion queue operation failed; will retry")
+			slog.WarnContext(ctx, "ingestion queue operation failed; will retry", "error", err)
 			nextWarning = time.Now().Add(time.Minute)
 		}
 		select {
@@ -166,6 +177,7 @@ func (q *Queue) handle(ctx context.Context, owner string, serial int64, failures
 	}
 	keys := []string{q.stream}
 	var firstPageViewMiss bool
+	failureReason := "processing_failed"
 	if failures < MaxDeliveries {
 		callCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 		err := fn(callCtx, msg)
@@ -177,6 +189,7 @@ func (q *Queue) handle(ctx context.Context, owner string, serial int64, failures
 			return acknowledge.Run(ctx, q.client, keys, GroupName, msg.ID, owner, serial).Err()
 		}
 		failures++
+		failureReason = deadLetterReason(err)
 		firstPageViewMiss = failures == 1 && errors.Is(err, domain.ErrPageViewPending)
 	}
 	waiting := "retry/" + strconv.Itoa(failures)
@@ -189,5 +202,16 @@ func (q *Queue) handle(ctx context.Context, owner string, serial int64, failures
 	}
 	// 尝试写入死信队列前先持久化重试耗尽状态。若死信队列已满或不可用，
 	// 同一个 ID 仍可恢复处理，且不会再次调用存储层。
-	return deadLetter.Run(ctx, q.client, []string{q.stream, q.dead}, GroupName, msg.ID, waiting, serial, q.deadLimit, failures).Err()
+	return deadLetter.Run(ctx, q.client, []string{q.stream, q.dead}, GroupName, msg.ID, waiting, serial, q.deadLimit, failures, failureReason).Err()
+}
+
+func deadLetterReason(err error) string {
+	switch {
+	case errors.Is(err, domain.ErrPageViewPending), errors.Is(err, sql.ErrNoRows):
+		return "page_view_missing"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "processing_timeout"
+	default:
+		return "processing_failed"
+	}
 }

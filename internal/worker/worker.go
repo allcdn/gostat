@@ -16,9 +16,7 @@ import (
 
 type ingestStore interface {
 	ApplyPageView(context.Context, mariadb.IngestEvent) error
-	ApplySessionPageLeave(context.Context, int64, string, string, string, int64, int, time.Time) error
-	ApplyCustomEvent(context.Context, mariadb.IngestEvent) error
-	ApplyClick(context.Context, mariadb.IngestEvent) error
+	ApplySessionPageLeave(context.Context, int64, uint64, string, string, string, int64, int, time.Time) error
 }
 
 type Consumer struct {
@@ -37,70 +35,70 @@ func (c Consumer) Handle(ctx context.Context, msg redis.XMessage) error {
 	received = received.UTC()
 	name := stringField(msg.Values, "event_name")
 	if name == "page_leave" {
+		// 已入队的机器人离开事件同样无需处理，直接确认可清空升级前的 pending。
+		if boolField(msg.Values, "is_robot") {
+			return nil
+		}
 		sessionKey := stringField(msg.Values, "session_key")
 		if sessionKey == "" {
 			return errors.New("missing session_key")
 		}
 		pageID := stringField(msg.Values, "page_view_id")
-		err := c.Store.ApplySessionPageLeave(ctx, siteID, sessionKey, pageID, stringField(msg.Values, "event_id"), int64Must(msg.Values, "duration_ms"), intMust(msg.Values, "scroll_depth"), received)
+		err := c.Store.ApplySessionPageLeave(ctx, siteID, uint64Must(msg.Values, "analytics_epoch"), sessionKey, pageID, stringField(msg.Values, "event_id"), int64Must(msg.Values, "duration_ms"), intMust(msg.Values, "scroll_depth"), received)
+		if errors.Is(err, mariadb.ErrStaleSiteEpoch) {
+			return nil
+		}
 		if pageID != "" && errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("%w: %w", domain.ErrPageViewPending, sql.ErrNoRows)
 		}
 		return err
 	}
 	ev := mariadb.IngestEvent{
-		SiteID:          siteID,
-		Timezone:        stringField(msg.Values, "timezone"),
-		EventID:         stringField(msg.Values, "event_id"),
-		PageViewID:      stringField(msg.Values, "page_view_id"),
-		EventName:       name,
-		Time:            received,
-		URL:             stringField(msg.Values, "url"),
-		Path:            stringField(msg.Values, "path"),
-		Host:            stringField(msg.Values, "host"),
-		Title:           stringField(msg.Values, "title"),
-		Referrer:        stringField(msg.Values, "referrer"),
-		SourceType:      stringField(msg.Values, "source_type"),
-		SourceDomain:    stringField(msg.Values, "source_domain"),
-		SourcePath:      stringField(msg.Values, "source_path"),
-		SearchEngine:    stringField(msg.Values, "search_engine"),
-		SearchKeyword:   stringField(msg.Values, "search_keyword"),
-		Device:          stringField(msg.Values, "device"),
-		OS:              stringField(msg.Values, "os"),
-		Browser:         stringField(msg.Values, "browser"),
-		Screen:          stringField(msg.Values, "screen"),
-		Language:        stringField(msg.Values, "language"),
-		IPHash:          stringField(msg.Values, "ip_hash"),
-		IPAddress:       stringField(msg.Values, "ip_address"),
-		IPVersion:       intMust(msg.Values, "ip_version"),
-		Country:         stringField(msg.Values, "country"),
-		Region:          stringField(msg.Values, "region"),
-		City:            stringField(msg.Values, "city"),
-		District:        stringField(msg.Values, "district"),
-		ISP:             stringField(msg.Values, "isp"),
-		GeoStatus:       stringField(msg.Values, "geo_status"),
-		IsRobot:         boolField(msg.Values, "is_robot"),
-		DurationMS:      int64Must(msg.Values, "duration_ms"),
-		ScrollDepth:     intMust(msg.Values, "scroll_depth"),
-		VisitorKey:      stringField(msg.Values, "visitor_key"),
-		SessionKey:      stringField(msg.Values, "session_key"),
-		EventKey:        stringField(msg.Values, "event_key"),
-		EventProperties: stringField(msg.Values, "properties"),
-		ConversionKey:   stringField(msg.Values, "conversion_key"),
-		ConversionStep:  intMust(msg.Values, "conversion_step"),
-		ClickXPercent:   floatMust(msg.Values, "click_x_percent"),
-		ClickYPercent:   floatMust(msg.Values, "click_y_percent"),
-		ViewportWidth:   intMust(msg.Values, "viewport_width"),
-		ViewportHeight:  intMust(msg.Values, "viewport_height"),
-		TargetSelector:  stringField(msg.Values, "target_selector"),
+		SiteID:         siteID,
+		AnalyticsEpoch: uint64Must(msg.Values, "analytics_epoch"),
+		Timezone:       stringField(msg.Values, "timezone"),
+		EventID:        stringField(msg.Values, "event_id"),
+		PageViewID:     stringField(msg.Values, "page_view_id"),
+		EventName:      name,
+		Time:           received,
+		URL:            stringField(msg.Values, "url"),
+		Path:           stringField(msg.Values, "path"),
+		Host:           stringField(msg.Values, "host"),
+		Title:          stringField(msg.Values, "title"),
+		Referrer:       stringField(msg.Values, "referrer"),
+		SourceType:     stringField(msg.Values, "source_type"),
+		SourceDomain:   stringField(msg.Values, "source_domain"),
+		SourcePath:     stringField(msg.Values, "source_path"),
+		SearchEngine:   stringField(msg.Values, "search_engine"),
+		SearchKeyword:  stringField(msg.Values, "search_keyword"),
+		Device:         stringField(msg.Values, "device"),
+		OS:             stringField(msg.Values, "os"),
+		Browser:        stringField(msg.Values, "browser"),
+		UserAgent:      stringField(msg.Values, "user_agent"),
+		Screen:         stringField(msg.Values, "screen"),
+		Language:       stringField(msg.Values, "language"),
+		IPHash:         stringField(msg.Values, "ip_hash"),
+		IPAddress:      stringField(msg.Values, "ip_address"),
+		IPVersion:      intMust(msg.Values, "ip_version"),
+		Country:        stringField(msg.Values, "country"),
+		Region:         stringField(msg.Values, "region"),
+		City:           stringField(msg.Values, "city"),
+		District:       stringField(msg.Values, "district"),
+		ISP:            stringField(msg.Values, "isp"),
+		GeoStatus:      stringField(msg.Values, "geo_status"),
+		IsRobot:        boolField(msg.Values, "is_robot"),
+		DurationMS:     int64Must(msg.Values, "duration_ms"),
+		ScrollDepth:    intMust(msg.Values, "scroll_depth"),
+		VisitorKey:     stringField(msg.Values, "visitor_key"),
+		SessionKey:     stringField(msg.Values, "session_key"),
 	}
 	switch ev.EventName {
 	case "page_view":
-		return c.Store.ApplyPageView(ctx, ev)
-	case "custom_event", "conversion":
-		return c.Store.ApplyCustomEvent(ctx, ev)
-	case "click":
-		return c.Store.ApplyClick(ctx, ev)
+		err := c.Store.ApplyPageView(ctx, ev)
+		if errors.Is(err, mariadb.ErrStaleSiteEpoch) {
+			return nil
+		}
+		return err
 	default:
 		return errors.New("unsupported event")
 	}
@@ -131,12 +129,12 @@ func int64Must(v map[string]any, key string) int64 {
 	return n
 }
 
-func intMust(v map[string]any, key string) int {
-	n, _ := strconv.Atoi(stringField(v, key))
+func uint64Must(v map[string]any, key string) uint64 {
+	n, _ := strconv.ParseUint(stringField(v, key), 10, 64)
 	return n
 }
 
-func floatMust(v map[string]any, key string) float64 {
-	n, _ := strconv.ParseFloat(stringField(v, key), 64)
+func intMust(v map[string]any, key string) int {
+	n, _ := strconv.Atoi(stringField(v, key))
 	return n
 }

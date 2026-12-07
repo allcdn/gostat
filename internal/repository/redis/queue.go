@@ -13,10 +13,16 @@ import (
 )
 
 const (
-	StreamName       = "gostat:events"
-	GroupName        = "gostat-workers"
-	DeadLetterStream = "{" + StreamName + "}:dead"
-	MaxDeliveries    = 5
+	StreamName              = "gostat:events"
+	GroupName               = "gostat-workers"
+	DeadLetterStream        = "{" + StreamName + "}:dead"
+	MaxDeliveries           = 5
+	DeadLetterRetentionDays = 30
+)
+
+const (
+	deadLetterCleanupInterval = time.Hour
+	deadLetterCleanupRetry    = time.Minute
 )
 
 var ErrQueueFull = errors.New("ingestion queue full")
@@ -67,8 +73,13 @@ func (q *Queue) EnsureGroup(ctx context.Context) error {
 		}
 	}
 	err := q.client.XGroupCreateMkStream(ctx, q.stream, GroupName, "0").Err()
-	if !redis.HasErrorPrefix(err, "BUSYGROUP") {
+	if err != nil && !redis.HasErrorPrefix(err, "BUSYGROUP") {
 		return err
+	}
+	if removed, pruneErr := q.pruneObsoleteRobotLeaves(ctx); pruneErr != nil {
+		slog.WarnContext(ctx, "failed to clean obsolete robot page leaves; will retry on next startup", "error", pruneErr)
+	} else if removed > 0 {
+		slog.InfoContext(ctx, "removed obsolete robot page leaves from dead letters", "count", removed)
 	}
 	q.cleanupMu.Lock()
 	q.cleanupCursor = "-"
@@ -94,6 +105,45 @@ func (q *Queue) cleanAcknowledged(ctx context.Context) (bool, error) {
 	q.cleanupCursor = cursor
 	q.cleanupActive.Store(cursor != "")
 	return cursor != "", nil
+}
+
+func (q *Queue) pruneObsoleteRobotLeaves(ctx context.Context) (int64, error) {
+	const batchSize = 500
+	cursor := "-"
+	var removed int64
+	for {
+		entries, err := q.client.XRangeN(ctx, q.dead, cursor, "+", batchSize).Result()
+		if err != nil {
+			return removed, err
+		}
+		deletions := make([]string, 0, len(entries))
+		for _, entry := range entries {
+			if fmt.Sprint(entry.Values["event_name"]) != "page_leave" ||
+				fmt.Sprint(entry.Values["_error_code"]) != "page_view_missing" {
+				continue
+			}
+			robot := fmt.Sprint(entry.Values["is_robot"])
+			if robot == "true" || robot == "1" {
+				deletions = append(deletions, entry.ID)
+			}
+		}
+		if len(deletions) > 0 {
+			n, err := q.client.XDel(ctx, q.dead, deletions...).Result()
+			if err != nil {
+				return removed, err
+			}
+			removed += n
+		}
+		if len(entries) < batchSize {
+			return removed, nil
+		}
+		cursor = "(" + entries[len(entries)-1].ID
+	}
+}
+
+func (q *Queue) trimDeadLetters(ctx context.Context, now time.Time) error {
+	cutoff := now.UTC().Add(-time.Duration(DeadLetterRetentionDays) * 24 * time.Hour)
+	return q.client.XTrimMinID(ctx, q.dead, fmt.Sprintf("%d-0", cutoff.UnixMilli())).Err()
 }
 
 func (q *Queue) Publish(ctx context.Context, values map[string]any) (string, error) {

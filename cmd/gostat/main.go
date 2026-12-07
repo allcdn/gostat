@@ -17,6 +17,7 @@ import (
 
 	"gostat/internal/analytics"
 	"gostat/internal/config"
+	"gostat/internal/domain"
 	"gostat/internal/geo"
 	"gostat/internal/httpapi"
 	"gostat/internal/ingest"
@@ -70,6 +71,19 @@ func run(production bool) error {
 	}
 	startupCtx, cancel := context.WithTimeout(rootCtx, 30*time.Second)
 	defer cancel()
+	limits, err := store.RuntimeLimits(startupCtx, domain.RuntimeLimits{
+		CollectRatePerMinute: cfg.CollectRatePerMinute, CollectPeerRatePerMinute: cfg.CollectPeerRatePerMinute,
+		LoginRatePerMinute: cfg.LoginRatePerMinute, QueryRatePerMinute: cfg.QueryRatePerMinute,
+		ExportRatePerMinute: cfg.ExportRatePerMinute,
+	})
+	if err != nil {
+		return fmt.Errorf("load runtime limits: %w", err)
+	}
+	cfg.CollectRatePerMinute = limits.CollectRatePerMinute
+	cfg.CollectPeerRatePerMinute = limits.CollectPeerRatePerMinute
+	cfg.LoginRatePerMinute = limits.LoginRatePerMinute
+	cfg.QueryRatePerMinute = limits.QueryRatePerMinute
+	cfg.ExportRatePerMinute = limits.ExportRatePerMinute
 	if cfg.AdminBootstrapEnabled {
 		if err := store.BootstrapAdmin(startupCtx, cfg.AdminUsername, cfg.AdminPassword, "管理员"); err != nil {
 			return err
@@ -107,7 +121,9 @@ func run(production bool) error {
 		wg.Add(1)
 		go func(id int) {
 			defer wg.Done()
-			_ = queue.Consume(rootCtx, fmt.Sprintf("worker-%d", id), consumer.Handle)
+			if err := queue.Consume(rootCtx, fmt.Sprintf("worker-%d", id), consumer.Handle); err != nil && !errors.Is(err, context.Canceled) {
+				slog.Error("ingestion worker stopped", "worker", id, "error", err)
+			}
 		}(i)
 	}
 	wg.Add(1)
@@ -138,6 +154,7 @@ func run(production bool) error {
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
 	}
 	errCh := make(chan error, 1)
 	go func() {
@@ -146,18 +163,21 @@ func run(production bool) error {
 			errCh <- err
 		}
 	}()
+	var serveErr error
 	select {
 	case err := <-errCh:
-		return err
+		serveErr = err
 	case <-rootCtx.Done():
 	}
+	stop()
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancelShutdown()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		slog.Warn("http shutdown failed", "error", err)
+		serveErr = errors.Join(serveErr, fmt.Errorf("shutdown HTTP server: %w", err))
 	}
 	wg.Wait()
-	return nil
+	return serveErr
 }
 
 func loadConfig(production bool) (config.Config, error) {

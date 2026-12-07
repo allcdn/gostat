@@ -24,8 +24,24 @@ type siteFailure struct {
 func (e *siteFailure) Error() string { return fmt.Sprintf("site %d: %s failed", e.siteID, e.category) }
 func (e *siteFailure) Unwrap() error { return e.cause }
 
+func (p cleanupPass) cleanExpiredSessions(ctx context.Context) error {
+	for {
+		result, err := p.conn.ExecContext(ctx, `DELETE FROM auth_sessions WHERE expires_at<=UTC_TIMESTAMP(3) LIMIT 5000`)
+		if err != nil {
+			return err
+		}
+		deleted, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if deleted < 5000 {
+			return nil
+		}
+	}
+}
+
 func (p cleanupPass) cleanSites(ctx context.Context) error {
-	rows, err := p.conn.QueryContext(ctx, `SELECT id,timezone FROM sites ORDER BY id`)
+	rows, err := p.conn.QueryContext(ctx, `SELECT id,timezone FROM sites WHERE clearing_at IS NULL ORDER BY id`)
 	if err != nil {
 		return err
 	}
@@ -113,7 +129,7 @@ func (p cleanupPass) cleanupSite(ctx context.Context, siteID int64, today time.T
 		}
 	}
 	for _, entry := range []struct{ table, column string }{
-		{"page_leave_events", "received_at"}, {"event_facts", "event_time"}, {"click_facts", "clicked_at"}, {"conversion_facts", "completed_at"},
+		{"page_leave_events", "received_at"},
 	} {
 		addSQL(entry.table, settings.RawEventRetentionDays, "DELETE FROM "+entry.table+" WHERE site_id=? AND "+entry.column+"<? LIMIT 5000", false)
 	}

@@ -18,6 +18,7 @@ func TestLoadConfigReadsEnvironmentFile(t *testing.T) {
 		"GOSTAT_DB_DSN=app:password@tcp(127.0.0.1:3306)/gostat",
 		"GOSTAT_SESSION_SECRET=01234567890123456789012345678901",
 		"GOSTAT_IP_HMAC_SECRET=abcdefghijabcdefghijabcdefghij01",
+		"GOSTAT_ADMIN_PASSWORD=first-install-password",
 		"GOSTAT_RUNTIME_CONFIG_PATH=" + filepath.Join(t.TempDir(), "runtime-config.json"),
 	}, "\n")
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
@@ -28,6 +29,7 @@ func TestLoadConfigReadsEnvironmentFile(t *testing.T) {
 	t.Setenv("GOSTAT_REDIS_ADDR", "127.0.0.1:6379")
 	t.Setenv("GOSTAT_WORKERS", "1")
 	t.Setenv("GOSTAT_MIGRATION_TIMEOUT", "30m")
+	t.Setenv("GOSTAT_TRUST_PROXY_HEADERS", "false")
 	t.Setenv("GOSTAT_TRUSTED_PROXY_CIDRS", "")
 
 	cfg, err := loadConfig(true)

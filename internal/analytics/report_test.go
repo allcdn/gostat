@@ -22,17 +22,18 @@ func TestParseReportTypeMapping(t *testing.T) {
 		{"keyword", ReportKeyword},
 		{"external", ReportExternal},
 		{"internal", ReportInternal},
+		{"recent_search", ReportRecentSearch},
+		{"source_rise", ReportSourceRise},
 		{"page", ReportPage},
 		{"landing", ReportLanding},
 		{"domain", ReportDomain},
-		{"clickmap", ReportClickmap},
 		{"journey", ReportJourney},
-		{"event", ReportEvent},
-		{"conversion", ReportConversion},
 		{"path", ReportPath},
 		{"region", ReportRegion},
 		{"environment", ReportEnvironment},
 		{"visitor", ReportVisitor},
+		{"loyalty", ReportLoyalty},
+		{"activity", ReportActivity},
 		{"realtime", ReportRealtime},
 		{"visits", ReportVisits},
 		{"browser", ReportBrowser},
@@ -200,6 +201,21 @@ func TestNormalizeRealtimeWindow(t *testing.T) {
 	}
 }
 
+func TestLocalVisitDayBoundsUseSiteTimezoneAndDST(t *testing.T) {
+	loc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	started := time.Date(2026, 3, 8, 6, 30, 0, 0, time.UTC)
+	start, end := localVisitDayBounds(started, loc)
+	if got, want := start.UTC(), time.Date(2026, 3, 8, 5, 0, 0, 0, time.UTC); !got.Equal(want) {
+		t.Fatalf("day start = %s, want %s", got, want)
+	}
+	if got := end.Sub(start); got != 23*time.Hour {
+		t.Fatalf("spring-forward local day = %s, want 23h", got)
+	}
+}
+
 func TestVisitCursorRoundTripAndValidation(t *testing.T) {
 	wantTime := time.Date(2026, 12, 2, 8, 9, 10, 123000000, time.FixedZone("UTC+8", 8*60*60))
 	cursor := encodeVisitCursor(wantTime, 987)
@@ -275,9 +291,19 @@ func TestSpiderColumnsAreSeparateFromRealTraffic(t *testing.T) {
 	for _, column := range spiderColumns {
 		got = append(got, column.Label)
 	}
-	want := []string{"排名", "蜘蛛/爬虫", "爬取次数", "爬取页面数", "独立爬虫 IP"}
+	want := []string{"排名", "蜘蛛/爬虫", "抓取次数", "抓取占比", "抓取页面数", "独立爬虫 IP", "首次抓取", "最近抓取"}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
 		t.Fatalf("spider columns = %v, want %v", got, want)
+	}
+}
+
+func TestSourceTypeLabelUsesChineseNames(t *testing.T) {
+	for raw, want := range map[string]string{
+		"direct": "直接访问", "search": "搜索引擎", "external": "外部链接", "internal": "站内跳转", "unknown": "未知",
+	} {
+		if got := sourceTypeLabel(raw); got != want {
+			t.Errorf("sourceTypeLabel(%q) = %q, want %q", raw, got, want)
+		}
 	}
 }
 

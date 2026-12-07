@@ -10,7 +10,7 @@ import (
 
 func (s *Server) ipdbUpdateStatus(w http.ResponseWriter, r *http.Request) {
 	if s.GeoUpdater == nil {
-		jsonError(w, http.StatusServiceUnavailable, "ipdb_unavailable", "IP 库更新服务不可用")
+		jsonError(w, http.StatusServiceUnavailable, "ipdb_unavailable", "IP 地址库更新服务暂不可用")
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -19,7 +19,7 @@ func (s *Server) ipdbUpdateStatus(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) saveIPDBSchedule(w http.ResponseWriter, r *http.Request) {
 	if s.GeoUpdater == nil {
-		jsonError(w, http.StatusServiceUnavailable, "ipdb_unavailable", "IP 库更新服务不可用")
+		jsonError(w, http.StatusServiceUnavailable, "ipdb_unavailable", "IP 地址库更新服务暂不可用")
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 1024)
@@ -27,11 +27,11 @@ func (s *Server) saveIPDBSchedule(w http.ResponseWriter, r *http.Request) {
 		IntervalHours *int `json:"interval_hours"`
 	}
 	if err := decodeJSON(r, &body); err != nil || body.IntervalHours == nil || !geo.ValidUpdateInterval(*body.IntervalHours) {
-		jsonError(w, http.StatusBadRequest, "invalid_ipdb_interval", "请选择有效的 IP 库更新周期")
+		jsonError(w, http.StatusBadRequest, "invalid_ipdb_interval", "请选择有效的自动更新频率")
 		return
 	}
 	if err := s.GeoUpdater.SetInterval(*body.IntervalHours); err != nil {
-		jsonError(w, http.StatusInternalServerError, "ipdb_schedule_error", "保存 IP 库更新周期失败")
+		jsonError(w, http.StatusInternalServerError, "ipdb_schedule_error", "保存 IP 地址库自动更新设置失败，请稍后重试")
 		return
 	}
 	s.Store.Audit(r.Context(), userFrom(r).ID, "ipdb.schedule.update", "global", 0, `{"interval_hours":`+strconv.Itoa(*body.IntervalHours)+`}`)
@@ -40,11 +40,11 @@ func (s *Server) saveIPDBSchedule(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) startIPDBUpdate(w http.ResponseWriter, r *http.Request) {
 	if s.GeoUpdater == nil {
-		jsonError(w, http.StatusServiceUnavailable, "ipdb_unavailable", "IP 库更新服务不可用")
+		jsonError(w, http.StatusServiceUnavailable, "ipdb_unavailable", "IP 地址库更新服务暂不可用")
 		return
 	}
 	if err := s.GeoUpdater.Start(); errors.Is(err, geo.ErrUpdateRunning) {
-		jsonError(w, http.StatusConflict, "ipdb_update_running", "IP 库正在更新")
+		jsonError(w, http.StatusConflict, "ipdb_update_running", "IP 地址库正在更新，请稍后再试")
 		return
 	}
 	s.Store.Audit(r.Context(), userFrom(r).ID, "ipdb.update.start", "global", 0, "")

@@ -135,9 +135,29 @@ func (cfg Config) ValidateProduction() error {
 		u.User != nil || (u.Path != "" && u.Path != "/") || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
 		return errors.New("set GOSTAT_BASE_URL to the public HTTPS origin, e.g. https://stats.your-domain.tld")
 	}
+	host, _, err := net.SplitHostPort(cfg.Addr)
+	if err != nil {
+		return errors.New("GOSTAT_ADDR must be a loopback address such as 127.0.0.1:18081")
+	}
+	addr, err := netip.ParseAddr(strings.Trim(host, "[]"))
+	if err != nil || !addr.IsLoopback() {
+		return errors.New("GOSTAT_ADDR must listen on a loopback address in production")
+	}
+	if cfg.TrustProxyHeaders && len(cfg.TrustedProxyCIDRs) == 0 {
+		return errors.New("set GOSTAT_TRUSTED_PROXY_CIDRS or disable GOSTAT_TRUST_PROXY_HEADERS in production")
+	}
 	db, err := DatabaseAddress(cfg.DBDSN)
-	if err != nil || db.Name == "" || db.User == "" || db.Password == "REPLACE_DB_PASSWORD" {
+	if err != nil || db.Name == "" || db.User == "" || db.Password == "" || db.Password == "gostat" || db.Password == "REPLACE_DB_PASSWORD" {
 		return errors.New("configure the MariaDB connection in GOSTAT_DB_DSN or the saved runtime settings")
+	}
+	if cfg.AdminBootstrapEnabled {
+		username := strings.TrimSpace(cfg.AdminUsername)
+		if username == "" || len(username) > 64 {
+			return errors.New("set GOSTAT_ADMIN_USERNAME before the first production start")
+		}
+		if len(cfg.AdminPassword) < 8 || len(cfg.AdminPassword) > 72 || cfg.AdminPassword == "admin123" {
+			return errors.New("set GOSTAT_ADMIN_PASSWORD to a non-default value of 8 to 72 bytes before the first production start")
+		}
 	}
 	if cfg.SessionSecret == cfg.IPHMACSecret {
 		return errors.New("use separate GOSTAT_SESSION_SECRET and GOSTAT_IP_HMAC_SECRET values")

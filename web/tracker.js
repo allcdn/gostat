@@ -28,29 +28,40 @@
     endpoint = base.origin + base.pathname.replace(/\/$/, "") + "/api/collect";
   } catch (_) { return; }
 
+  var cookieSuffix = siteKey.slice(0, 12);
+  var visitorCookie = "gostat_v_" + cookieSuffix;
   var storageKey = "gostat:visitor:" + siteKey;
-  var visitorId = null;
-  try { visitorId = localStorage.getItem(storageKey); } catch (_) {}
-  if (!visitorId) {
+  var visitorId = storageGet("local", storageKey) || readCookie(visitorCookie);
+  if (!validClientID(visitorId)) {
     visitorId = randomID();
-    try { localStorage.setItem(storageKey, visitorId); } catch (_) {}
   }
+  storageSet("local", storageKey, visitorId);
+  writeCookie(visitorCookie, visitorId, 2 * 365 * 24 * 60 * 60);
   var sessionKey = "gostat:session:" + siteKey;
-  var sessionId = null;
-  var sessionAt = 0;
-  try {
-    sessionId = sessionStorage.getItem(sessionKey);
-    sessionAt = Number(sessionStorage.getItem(sessionKey + ":at") || 0);
-  } catch (_) {}
-  if (!sessionId || Date.now() - sessionAt > 30 * 60 * 1000) {
-    sessionId = randomID();
-    try { sessionStorage.setItem(sessionKey, sessionId); } catch (_) {}
-  }
-  try { sessionStorage.setItem(sessionKey + ":at", String(Date.now())); } catch (_) {}
+  var sessionCookie = "gostat_s_" + cookieSuffix;
+  var sessionAtCookie = sessionCookie + "_at";
+  var sessionId, pageViewId, startedAt, pageReferrer;
+  var sentLeave = true;
 
-  var pageViewId = randomID();
-  var startedAt = Date.now();
-  var sentLeave = false;
+  function startPageView(referrer) {
+    if (optedOut()) return;
+    var now = Date.now();
+    sessionId = storageGet("session", sessionKey) || readCookie(sessionCookie);
+    var sessionAt = Number(storageGet("session", sessionKey + ":at") || readCookie(sessionAtCookie) || 0);
+    if (!validClientID(sessionId) || !Number.isFinite(sessionAt) || sessionAt <= 0 || now - sessionAt > 30 * 60 * 1000) {
+      sessionId = randomID();
+    }
+    storageSet("session", sessionKey, sessionId);
+    storageSet("session", sessionKey + ":at", String(now));
+    writeCookie(sessionCookie, sessionId, 30 * 60);
+    writeCookie(sessionAtCookie, String(now), 30 * 60);
+
+    pageViewId = randomID();
+    startedAt = now;
+    pageReferrer = cleanReferrer(referrer);
+    sentLeave = false;
+    send("page_view", { scroll_depth: 0, duration_ms: 0 });
+  }
 
   function send(name, extra) {
     if (optedOut()) return;
@@ -66,8 +77,8 @@
       url: location.origin + location.pathname,
       path: location.pathname,
       host: collectedHost,
-      referrer: cleanReferrer(document.referrer),
-      title: document.title,
+      referrer: pageReferrer,
+      title: truncate(document.title, 160),
       client_time: new Date().toISOString(),
       visitor_id: visitorId,
       session_id: sessionId,
@@ -129,8 +140,58 @@
     return Array.prototype.map.call(bytes, function (b) { return b.toString(16).padStart(2, "0"); }).join("");
   }
 
-  send("page_view", { scroll_depth: 0, duration_ms: 0 });
-  window.addEventListener("pagehide", leave, { once: true });
+  function storageGet(kind, key) {
+    try {
+      var storage = kind === "local" ? localStorage : sessionStorage;
+      return storage.getItem(key);
+    } catch (_) { return null; }
+  }
+
+  function storageSet(kind, key, value) {
+    try {
+      var storage = kind === "local" ? localStorage : sessionStorage;
+      storage.setItem(key, value);
+    } catch (_) {}
+  }
+
+  function readCookie(name) {
+    try {
+      var items = document.cookie ? document.cookie.split(";") : [];
+      for (var i = 0; i < items.length; i++) {
+        var item = items[i].trim();
+        var separator = item.indexOf("=");
+        if (separator < 0) continue;
+        if (decodeURIComponent(item.slice(0, separator)) === name) {
+          return decodeURIComponent(item.slice(separator + 1));
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  function writeCookie(name, value, maxAge) {
+    try {
+      var secure = location.protocol === "https:" ? "; Secure" : "";
+      document.cookie = encodeURIComponent(name) + "=" + encodeURIComponent(value) +
+        "; Path=/; Max-Age=" + maxAge + "; SameSite=Lax" + secure;
+    } catch (_) {}
+  }
+
+  function validClientID(value) {
+    return typeof value === "string" && /^[A-Za-z0-9._:-]{1,64}$/.test(value);
+  }
+
+  function truncate(value, limit) {
+    var text = String(value || "");
+    return text.length > limit ? text.slice(0, limit) : text;
+  }
+
+  startPageView(document.referrer);
+  window.addEventListener("pagehide", leave);
+  window.addEventListener("pageshow", function (event) {
+    // 浏览器恢复页面时仍保留首次导航的来源，不能将它归给新浏览。
+    if (event.persisted && sentLeave) startPageView("");
+  });
   document.addEventListener("visibilitychange", function () {
     if (document.visibilityState === "hidden") leave();
   });

@@ -2,12 +2,19 @@ openapi: 3.1.0
 info:
   title: gostat 上线审计接口
   version: 'launch-audit-1'
+  license: {name: 未声明许可证}
   description: |
     本文的范围限于采集、v2 概览和报表、区间摘要 CSV、管理端初始化、
     全局留存配置与任务、就绪检查和监控指标。报表按共享响应及本轮变更的字段描述。
     管理接口使用 gostat_session 会话并返回 Cache-Control: no-store。站点查询还会校验当前用户的站点权限。
 security:
   - sessionCookie: []
+
+servers:
+  - url: '{scheme}://{host}'
+    variables:
+      scheme: {default: https, enum: [https, http]}
+      host: {default: stats.example.com}
 
 paths:
   /api/collect:
@@ -27,6 +34,8 @@ paths:
               schema: {type: string, const: 'POST, OPTIONS'}
             Access-Control-Allow-Headers:
               schema: {type: string, const: 'Content-Type, X-Site-Key'}
+            Access-Control-Max-Age:
+              schema: {type: string, const: '86400'}
     post:
       operationId: collectEvent
       summary: 接收一次页面浏览或离开
@@ -35,6 +44,7 @@ paths:
         请求体为单个 JSON 对象，最多 32768 字节。站点公开键必须出现在 site_id 或 X-Site-Key 至少一处，
         同时提供时须相同（忽略大小写）。公开键只标识站点。客户端 IP 由服务端派生。
         page_leave 与原 page_view 共用 page_view_id，两次事件各有自己的 event_id。
+        已识别机器人的 page_leave 返回 204 但不进入采集队列；机器人统计只使用 page_view。
       parameters:
         - name: X-Site-Key
           in: header
@@ -230,6 +240,93 @@ paths:
             application/json: {schema: {$ref: '#/components/schemas/Error'}}
         '503': {$ref: '#/components/responses/AdminAccessUnavailable'}
 
+  /api/admin/sites/{siteID}/clear-data:
+    post:
+      operationId: clearSiteData
+      summary: 异步清空站点统计数据
+      description: 保留站点配置、成员、密钥、事件定义和报表收藏。清空期间暂停采集，旧代次事件不会回写。
+      security:
+        - sessionCookie: []
+          csrfCookie: []
+          csrfHeader: []
+      parameters:
+        - name: siteID
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/PositiveID'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [confirmation]
+              properties:
+                confirmation: {type: string, description: 必须与当前站点域名完全一致，不区分大小写。}
+      responses:
+        '202':
+          description: 已创建清空任务；若同站点已有活动任务则返回现有任务。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/SiteDataClearJob'}}
+        '400':
+          description: invalid_confirmation，域名确认不匹配。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '401': {$ref: '#/components/responses/SessionRequired'}
+        '403': {$ref: '#/components/responses/SiteForbidden'}
+        '404': {$ref: '#/components/responses/SiteNotFound'}
+        '409':
+          description: site_clear_in_progress，已有任务但当前不可恢复。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '500':
+          description: site_clear_failed。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+
+  /api/admin/sites/{siteID}/clear-data/{jobID}:
+    get:
+      operationId: getSiteDataClearJob
+      summary: 查询站点统计清空任务
+      parameters:
+        - name: siteID
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/PositiveID'}
+        - name: jobID
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/PositiveID'}
+      responses:
+        '200':
+          description: 清空任务状态和已处理行数。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/SiteDataClearJob'}}
+        '401': {$ref: '#/components/responses/SessionRequired'}
+        '403': {$ref: '#/components/responses/SiteForbidden'}
+        '404': {$ref: '#/components/responses/SiteNotFound'}
+
+  /api/admin/sites/{siteID}:
+    delete:
+      operationId: deleteSite
+      summary: 永久删除网站
+      description: 立即删除站点配置和成员关系，并由后台物理清理全部统计数据；不保留软删除记录。
+      security:
+        - sessionCookie: []
+          csrfCookie: []
+          csrfHeader: []
+      parameters:
+        - name: siteID
+          in: path
+          required: true
+          schema: {$ref: '#/components/schemas/PositiveID'}
+      responses:
+        '204': {description: 网站配置已永久删除，统计数据在后台继续清空。}
+        '401': {$ref: '#/components/responses/SessionRequired'}
+        '403': {$ref: '#/components/responses/SiteForbidden'}
+        '404': {$ref: '#/components/responses/SiteNotFound'}
+
   /api/admin/global-settings:
     get:
       operationId: getGlobalSettings
@@ -277,6 +374,92 @@ paths:
                 $ref: '#/components/schemas/Error'
                 properties: {error: {enum: [csrf_failed, deployment_admin_required]}}
         '500': {$ref: '#/components/responses/SettingsFailure'}
+        '503': {$ref: '#/components/responses/AdminAccessUnavailable'}
+
+  /api/admin/login-settings:
+    put:
+      operationId: updateAdminLoginSettings
+      summary: 部署管理员修改后台登录入口后缀
+      description: |
+        后缀为空时恢复 `/login`；非空时登录页路径为根路径 `/<suffix>`。
+        修改立即生效，旧登录页地址返回 404。该设置只改变页面入口，不改变认证接口，也不能替代密码、限流和 HTTPS。
+      security:
+        - sessionCookie: []
+          csrfCookie: []
+          csrfHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json: {schema: {$ref: '#/components/schemas/AdminLoginUpdate'}}
+      responses:
+        '200':
+          description: 后缀已保存并立即生效。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/AdminLoginSettings'}}
+        '400':
+          description: invalid_login_suffix 表示字段缺失、格式非法、长度不符或包含不允许的字符。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '401': {$ref: '#/components/responses/SessionRequired'}
+        '403':
+          description: csrf_failed 或 deployment_admin_required。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties: {error: {enum: [csrf_failed, deployment_admin_required]}}
+        '500': {$ref: '#/components/responses/SettingsFailure'}
+        '503': {$ref: '#/components/responses/AdminAccessUnavailable'}
+
+  /api/admin/runtime-status:
+    get:
+      operationId: getRuntimeStatus
+      summary: 部署管理员读取实时队列、限流使用量和运行限额
+      responses:
+        '200':
+          description: usage 为当前应用进程本分钟数据；queue 读取失败时 available=false。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/RuntimeStatus'}}
+        '401': {$ref: '#/components/responses/SessionRequired'}
+        '403': {$ref: '#/components/responses/DeploymentAdminRequired'}
+        '503': {$ref: '#/components/responses/AdminAccessUnavailable'}
+
+  /api/admin/runtime-limits:
+    put:
+      operationId: updateRuntimeLimits
+      summary: 部署管理员保存每分钟限流并立即应用
+      security:
+        - sessionCookie: []
+          csrfCookie: []
+          csrfHeader: []
+      requestBody:
+        required: true
+        content:
+          application/json: {schema: {$ref: '#/components/schemas/RuntimeLimitUpdate'}}
+      responses:
+        '200':
+          description: 保存成功。当前进程立即使用新限额，重启后从全局配置恢复。
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [saved, limits]
+                properties:
+                  saved: {type: boolean, const: true}
+                  limits: {$ref: '#/components/schemas/RuntimeLimits'}
+        '400':
+          description: invalid_runtime_limits，字段缺失、非整数或超出允许范围。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '401': {$ref: '#/components/responses/SessionRequired'}
+        '403':
+          description: csrf_failed 或 deployment_admin_required。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '500':
+          description: runtime_limits_error，持久化失败。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
         '503': {$ref: '#/components/responses/AdminAccessUnavailable'}
 
   /api/admin/retention-jobs/{jobID}:
@@ -327,6 +510,31 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
                 properties: {error: {enum: [database_not_ready, redis_not_ready]}}
+        '405':
+          description: 请求方法不受支持。
+          content:
+            text/plain: {schema: {type: string}}
+
+  /api/health:
+    get:
+      operationId: getLiveness
+      summary: 检查应用进程存活，不访问 MariaDB 或 Redis
+      security: []
+      responses:
+        '200':
+          description: 应用进程可处理 HTTP 请求。
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, time]
+                properties:
+                  status: {type: string, const: ok}
+                  time: {$ref: '#/components/schemas/Instant'}
+        '405':
+          description: 请求方法不受支持。
+          content:
+            text/plain: {schema: {type: string}}
 
   /metrics:
     get:
@@ -338,7 +546,7 @@ paths:
         '200':
           description: |
             text/plain; version=0.0.4。六项 gauge 为 gostat_stream_len（流长度）、
-            gostat_stream_pending（待确认消息）、gostat_stream_dead（死信数）、
+            gostat_stream_pending（待确认消息）、gostat_stream_dead（近 30 天死信数）、
             gostat_users（用户数）、gostat_sites（有效站点数）和 gostat_stream_oldest_age_seconds。
             gostat_stream_oldest_age_seconds 使用 Redis 时钟计算主采集流最老条目自入队起的等待秒数，
             可含小数，主流为空时返回 0。
@@ -399,7 +607,7 @@ components:
     Granularity:
       name: granularity
       in: query
-      description: 趋势的请求粒度，以响应 granularity 为准。有维度筛选时小时请求按日返回。
+      description: 趋势的请求粒度，以响应 granularity 为准。管理端手动提供自动、按小时和按天，长范围自动按周；week/month 保留 API 兼容。有维度筛选时小时请求按日返回。
       schema: {type: string, enum: [hour, day, week, month]}
     Compare:
       name: compare
@@ -434,6 +642,13 @@ components:
           schema:
             $ref: '#/components/schemas/Error'
             properties: {error: {const: forbidden}}
+    SiteNotFound:
+      description: site_not_found 或 site_clear_job_not_found，站点或清空任务不存在。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties: {error: {enum: [site_not_found, site_clear_job_not_found]}}
     DeploymentAdminRequired:
       description: deployment_admin_required，操作需要部署管理员权限。
       content:
@@ -487,7 +702,7 @@ components:
       properties:
         error: {type: string, description: 供调用方判断的稳定错误码。}
         message: {type: string, description: 可读错误说明。}
-        request_id: {type: string, description: 当前实现返回空字符串。}
+        request_id: {type: string, description: 本次请求的关联编号，同时返回在 X-Request-ID 响应头。}
     PositiveID: {type: integer, format: int64, minimum: 1}
     Count: {type: integer, format: int64, minimum: 0}
     Instant: {type: string, format: date-time}
@@ -502,8 +717,7 @@ components:
         - required: [host]
       description: |
         提供能解析出主机的 HTTP(S) URL，或提供 host 供服务端构造 URL。URL、路径和标题的长度按 UTF-8 字节计算。
-        服务端拒绝未知字段。event_key、properties、conversion_*、click_*、viewport_*、target_selector
-        为解码器兼容字段。公开入口仅接受 event_name 枚举中的两种事件。
+        服务端拒绝未知字段。公开入口仅接受 page_view 和 page_leave。
       properties:
         site_id: {$ref: '#/components/schemas/PublicSiteKey'}
         event_name: {type: string, enum: [page_view, page_leave]}
@@ -522,15 +736,6 @@ components:
         event_type: {type: string, description: tracker 同时发送的事件类别。事件路由依据 event_name。}
         duration_ms: {type: integer, format: int64, minimum: 0, description: 页面离开时回传的停留毫秒数。}
         scroll_depth: {type: integer, minimum: 0, maximum: 100}
-        event_key: {type: string, maxLength: 120, description: 最多 120 字节。}
-        properties: {description: JSON 编码长度最多 4096 字节。}
-        conversion_key: {type: string}
-        conversion_step: {type: integer}
-        click_x_percent: {type: number}
-        click_y_percent: {type: number}
-        viewport_width: {type: integer}
-        viewport_height: {type: integer}
-        target_selector: {type: string, maxLength: 512, description: 最多 512 字节。}
       examples:
         - site_id: '0123456789abcdef0123456789abcdef'
           event_name: page_view
@@ -543,8 +748,9 @@ components:
     ReportType:
       type: string
       enum: [overview, realtime, visits, trend, source, engine, keyword, external, internal,
-             page, landing, domain, clickmap, journey, event, conversion, path, region,
-             environment, visitor, browser, device, os, isp, language, resolution, ip, spider]
+             recent_search, source_rise,
+             page, landing, domain, journey, path, region,
+             environment, visitor, loyalty, activity, browser, device, os, isp, language, resolution, ip, spider]
     RealtimeWindow: {type: integer, enum: [1, 5, 10, 30], default: 5}
     Coverage:
       type: object
@@ -620,7 +826,7 @@ components:
         compare_visits: {$ref: '#/components/schemas/Count'}
     Summary:
       $ref: '#/components/schemas/ComparedCounts'
-      required: [new_visitors, old_visitors, sessions, bounce_rate_available, bounce_rate, avg_duration, conversions]
+      required: [new_visitors, old_visitors, sessions, bounce_rate_available, bounce_rate, avg_duration]
       properties:
         new_visitors: {$ref: '#/components/schemas/Count', description: 首次有效访问在本周期的访客数。}
         old_visitors: {$ref: '#/components/schemas/Count', description: 首次有效访问早于本周期且在周期内有访问的访客数。}
@@ -628,17 +834,14 @@ components:
         bounce_rate_available: {type: boolean, description: 为 true 时可展示 bounce_rate。}
         bounce_rate: {type: number, minimum: 0, maximum: 1}
         avg_duration: {type: number, description: 单位为秒。}
-        conversions: {$ref: '#/components/schemas/Count'}
         compare_bounce_rate: {type: number}
         compare_avg_duration: {type: number}
-        compare_conversions: {$ref: '#/components/schemas/Count'}
     SeriesPoint:
       $ref: '#/components/schemas/ComparedCounts'
-      required: [start, end, conversions]
+      required: [start, end]
       properties:
         start: {$ref: '#/components/schemas/Instant', description: 桶起点（含）。}
         end: {$ref: '#/components/schemas/Instant', description: 桶终点（不含）。}
-        conversions: {$ref: '#/components/schemas/Count'}
         new_visitors: {$ref: '#/components/schemas/Count'}
         old_visitors: {$ref: '#/components/schemas/Count'}
     ReportRow:
@@ -658,6 +861,9 @@ components:
         bounce_rate: {type: number}
         avg_duration: {type: number}
         change_pct: {type: number}
+        compare_visits: {$ref: '#/components/schemas/Count'}
+        compare_uv: {$ref: '#/components/schemas/Count'}
+        compare_ip: {$ref: '#/components/schemas/Count'}
         accuracy: {type: string, enum: [exact, estimated]}
         started_at: {$ref: '#/components/schemas/Instant'}
         ended_at: {$ref: '#/components/schemas/Instant', description: 会话行的最近活动时间。}
@@ -673,12 +879,28 @@ components:
         os: {type: string}
         browser: {type: string}
         device: {type: string}
+        user_agent:
+          type: string
+          maxLength: 2048
+          description: realtime、visits 会话行的完整 User-Agent；旧数据或采集缺失时为空。
+        first_seen_at: {$ref: '#/components/schemas/Instant', description: 该访客第一次有效访问时间。}
+        previous_seen_at: {$ref: '#/components/schemas/Instant', description: 同一访客上一会话的最近活动时间；无历史会话时省略。}
+        first_source_type: {type: string, description: 该访客第一次有效访问的来源类型。}
+        first_source_domain: {type: string, description: 该访客第一次有效访问的来源域名。}
+        first_referrer: {type: string, description: 该访客第一次有效访问的完整来路。}
+        today_visit_number:
+          type: integer
+          minimum: 1
+          description: 按站点 IANA 时区和会话开始顺序计算的当日第几次真实访客会话。
+        active_days: {$ref: '#/components/schemas/Count', description: activity 分桶中的累计活跃天数。}
         keyword: {type: string}
+        search_engine: {type: string}
         referrer: {type: string}
         entry_path: {type: string}
         exit_path: {type: string}
         source_type: {type: string}
         source_domain: {type: string}
+        source_path: {type: string}
         crawl_count: {$ref: '#/components/schemas/Count'}
         crawl_pages: {$ref: '#/components/schemas/Count'}
         crawler_ips: {$ref: '#/components/schemas/Count'}
@@ -756,7 +978,6 @@ components:
           type: [array, 'null']
           description: 只列当前账号可访问的站点，无站点时可为 null。
           items:
-            $ref: '#/components/schemas/SavedRetention'
             required: [id, name, domain, timezone, public_key, created_at]
             properties:
               id: {$ref: '#/components/schemas/PositiveID'}
@@ -764,11 +985,36 @@ components:
               domain: {type: string}
               timezone: {type: string, description: 站点 IANA 时区。}
               public_key: {type: string, description: 采集使用的公开键。}
+              clearing_at: {$ref: '#/components/schemas/Instant', description: 清空任务进行中时存在，完成后移除。}
               created_at: {$ref: '#/components/schemas/Instant'}
         deployment_admin: {type: boolean}
         geo_ready: {type: boolean, description: 地理地址库是否已加载。}
         csrf_token: {type: string}
         base_url: {type: string}
+    AdminLoginUpdate:
+      type: object
+      additionalProperties: false
+      required: [suffix]
+      properties:
+        suffix:
+          type: string
+          maxLength: 48
+          pattern: '^(?:[A-Za-z0-9_-]{4,48})?$'
+          description: 空字符串表示恢复默认 `/login`；非空时仅允许字母、数字、连字符和下划线。
+    AdminLoginSettings:
+      type: object
+      required: [suffix, login_path, login_url]
+      properties:
+        suffix:
+          type: string
+          maxLength: 48
+          pattern: '^(?:[A-Za-z0-9_-]{4,48})?$'
+        login_path:
+          type: string
+          pattern: '^/(?:login|[A-Za-z0-9_-]{4,48})$'
+        login_url:
+          type: string
+          format: uri
     SavedRetention:
       type: object
       required: [raw_event_retention_days, detail_retention_days, aggregate_retention_days,
@@ -780,12 +1026,25 @@ components:
         ip_fact_retention_days: {type: integer}
         visitor_retention_days: {type: integer}
         updated_at: {$ref: '#/components/schemas/Instant'}
+    SiteDataClearJob:
+      type: object
+      required: [id, site_id, status, deleted_rows, attempts, created_at]
+      properties:
+        id: {$ref: '#/components/schemas/PositiveID'}
+        site_id: {$ref: '#/components/schemas/PositiveID'}
+        status: {type: string, enum: [scheduled, running, complete, failed]}
+        deleted_rows: {$ref: '#/components/schemas/Count'}
+        attempts: {type: integer, minimum: 1}
+        created_at: {$ref: '#/components/schemas/Instant'}
+        started_at: {$ref: '#/components/schemas/Instant'}
+        finished_at: {$ref: '#/components/schemas/Instant'}
     GlobalSettings:
       type: object
-      required: [retention, config_version, runtime]
+      required: [retention, config_version, admin_login, runtime]
       properties:
         retention: {$ref: '#/components/schemas/SavedRetention'}
         config_version: {$ref: '#/components/schemas/Count', description: 当前配置的任务 ID，无已保存任务时为 0。}
+        admin_login: {$ref: '#/components/schemas/AdminLoginSettings'}
         runtime:
           type: object
           properties:
@@ -802,6 +1061,72 @@ components:
             geo_ready: {type: boolean}
             runtime_config_path: {type: string}
             geo_ipdb_path: {type: string}
+    RuntimeLimits:
+      type: object
+      additionalProperties: false
+      required: [collect_rate_per_minute, collect_peer_rate_per_minute, login_rate_per_minute,
+                 query_rate_per_minute, export_rate_per_minute]
+      properties:
+        collect_rate_per_minute: {type: integer, minimum: 1, maximum: 1000000}
+        collect_peer_rate_per_minute: {type: integer, minimum: 1, maximum: 10000000}
+        login_rate_per_minute: {type: integer, minimum: 1, maximum: 100000}
+        query_rate_per_minute: {type: integer, minimum: 1, maximum: 1000000}
+        export_rate_per_minute: {type: integer, minimum: 1, maximum: 100000}
+    RuntimeLimitUpdate:
+      $ref: '#/components/schemas/RuntimeLimits'
+    RuntimeUsage:
+      type: object
+      required: [approved, rejected, active_keys, peak_key_requests, remaining, utilization]
+      properties:
+        approved: {$ref: '#/components/schemas/Count'}
+        rejected: {$ref: '#/components/schemas/Count'}
+        active_keys: {type: integer, minimum: 0}
+        peak_key_requests: {$ref: '#/components/schemas/Count'}
+        remaining: {$ref: '#/components/schemas/Count'}
+        utilization: {type: number, minimum: 0, maximum: 1}
+    RuntimeStatus:
+      type: object
+      required: [limits, usage, queue, counts, process, updated_at]
+      properties:
+        limits: {$ref: '#/components/schemas/RuntimeLimits'}
+        usage:
+          type: object
+          required: [collect, collect_peer, login, query, export]
+          properties:
+            collect: {$ref: '#/components/schemas/RuntimeUsage'}
+            collect_peer: {$ref: '#/components/schemas/RuntimeUsage'}
+            login: {$ref: '#/components/schemas/RuntimeUsage'}
+            query: {$ref: '#/components/schemas/RuntimeUsage'}
+            export: {$ref: '#/components/schemas/RuntimeUsage'}
+        queue:
+          type: object
+          required: [available]
+          properties:
+            available: {type: boolean}
+            stream_length: {$ref: '#/components/schemas/Count'}
+            pending: {$ref: '#/components/schemas/Count'}
+            dead: {$ref: '#/components/schemas/Count', description: Redis 死信流中最近 30 天的事件数，不表示当前待处理消息。}
+            dead_retention_days: {type: integer, minimum: 1, description: 死信事件保留天数。}
+            oldest_age_seconds: {type: number, minimum: 0}
+        counts:
+          type: object
+          required: [users, sites, error]
+          properties:
+            users: {type: integer, minimum: 0}
+            sites: {type: integer, minimum: 0}
+            error: {type: string}
+        process:
+          type: object
+          properties:
+            base_url: {type: string}
+            workers: {type: integer}
+            trust_proxy_headers: {type: boolean}
+            secure_cookies: {type: boolean}
+            metrics_enabled: {type: boolean}
+            geo_ready: {type: boolean}
+            runtime_config_path: {type: string}
+            geo_ipdb_path: {type: string}
+        updated_at: {$ref: '#/components/schemas/Instant'}
     RetentionUpdate:
       type: object
       additionalProperties: false

@@ -22,50 +22,43 @@ type Store struct {
 }
 
 type IngestEvent struct {
-	SiteID          int64
-	Timezone        string
-	EventID         string
-	PageViewID      string
-	EventName       string
-	Time            time.Time
-	URL             string
-	Path            string
-	Host            string
-	Title           string
-	Referrer        string
-	SourceType      string
-	SourceDomain    string
-	SourcePath      string
-	SearchEngine    string
-	SearchKeyword   string
-	Device          string
-	OS              string
-	Browser         string
-	Screen          string
-	Language        string
-	IPHash          string
-	IPAddress       string
-	IPVersion       int
-	Country         string
-	Region          string
-	City            string
-	District        string
-	ISP             string
-	GeoStatus       string
-	DurationMS      int64
-	ScrollDepth     int
-	IsRobot         bool
-	VisitorKey      string
-	SessionKey      string
-	EventKey        string
-	EventProperties string
-	ConversionKey   string
-	ConversionStep  int
-	ClickXPercent   float64
-	ClickYPercent   float64
-	ViewportWidth   int
-	ViewportHeight  int
-	TargetSelector  string
+	SiteID         int64
+	AnalyticsEpoch uint64
+	Timezone       string
+	EventID        string
+	PageViewID     string
+	EventName      string
+	Time           time.Time
+	URL            string
+	Path           string
+	Host           string
+	Title          string
+	Referrer       string
+	SourceType     string
+	SourceDomain   string
+	SourcePath     string
+	SearchEngine   string
+	SearchKeyword  string
+	Device         string
+	OS             string
+	Browser        string
+	UserAgent      string
+	Screen         string
+	Language       string
+	IPHash         string
+	IPAddress      string
+	IPVersion      int
+	Country        string
+	Region         string
+	City           string
+	District       string
+	ISP            string
+	GeoStatus      string
+	DurationMS     int64
+	ScrollDepth    int
+	IsRobot        bool
+	VisitorKey     string
+	SessionKey     string
 }
 
 func Open(ctx context.Context, dsn string) (*Store, error) {
@@ -204,7 +197,7 @@ func (s *Store) DeleteAuthSession(ctx context.Context, key string) error {
 }
 
 func (s *Store) SitesForUser(ctx context.Context, userID int64) ([]domain.Site, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT s.id,s.name,s.domain,s.timezone,s.public_key,s.raw_event_retention_days,s.detail_retention_days,s.aggregate_retention_days,s.ip_fact_retention_days,s.visitor_retention_days,s.created_at,s.updated_at FROM sites s JOIN site_members m ON m.site_id=s.id WHERE m.user_id=? AND s.deleted_at IS NULL ORDER BY s.id`, userID)
+	rows, err := s.db.QueryContext(ctx, `SELECT s.id,s.name,s.domain,s.timezone,s.public_key,s.analytics_epoch,s.clearing_at,s.created_at,s.updated_at FROM sites s JOIN site_members m ON m.site_id=s.id WHERE m.user_id=? ORDER BY s.id`, userID)
 	if err != nil {
 		return nil, err
 	}
@@ -221,7 +214,7 @@ func (s *Store) SitesForUser(ctx context.Context, userID int64) ([]domain.Site, 
 }
 
 func (s *Store) SiteForUser(ctx context.Context, userID, siteID int64) (domain.Site, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT s.id,s.name,s.domain,s.timezone,s.public_key,s.raw_event_retention_days,s.detail_retention_days,s.aggregate_retention_days,s.ip_fact_retention_days,s.visitor_retention_days,s.created_at,s.updated_at FROM sites s JOIN site_members m ON m.site_id=s.id WHERE m.user_id=? AND s.id=? AND s.deleted_at IS NULL`, userID, siteID)
+	row := s.db.QueryRowContext(ctx, `SELECT s.id,s.name,s.domain,s.timezone,s.public_key,s.analytics_epoch,s.clearing_at,s.created_at,s.updated_at FROM sites s JOIN site_members m ON m.site_id=s.id WHERE m.user_id=? AND s.id=?`, userID, siteID)
 	return scanSite(row)
 }
 
@@ -229,12 +222,16 @@ type scanner interface{ Scan(...any) error }
 
 func scanSite(row scanner) (domain.Site, error) {
 	var site domain.Site
-	err := row.Scan(&site.ID, &site.Name, &site.Domain, &site.Timezone, &site.PublicKey, &site.RawEventRetentionDays, &site.DetailRetentionDays, &site.AggregateRetentionDays, &site.IPFactRetentionDays, &site.VisitorRetentionDays, &site.CreatedAt, &site.UpdatedAt)
+	var clearingAt sql.NullTime
+	err := row.Scan(&site.ID, &site.Name, &site.Domain, &site.Timezone, &site.PublicKey, &site.AnalyticsEpoch, &clearingAt, &site.CreatedAt, &site.UpdatedAt)
+	if clearingAt.Valid {
+		site.ClearingAt = &clearingAt.Time
+	}
 	return site, err
 }
 
 func (s *Store) SiteByPublicKey(ctx context.Context, key string) (domain.Site, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT id,name,domain,timezone,public_key,raw_event_retention_days,detail_retention_days,aggregate_retention_days,ip_fact_retention_days,visitor_retention_days,created_at,updated_at FROM sites WHERE public_key=? AND deleted_at IS NULL`, key)
+	row := s.db.QueryRowContext(ctx, `SELECT id,name,domain,timezone,public_key,analytics_epoch,clearing_at,created_at,updated_at FROM sites WHERE public_key=?`, key)
 	return scanSite(row)
 }
 
@@ -332,7 +329,7 @@ func (s *Store) UpdateGlobalSettings(ctx context.Context, settings domain.Global
 func (s *Store) UpdateSite(ctx context.Context, userID, siteID int64, name, domainName, timezone string) (domain.Site, error) {
 	res, err := s.db.ExecContext(ctx, `UPDATE sites s JOIN site_members m ON m.site_id=s.id
 		SET s.name=?,s.domain=?,s.timezone=?,s.updated_at=UTC_TIMESTAMP(3)
-		WHERE s.id=? AND m.user_id=? AND s.deleted_at IS NULL`, name, domainName, timezone, siteID, userID)
+		WHERE s.id=? AND m.user_id=?`, name, domainName, timezone, siteID, userID)
 	if err != nil {
 		return domain.Site{}, err
 	}
@@ -346,7 +343,7 @@ func (s *Store) UpdateSite(ctx context.Context, userID, siteID int64, name, doma
 func (s *Store) RotateSiteKey(ctx context.Context, userID, siteID int64, key string) (domain.Site, error) {
 	res, err := s.db.ExecContext(ctx, `UPDATE sites s JOIN site_members m ON m.site_id=s.id
 		SET s.public_key=?,s.updated_at=UTC_TIMESTAMP(3)
-		WHERE s.id=? AND m.user_id=? AND s.deleted_at IS NULL`, key, siteID, userID)
+		WHERE s.id=? AND m.user_id=?`, key, siteID, userID)
 	if err != nil {
 		return domain.Site{}, err
 	}
@@ -355,20 +352,6 @@ func (s *Store) RotateSiteKey(ctx context.Context, userID, siteID int64, key str
 		return domain.Site{}, sql.ErrNoRows
 	}
 	return s.SiteForUser(ctx, userID, siteID)
-}
-
-func (s *Store) SoftDeleteSite(ctx context.Context, userID, siteID int64) error {
-	res, err := s.db.ExecContext(ctx, `UPDATE sites s JOIN site_members m ON m.site_id=s.id
-		SET s.deleted_at=UTC_TIMESTAMP(3),s.updated_at=UTC_TIMESTAMP(3)
-		WHERE s.id=? AND m.user_id=? AND s.deleted_at IS NULL`, siteID, userID)
-	if err != nil {
-		return err
-	}
-	affected, _ := res.RowsAffected()
-	if affected == 0 {
-		return sql.ErrNoRows
-	}
-	return nil
 }
 
 func (s *Store) UpdatePassword(ctx context.Context, userID int64, previous, hash []byte) error {

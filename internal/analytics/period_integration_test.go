@@ -150,6 +150,20 @@ func TestReportIdentityPeriods(t *testing.T) {
 			t.Fatal(r.Series)
 		}
 	})
+	t.Run("source classification labels are Chinese", func(t *testing.T) {
+		r := run(t, ReportSource, filter)
+		if len(r.Rows) == 0 {
+			t.Fatal("expected source classification rows")
+		}
+		for _, row := range r.Rows {
+			want := map[string]string{
+				"direct": "直接访问", "search": "搜索引擎", "external": "外部链接", "internal": "站内跳转", "unknown": "未知",
+			}[row.Key]
+			if want == "" || row.Label != want {
+				t.Fatalf("source row key=%q label=%q, want %q", row.Key, row.Label, want)
+			}
+		}
+	})
 	t.Run("overview cutoff and realtime", func(t *testing.T) {
 		r := run(t, ReportOverview, filter)
 		check(t, r.Overview.YesterdayAtNow, 4, 2, 2, 4)
@@ -165,6 +179,56 @@ func TestReportIdentityPeriods(t *testing.T) {
 		if len(live.Series) != 1 || live.Series[0].PV != 2 || live.Series[0].Visits != 2 {
 			t.Fatal(live.Series)
 		}
+	})
+	t.Run("visit detail context", func(t *testing.T) {
+		contextSite := site()
+		const (
+			visitorKey   = "repeat-visitor"
+			userAgentOne = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126.0.0.0 Safari/537.36"
+			userAgentTwo = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) Version/17.5 Mobile/15E148 Safari/604.1"
+		)
+		firstAt := day.Add(10 * time.Minute)
+		firstLastAt := day.Add(20 * time.Minute)
+		secondAt := day.Add(30 * time.Minute)
+		detailHit := func(at time.Time, event, page, session, userAgent, sourceType, sourceDomain, referrer string) {
+			t.Helper()
+			if err := repo.ApplyPageView(ctx, mariadb.IngestEvent{
+				SiteID: contextSite, Timezone: loc.String(), Time: at.UTC(), EventID: event, PageViewID: event,
+				SessionKey: session, VisitorKey: visitorKey, IPHash: strings.Repeat("9", 64), IPAddress: "192.0.2.9", IPVersion: 4,
+				UserAgent: userAgent, URL: "https://test.invalid" + page, Path: "https://test.invalid" + page, Host: "test.invalid",
+				SourceType: sourceType, SourceDomain: sourceDomain, Referrer: referrer,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		detailHit(firstAt, "context-1", "/first", "context-session-1", userAgentOne, "external", "ref.example", "https://ref.example/article")
+		detailHit(firstLastAt, "context-2", "/first-next", "context-session-1", userAgentOne, "direct", "", "")
+		detailHit(secondAt, "context-3", "/second", "context-session-2", userAgentTwo, "search", "www.baidu.com", "https://www.baidu.com/s?wd=gostat")
+
+		f := Filter{SiteID: contextSite, Timezone: loc.String(), Start: day.Format(dateLayout), End: day.Format(dateLayout), Now: secondAt.Add(time.Minute), Window: 30}
+		assertContext := func(report Report) {
+			t.Helper()
+			if len(report.Rows) != 2 {
+				t.Fatalf("context rows = %d, want 2: %+v", len(report.Rows), report.Rows)
+			}
+			rowByPath := make(map[string]ReportRow, len(report.Rows))
+			for _, row := range report.Rows {
+				rowByPath[row.EntryPath] = row
+			}
+			first := rowByPath["https://test.invalid/first"]
+			second := rowByPath["https://test.invalid/second"]
+			if first.UserAgent != userAgentOne || second.UserAgent != userAgentTwo ||
+				first.FirstSeenAt != firstAt.In(loc).Format(time.RFC3339) ||
+				second.FirstSeenAt != firstAt.In(loc).Format(time.RFC3339) ||
+				first.PreviousSeenAt != "" || second.PreviousSeenAt != firstLastAt.In(loc).Format(time.RFC3339) ||
+				first.FirstSourceType != "external" || first.FirstSourceDomain != "ref.example" ||
+				first.FirstReferrer != "https://ref.example/article" ||
+				first.TodayVisitNumber != 1 || second.TodayVisitNumber != 2 {
+				t.Fatalf("unexpected visit context: first=%+v second=%+v", first, second)
+			}
+		}
+		assertContext(run(t, ReportRealtime, f))
+		assertContext(run(t, ReportVisits, f))
 	})
 	t.Run("partial day summary", func(t *testing.T) {
 		got, err := store.partialSummary(ctx, id, day, day.Add(12*time.Hour+37*time.Minute), nil, true)
@@ -268,13 +332,6 @@ func TestReportIdentityPeriods(t *testing.T) {
 				t.Fatal(r)
 			}
 		}
-		for _, kind := range []string{ReportClickmap, ReportEvent, ReportConversion} {
-			r = run(t, kind, f)
-			contract(r, map[string]string{"rows": "joint_dimension_unavailable"})
-			if len(r.Rows) != 0 {
-				t.Fatal(r.Rows)
-			}
-		}
 		contract(run(t, ReportSpider, f), map[string]string{"rows": "joint_dimension_unavailable", "spider": "joint_dimension_unavailable"})
 		f.End = next.Format(dateLayout)
 		overviewFilter := f
@@ -288,11 +345,8 @@ func TestReportIdentityPeriods(t *testing.T) {
 			want[module] = "detail_coverage_unavailable"
 		}
 		contract(run(t, ReportOverview, overviewFilter), want)
-		for _, kind := range []string{ReportTrend, ReportVisitor, ReportPage, ReportExternal} {
+		for _, kind := range []string{ReportTrend, ReportVisitor, ReportPage} {
 			g := f
-			if kind == ReportExternal {
-				g.Source = ""
-			}
 			r = run(t, kind, g)
 			if r.Unavailable["summary"] != "joint_dimension_unavailable" || r.Unavailable["rows"] != "joint_dimension_unavailable" ||
 				r.Unavailable["series"] != "joint_dimension_unavailable" || r.Coverage.Accuracy != "unavailable" || len(r.Series)+len(r.Rows) != 0 {
@@ -313,7 +367,7 @@ func TestReportIdentityPeriods(t *testing.T) {
 		}
 		f.Device = ""
 		r = run(t, ReportExternal, f)
-		if r.Unavailable["summary"] != "" || r.Unavailable["rows"] != "joint_dimension_unavailable" || len(r.Rows) != 0 {
+		if len(r.Unavailable) != 0 || len(r.Rows) != 0 {
 			t.Fatal(r)
 		}
 		f.Device, f.Source, f.End = "mobile", "search", f.Start

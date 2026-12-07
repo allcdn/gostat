@@ -29,34 +29,35 @@ var (
 )
 
 const (
-	ReportOverview    = "overview"
-	ReportRealtime    = "realtime"
-	ReportVisits      = "visits"
-	ReportTrend       = "trend"
-	ReportSource      = "source"
-	ReportEngine      = "engine"
-	ReportKeyword     = "keyword"
-	ReportExternal    = "external"
-	ReportInternal    = "internal"
-	ReportPage        = "page"
-	ReportLanding     = "landing"
-	ReportDomain      = "domain"
-	ReportClickmap    = "clickmap"
-	ReportJourney     = "journey"
-	ReportEvent       = "event"
-	ReportConversion  = "conversion"
-	ReportPath        = "path"
-	ReportRegion      = "region"
-	ReportEnvironment = "environment"
-	ReportVisitor     = "visitor"
-	ReportBrowser     = "browser"
-	ReportDevice      = "device"
-	ReportOS          = "os"
-	ReportISP         = "isp"
-	ReportLanguage    = "language"
-	ReportResolution  = "resolution"
-	ReportIP          = "ip"
-	ReportSpider      = "spider"
+	ReportOverview     = "overview"
+	ReportRealtime     = "realtime"
+	ReportVisits       = "visits"
+	ReportTrend        = "trend"
+	ReportSource       = "source"
+	ReportEngine       = "engine"
+	ReportKeyword      = "keyword"
+	ReportExternal     = "external"
+	ReportInternal     = "internal"
+	ReportRecentSearch = "recent_search"
+	ReportSourceRise   = "source_rise"
+	ReportPage         = "page"
+	ReportLanding      = "landing"
+	ReportDomain       = "domain"
+	ReportJourney      = "journey"
+	ReportPath         = "path"
+	ReportRegion       = "region"
+	ReportEnvironment  = "environment"
+	ReportVisitor      = "visitor"
+	ReportLoyalty      = "loyalty"
+	ReportActivity     = "activity"
+	ReportBrowser      = "browser"
+	ReportDevice       = "device"
+	ReportOS           = "os"
+	ReportISP          = "isp"
+	ReportLanguage     = "language"
+	ReportResolution   = "resolution"
+	ReportIP           = "ip"
+	ReportSpider       = "spider"
 )
 
 // ParseReportType 校验并规范化报表类型。
@@ -64,10 +65,10 @@ func ParseReportType(raw string) (string, error) {
 	canonical := strings.ToLower(strings.TrimSpace(raw))
 	switch canonical {
 	case ReportOverview, ReportRealtime, ReportVisits, ReportTrend, ReportSource, ReportEngine,
-		ReportKeyword, ReportExternal, ReportInternal, ReportPage, ReportLanding,
-		ReportDomain, ReportClickmap, ReportJourney, ReportEvent, ReportConversion,
-		ReportPath, ReportRegion, ReportEnvironment, ReportVisitor, ReportBrowser,
-		ReportDevice, ReportOS, ReportISP, ReportLanguage, ReportResolution,
+		ReportKeyword, ReportExternal, ReportInternal, ReportRecentSearch, ReportSourceRise,
+		ReportPage, ReportLanding,
+		ReportDomain, ReportJourney, ReportPath, ReportRegion, ReportEnvironment, ReportVisitor, ReportBrowser,
+		ReportDevice, ReportOS, ReportISP, ReportLanguage, ReportResolution, ReportLoyalty, ReportActivity,
 		ReportIP, ReportSpider:
 		return canonical, nil
 	default:
@@ -124,14 +125,12 @@ type Summary struct {
 	Sessions            int64     `json:"sessions"`
 	BounceRate          float64   `json:"bounce_rate"`
 	AvgDuration         float64   `json:"avg_duration"`
-	Conversions         int64     `json:"conversions"`
 	ComparePV           int64     `json:"compare_pv,omitempty"`
 	CompareUV           int64     `json:"compare_uv,omitempty"`
 	CompareIP           int64     `json:"compare_ip,omitempty"`
 	CompareVisits       int64     `json:"compare_visits,omitempty"`
 	CompareBounceRate   float64   `json:"compare_bounce_rate,omitempty"`
 	CompareAvgDuration  float64   `json:"compare_avg_duration,omitempty"`
-	CompareConversions  int64     `json:"compare_conversions,omitempty"`
 }
 
 type SeriesPoint struct {
@@ -145,7 +144,6 @@ type SeriesPoint struct {
 	UV              int64     `json:"uv"`
 	IP              int64     `json:"ip"`
 	Visits          int64     `json:"visits"`
-	Conversions     int64     `json:"conversions"`
 	ComparePV       int64     `json:"compare_pv,omitempty"`
 	CompareUV       int64     `json:"compare_uv,omitempty"`
 	CompareIP       int64     `json:"compare_ip,omitempty"`
@@ -153,42 +151,54 @@ type SeriesPoint struct {
 }
 
 type ReportRow struct {
-	Accuracy     string  `json:"accuracy,omitempty"`
-	Rank         int     `json:"rank"`
-	Key          string  `json:"key"`
-	Label        string  `json:"label"`
-	Dimension    string  `json:"dimension,omitempty"`
-	PV           int64   `json:"pv"`
-	UV           int64   `json:"uv"`
-	IP           int64   `json:"ip"`
-	Visits       int64   `json:"visits"`
-	Share        float64 `json:"share"`
-	BounceRate   float64 `json:"bounce_rate"`
-	AvgDuration  float64 `json:"avg_duration"`
-	ChangePct    float64 `json:"change_pct"`
-	StartedAt    string  `json:"started_at,omitempty"`
-	EndedAt      string  `json:"ended_at,omitempty"`
-	Host         string  `json:"host,omitempty"`
-	Country      string  `json:"country,omitempty"`
-	Province     string  `json:"province,omitempty"`
-	City         string  `json:"city,omitempty"`
-	ISP          string  `json:"isp,omitempty"`
-	VisitorType  string  `json:"visitor_type,omitempty"`
-	OS           string  `json:"os,omitempty"`
-	Browser      string  `json:"browser,omitempty"`
-	Device       string  `json:"device,omitempty"`
-	Keyword      string  `json:"keyword,omitempty"`
-	Referrer     string  `json:"referrer,omitempty"`
-	EntryPath    string  `json:"entry_path,omitempty"`
-	ExitPath     string  `json:"exit_path,omitempty"`
-	PageViews    int64   `json:"page_views,omitempty"`
-	Duration     float64 `json:"duration,omitempty"`
-	IPDisplay    string  `json:"ip_display,omitempty"`
-	SourceType   string  `json:"source_type,omitempty"`
-	SourceDomain string  `json:"source_domain,omitempty"`
-	CrawlCount   int64   `json:"crawl_count,omitempty"`
-	CrawlPages   int64   `json:"crawl_pages,omitempty"`
-	CrawlerIPs   int64   `json:"crawler_ips,omitempty"`
+	Accuracy          string  `json:"accuracy,omitempty"`
+	Rank              int     `json:"rank"`
+	Key               string  `json:"key"`
+	Label             string  `json:"label"`
+	Dimension         string  `json:"dimension,omitempty"`
+	PV                int64   `json:"pv"`
+	UV                int64   `json:"uv"`
+	IP                int64   `json:"ip"`
+	Visits            int64   `json:"visits"`
+	Share             float64 `json:"share"`
+	BounceRate        float64 `json:"bounce_rate"`
+	AvgDuration       float64 `json:"avg_duration"`
+	ChangePct         float64 `json:"change_pct"`
+	CompareVisits     int64   `json:"compare_visits,omitempty"`
+	CompareUV         int64   `json:"compare_uv,omitempty"`
+	CompareIP         int64   `json:"compare_ip,omitempty"`
+	StartedAt         string  `json:"started_at,omitempty"`
+	EndedAt           string  `json:"ended_at,omitempty"`
+	Host              string  `json:"host,omitempty"`
+	Country           string  `json:"country,omitempty"`
+	Province          string  `json:"province,omitempty"`
+	City              string  `json:"city,omitempty"`
+	ISP               string  `json:"isp,omitempty"`
+	VisitorType       string  `json:"visitor_type,omitempty"`
+	OS                string  `json:"os,omitempty"`
+	Browser           string  `json:"browser,omitempty"`
+	Device            string  `json:"device,omitempty"`
+	UserAgent         string  `json:"user_agent,omitempty"`
+	Keyword           string  `json:"keyword,omitempty"`
+	SearchEngine      string  `json:"search_engine,omitempty"`
+	Referrer          string  `json:"referrer,omitempty"`
+	EntryPath         string  `json:"entry_path,omitempty"`
+	ExitPath          string  `json:"exit_path,omitempty"`
+	PageViews         int64   `json:"page_views,omitempty"`
+	Duration          float64 `json:"duration,omitempty"`
+	IPDisplay         string  `json:"ip_display,omitempty"`
+	SourceType        string  `json:"source_type,omitempty"`
+	SourceDomain      string  `json:"source_domain,omitempty"`
+	FirstSeenAt       string  `json:"first_seen_at,omitempty"`
+	PreviousSeenAt    string  `json:"previous_seen_at,omitempty"`
+	FirstSourceType   string  `json:"first_source_type,omitempty"`
+	FirstSourceDomain string  `json:"first_source_domain,omitempty"`
+	FirstReferrer     string  `json:"first_referrer,omitempty"`
+	TodayVisitNumber  int64   `json:"today_visit_number,omitempty"`
+	ActiveDays        int64   `json:"active_days,omitempty"`
+	CrawlCount        int64   `json:"crawl_count,omitempty"`
+	CrawlPages        int64   `json:"crawl_pages,omitempty"`
+	CrawlerIPs        int64   `json:"crawler_ips,omitempty"`
 }
 
 type Column struct {
@@ -561,7 +571,6 @@ func scaleSummary(value Summary, factor float64) Summary {
 		Sessions:    int64(math.Round(float64(value.Sessions) * factor)),
 		BounceRate:  value.BounceRate,
 		AvgDuration: value.AvgDuration,
-		Conversions: int64(math.Round(float64(value.Conversions) * factor)),
 	}
 }
 
@@ -696,24 +705,30 @@ func (s *Store) V2Report(ctx context.Context, reportType string, filter Filter) 
 		return s.trend(ctx, filter)
 	case ReportSource, ReportEngine, ReportKeyword, ReportExternal, ReportInternal:
 		return s.Source(ctx, filterWithReportKind(filter, kind))
+	case ReportRecentSearch:
+		return s.recentSearchReport(ctx, filterWithReportKind(filter, kind))
+	case ReportSourceRise:
+		filter = filterWithReportKind(filter, kind)
+		if strings.TrimSpace(filter.Compare) == "" {
+			filter.Compare = "previous"
+		}
+		return s.sourceRiseReport(ctx, filter)
 	case ReportPage, ReportDomain:
 		return s.Pages(ctx, filterWithReportKind(filter, kind))
 	case ReportLanding:
 		return s.landing(ctx, filter)
-	case ReportClickmap:
-		return s.Clickmap(ctx, filter)
 	case ReportJourney, ReportPath:
 		return s.Journey(ctx, filterWithReportKind(filter, kind))
-	case ReportEvent:
-		return s.Event(ctx, filter)
-	case ReportConversion:
-		return s.Conversion(ctx, filter)
 	case ReportRegion:
 		return s.Region(ctx, filterWithReportKind(filter, kind))
 	case ReportEnvironment:
 		return s.Environment(ctx, filterWithReportKind(filter, kind))
 	case ReportVisitor:
 		return s.Visitor(ctx, filterWithReportKind(filter, kind))
+	case ReportLoyalty:
+		return s.loyaltyReport(ctx, filterWithReportKind(filter, kind))
+	case ReportActivity:
+		return s.activityReport(ctx, filterWithReportKind(filter, kind))
 	case ReportBrowser, ReportDevice, ReportOS, ReportISP, ReportLanguage, ReportResolution:
 		return s.DimensionReport(ctx, kind, filter)
 	case ReportIP:
@@ -794,7 +809,10 @@ var visitsColumns = []Column{
 var spiderColumns = []Column{
 	{Key: "rank", Label: "排名", Type: "number"},
 	{Key: "label", Label: "蜘蛛/爬虫", Type: "text"},
-	{Key: "crawl_count", Label: "爬取次数", Type: "number"},
-	{Key: "crawl_pages", Label: "爬取页面数", Type: "number"},
+	{Key: "crawl_count", Label: "抓取次数", Type: "number"},
+	{Key: "share", Label: "抓取占比", Type: "percent"},
+	{Key: "crawl_pages", Label: "抓取页面数", Type: "number"},
 	{Key: "crawler_ips", Label: "独立爬虫 IP", Type: "number"},
+	{Key: "started_at", Label: "首次抓取", Type: "datetime"},
+	{Key: "ended_at", Label: "最近抓取", Type: "datetime"},
 }

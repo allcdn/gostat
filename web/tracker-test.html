@@ -5,7 +5,9 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
   <title>统计代码检测 · gostat</title>
-  <link rel="stylesheet" href="/assets/app.css?v=20261202.2">
+  <meta name="theme-color" content="#142128">
+  <link rel="stylesheet" href="/assets/app.css?v=20261207.5">
+  <script defer src="/assets/tracker-test.js?v=20261206.18"></script>
 </head>
 <body class="tracker-test-page">
   <main class="panel tracker-test-card">
@@ -21,40 +23,5 @@
     <p class="tracker-test-status" id="status" role="status">等待检测</p>
     <p>脚本加载后，打开统计后台的「实时访客」，查看入口页为 <code id="test-page-url"></code> 的记录。</p>
   </main>
-  <script>
-    const form = document.getElementById("test-form");
-    const key = document.getElementById("site-key");
-    const status = document.getElementById("status");
-    document.getElementById("test-page-url").textContent = new URL("/tracker-test", location.origin).href;
-    form.addEventListener("submit", (event) => {
-      event.preventDefault();
-      const button = form.querySelector('button[type="submit"]');
-      if (button.disabled) return;
-      const siteKey = key.value.trim();
-      if (!siteKey) {
-        status.textContent = "请填写网站密钥。";
-        key.focus();
-        return;
-      }
-      const script = document.createElement("script");
-      script.src = "/assets/tracker.js";
-      script.dataset.siteKey = siteKey;
-      script.dataset.siteHost = location.hostname;
-      button.disabled = true;
-      key.disabled = true;
-      status.textContent = "正在加载统计脚本。";
-      script.onload = () => {
-        status.textContent = "统计脚本已加载，请到实时访客确认是否收到测试浏览。";
-        document.getElementById("tracker-reset").hidden = false;
-      };
-      script.onerror = () => {
-        status.textContent = "统计脚本加载失败，可以重试。";
-        button.disabled = false;
-        key.disabled = false;
-        script.remove();
-      };
-      document.body.appendChild(script);
-    });
-  </script>
 </body>
 </html>

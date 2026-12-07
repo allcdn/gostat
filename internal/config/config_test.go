@@ -70,7 +70,7 @@ func TestLoadReadsUsernameOverride(t *testing.T) {
 
 func TestNativeProductionSettings(t *testing.T) {
 	valid := Config{
-		BaseURL: "https://stats.example.org:8443", DBDSN: "app:p@tcp(127.0.0.1:3306)/stats",
+		Addr: "127.0.0.1:18081", BaseURL: "https://stats.example.org:8443", DBDSN: "app:p@tcp(127.0.0.1:3306)/stats",
 		SessionSecret: "separate-session-secret", IPHMACSecret: "separate-hmac-secret",
 	}
 	if err := valid.ValidateProduction(); err != nil {
@@ -84,7 +84,7 @@ func TestNativeProductionSettings(t *testing.T) {
 			t.Errorf("accepted origin %q", origin)
 		}
 	}
-	for _, dsn := range []string{"bad", "app:REPLACE_DB_PASSWORD@tcp(localhost)/stats", "app:p@tcp(localhost)/"} {
+	for _, dsn := range []string{"bad", "gostat:gostat@tcp(localhost)/stats", "app:REPLACE_DB_PASSWORD@tcp(localhost)/stats", "app:p@tcp(localhost)/"} {
 		cfg := valid
 		cfg.DBDSN = dsn
 		if err := cfg.ValidateProduction(); err == nil {
@@ -95,5 +95,32 @@ func TestNativeProductionSettings(t *testing.T) {
 	cfg.IPHMACSecret = cfg.SessionSecret
 	if err := cfg.ValidateProduction(); err == nil {
 		t.Error("accepted identical secrets")
+	}
+	for _, addr := range []string{":18081", "0.0.0.0:18081", "localhost:18081", "127.0.0.1"} {
+		cfg := valid
+		cfg.Addr = addr
+		if err := cfg.ValidateProduction(); err == nil {
+			t.Errorf("accepted non-loopback production address %q", addr)
+		}
+	}
+	cfg = valid
+	cfg.TrustProxyHeaders = true
+	if err := cfg.ValidateProduction(); err == nil {
+		t.Error("accepted trusted proxy headers without trusted CIDRs")
+	}
+	cfg = valid
+	cfg.AdminBootstrapEnabled = true
+	cfg.AdminUsername = "gostat"
+	cfg.AdminPassword = "admin123"
+	if err := cfg.ValidateProduction(); err == nil {
+		t.Error("accepted default bootstrap password")
+	}
+	cfg.AdminPassword = "first-install-password"
+	if err := cfg.ValidateProduction(); err != nil {
+		t.Fatalf("rejected explicit bootstrap password: %v", err)
+	}
+	cfg.AdminPassword = "short"
+	if err := cfg.ValidateProduction(); err == nil {
+		t.Error("accepted short bootstrap password")
 	}
 }

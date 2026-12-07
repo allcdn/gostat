@@ -21,6 +21,8 @@ grep -Fxq 'GOSTAT_RUNTIME_CONFIG_PATH=./data/runtime-config.json' "$pkg/gostat.e
 grep -Fxq 'GOSTAT_GEO_IPDB_PATH=./data/qqwry.ipdb' "$pkg/gostat.env.example"
 grep -Fq '程序启动时自动读取当前应用目录的 `gostat.env`' "$pkg/INSTALL.md"
 grep -Fq 'Redis 8' "$pkg/INSTALL.md"
+grep -Fq '正式切流前至少确认' "$pkg/INSTALL.md"
+! grep -Fq 'production-readiness.md' "$pkg/INSTALL.md"
 ! grep -Fq '## 备份与恢复' "$pkg/INSTALL.md"
 ! grep -Fq 'mariadb-dump' "$pkg/INSTALL.md"
 ! grep -Fq '. ./gostat.env' "$pkg/INSTALL.md"

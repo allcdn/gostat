@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"database/sql/driver"
 	"errors"
+	"fmt"
 	"os"
 	"slices"
 	"strconv"
@@ -396,6 +397,9 @@ func TestQueueFirstMissingPageRetriesOnNextSweep(t *testing.T) {
 	if err != nil || len(dead) != 1 || calls[orphan] != MaxDeliveries || dead[0].Values["_source_id"] != orphan || dead[0].Values["_attempts"] != strconv.Itoa(MaxDeliveries) {
 		t.Fatalf("orphan made %d calls, dead letters=%v (%v)", calls[orphan], dead, err)
 	}
+	if dead[0].Values["_error_code"] != "page_view_missing" {
+		t.Fatalf("orphan dead letter reason = %v", dead[0].Values["_error_code"])
+	}
 }
 
 func TestQueueDeadLetterFailureKeepsOriginal(t *testing.T) {
@@ -472,7 +476,7 @@ func TestQueueDeadLetterFailureKeepsOriginal(t *testing.T) {
 				t.Fatalf("dead letters = %v, calls = %d (%v)", entries, calls, err)
 			}
 			v := entries[0].Values
-			if v["_attempts"] != strconv.Itoa(MaxDeliveries) || v["_error"] != "processing_failed" || v["_source_id"] != id || v["event_id"] != "bad-event" || v["ip_address"] != nil {
+			if v["_attempts"] != strconv.Itoa(MaxDeliveries) || v["_error"] != "processing_failed" || v["_error_code"] != "processing_failed" || v["_source_id"] != id || v["event_id"] != "bad-event" || v["ip_address"] != nil {
 				t.Fatalf("incorrect dead letter: %v", v)
 			}
 		})
@@ -506,4 +510,55 @@ func TestQueueLegacyAttemptsAndDeadLetterReplay(t *testing.T) {
 		t.Fatalf("redriven event: %d store calls, %d dead letters (%v)", calls, n, err)
 	}
 	assertLengths(t, q, 0, 0)
+}
+
+func TestEnsureGroupPrunesOnlyObsoleteRobotLeaves(t *testing.T) {
+	q := testQueue(t)
+	entries := []map[string]any{
+		{"event_id": "robot-leave", "event_name": "page_leave", "is_robot": "true", "_error_code": "page_view_missing"},
+		{"event_id": "human-leave", "event_name": "page_leave", "is_robot": "false", "_error_code": "page_view_missing"},
+		{"event_id": "robot-other-error", "event_name": "page_leave", "is_robot": "true", "_error_code": "processing_failed"},
+		{"event_id": "robot-view", "event_name": "page_view", "is_robot": "true", "_error_code": "page_view_missing"},
+	}
+	for _, values := range entries {
+		if err := q.client.XAdd(t.Context(), &redis.XAddArgs{Stream: q.dead, Values: values}).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustGroup(t, q)
+	remaining, err := q.client.XRange(t.Context(), q.dead, "-", "+").Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(remaining) != 3 {
+		t.Fatalf("remaining dead letters = %d, want 3", len(remaining))
+	}
+	for _, entry := range remaining {
+		if entry.Values["event_id"] == "robot-leave" {
+			t.Fatal("obsolete robot page leave was not removed")
+		}
+	}
+}
+
+func TestDeadLetterRetentionTrimsOnlyExpiredEntries(t *testing.T) {
+	q := testQueue(t)
+	now := time.Now().UTC()
+	expiredID := fmt.Sprintf("%d-0", now.Add(-time.Duration(DeadLetterRetentionDays+1)*24*time.Hour).UnixMilli())
+	retainedID := fmt.Sprintf("%d-0", now.Add(-24*time.Hour).UnixMilli())
+	for _, entry := range []struct{ id, eventID string }{{expiredID, "expired"}, {retainedID, "retained"}} {
+		if err := q.client.XAdd(t.Context(), &redis.XAddArgs{
+			Stream: q.dead,
+			ID:     entry.id,
+			Values: map[string]any{"event_id": entry.eventID},
+		}).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := q.trimDeadLetters(t.Context(), now); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := q.client.XRange(t.Context(), q.dead, "-", "+").Result()
+	if err != nil || len(entries) != 1 || entries[0].Values["event_id"] != "retained" {
+		t.Fatalf("retained dead letters = %v (%v)", entries, err)
+	}
 }

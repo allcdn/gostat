@@ -47,7 +47,7 @@ chmod 700 data
 | `GOSTAT_BASE_URL` | 改为真实 HTTPS 统计域名，例如 `https://stats.example.com` |
 | `GOSTAT_DB_DSN` | 填写已创建的 MariaDB 地址、库名、用户名和密码，保留 `parseTime=true`、`loc=UTC`、`charset=utf8mb4` 等连接参数 |
 | `GOSTAT_REDIS_ADDR`、`GOSTAT_REDIS_PASSWORD`、`GOSTAT_REDIS_DB` | 按宝塔 Redis 实例配置 |
-| `GOSTAT_ADMIN_USERNAME`、`GOSTAT_ADMIN_PASSWORD` | 首次启动前设置独立管理员用户名和密码。若密码留空，新库默认密码为 `admin123`，不应直接开放公网 |
+| `GOSTAT_ADMIN_USERNAME`、`GOSTAT_ADMIN_PASSWORD` | 首次启动前设置独立管理员用户名和密码。生产模式会拒绝默认密码 `admin123` |
 | `GOSTAT_SESSION_SECRET` | 粘贴一条独立的 `openssl rand -hex 32` 输出 |
 | `GOSTAT_IP_HMAC_SECRET` | 再执行一次 `openssl rand -hex 32`，粘贴另一条不同输出 |
 | `GOSTAT_METRICS_TOKEN` | 第三次执行 `openssl rand -hex 32`，粘贴另一条不同输出 |
@@ -55,6 +55,8 @@ chmod 700 data
 | `GOSTAT_GEO_IPDB_PATH` | 默认 `./data/qqwry.ipdb`，无需改动 |
 
 程序启动时自动读取当前应用目录的 `gostat.env`。文件每行使用 `KEY=VALUE`，支持空行、整行 `#` 注释、可选 `export` 前缀和成对的单双引号；不会执行 Shell 命令或变量展开。已存在的进程环境变量优先于文件配置，可通过 `GOSTAT_ENV_FILE=/其他路径/gostat.env` 指定其他文件。不要把真实凭据提交到 Git、放入网站公开目录或发送到日志中。程序写入 `data/runtime-config.json` 的 MariaDB/Redis/IP 库连接优先于环境文件，修改连接配置后需重启程序。
+
+启用 `GOSTAT_TRUST_PROXY_HEADERS` 时必须同时配置 `GOSTAT_TRUSTED_PROXY_CIDRS`；直接运行且没有反向代理时应将该开关设为 `false`。
 
 ## 手动启动
 
@@ -64,7 +66,7 @@ chmod 700 data
 ./gostat --production
 ```
 
-`--production` 会在连接数据库前校验 HTTPS 统计域名、数据库配置和独立密钥。启动后程序会运行数据库迁移并连接 Redis。首次启动完成后，另开终端检查：
+`--production` 会在连接数据库前校验 HTTPS 统计域名、仅回环监听地址、带密码的数据库连接、可信代理 CIDR、首次管理员密码和独立密钥。默认管理员密码 `admin123`、缺少数据库密码或监听公网地址都会拒绝启动。启动后程序会运行数据库迁移并连接 Redis。首次启动完成后，另开终端检查：
 
 ```bash
 curl --fail --show-error http://127.0.0.1:18081/api/ready
@@ -105,6 +107,8 @@ kill -TERM "$(cat ./gostat.pid)"
 
 在“网站列表”创建网站并选择时区，然后复制统计代码接入目标站点。所有访问来源域名均可统计，不需要配置域名白名单。
 
+“设置 → 后台登录入口”可设置自定义根路径，例如后缀 `xionger549` 对应 `/xionger549`。保存后旧 `/login` 会返回 404；其他后台页面未登录时也返回 404，不会重定向并暴露私密后缀。留空可恢复默认地址。该功能只减少自动扫描，不能替代强密码、登录限流和 HTTPS。
+
 ## 升级
 
 手动停止程序。校验新版压缩包后，在应用目录执行：
@@ -117,4 +121,11 @@ arm64 包名相应替换。压缩包不包含 `gostat.env` 和 `data/`，因此�
 
 ## 生产容量
 
-千万 PV/日是目标部署需通过压测验证的容量目标，不代表仅凭安装包即可保证。正式切流前，需在目标硬件和实际 MariaDB/Redis 配置上验证持续流量、日均速率 10 倍突发、Redis 重连、消费进程重启、积压回填和数据清理，并记录结果。[生产就绪清单](production-readiness.md)
+千万 PV/日是目标部署需通过压测验证的容量目标，不代表仅凭安装包即可保证。正式切流前至少确认：
+
+- 校验安装包和 `.sha256`，验证升级保留 `gostat.env`、`data/` 和运行账号。
+- 实际 HTTPS 域名、Secure Cookie、独立首次密码和三把不同密钥已配置。
+- 宝塔 SSL/ACME、Nginx 反代、静态资源、追踪脚本和 `/api/ready` 正常。
+- 公网 `/metrics` 返回 `403`，仅本机持监控令牌可以抓取。
+- 目标硬件完成 24 小时千万 PV、15 分钟十倍突发、Redis 重连、消费者重启、积压回填和清理并发测试。
+- 记录 CPU、内存、磁盘、MariaDB、Redis、P95/P99、死信、恢复时间和容量余量。

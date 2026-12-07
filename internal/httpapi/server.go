@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
@@ -12,14 +13,17 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"mime"
 	"net/http"
 	"net/netip"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/go-chi/chi/v5"
 	"golang.org/x/crypto/bcrypt"
@@ -42,6 +46,13 @@ type Server struct {
 	Analytics                *analytics.Store
 	RuntimeConfigPath        string
 	runtimeSettingsMu        sync.Mutex
+	runtimeLimitsMu          sync.RWMutex
+	runtimeLimits            domain.RuntimeLimits
+	collectUsage             usageWindow
+	collectPeerUsage         usageWindow
+	loginUsage               usageWindow
+	queryUsage               usageWindow
+	exportUsage              usageWindow
 	DBDSN                    string
 	RedisAddr                string
 	RedisPassword            string
@@ -70,6 +81,9 @@ type ctxKey string
 
 const userKey ctxKey = "user"
 const csrfKey ctxKey = "csrf"
+const requestIDKey ctxKey = "request_id"
+
+const loginContentSecurityPolicy = "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
 
 func globalSettingsAuditMetadata(settings domain.GlobalSettings) string {
 	metadata, _ := json.Marshal(map[string]int{
@@ -85,9 +99,10 @@ func globalSettingsAuditMetadata(settings domain.GlobalSettings) string {
 func (s *Server) Handler() http.Handler {
 	s.ensureRuntimeDefaults()
 	r := chi.NewRouter()
+	r.Use(s.requestID)
 	r.Use(s.recoverer)
 	r.Use(s.securityHeaders)
-	r.Get("/login", s.loginPage)
+	r.Get("/login", s.loginPageByPath)
 	r.With(requestDeadline(2*time.Second)).Get("/api/health", s.health)
 	r.Get("/api/ready", s.ready)
 	r.Get("/metrics", s.metrics)
@@ -103,8 +118,8 @@ func (s *Server) Handler() http.Handler {
 		admin.Post("/api/auth/logout", s.logout)
 		admin.Get("/", s.dashboardPage)
 		admin.Get("/api/admin/bootstrap", s.bootstrap)
-		admin.Get("/api/admin/v2/overview", s.limitedRead("query", s.QueryRatePerMinute, s.v2Overview))
-		admin.Get("/api/admin/v2/report/{reportType}", s.limitedRead("query", s.QueryRatePerMinute, s.v2Report))
+		admin.Get("/api/admin/v2/overview", s.limitedRead("query", s.v2Overview))
+		admin.Get("/api/admin/v2/report/{reportType}", s.limitedRead("query", s.v2Report))
 		admin.Get("/api/admin/dashboard", func(w http.ResponseWriter, _ *http.Request) {
 			jsonError(w, http.StatusGone, "endpoint_retired", "请使用 /api/admin/v2/ 报表接口")
 		})
@@ -112,6 +127,9 @@ func (s *Server) Handler() http.Handler {
 			global.Use(s.requireDeploymentAdmin)
 			global.Get("/api/admin/global-settings", s.globalSettings)
 			global.Put("/api/admin/global-settings", s.updateGlobalSettings)
+			global.Put("/api/admin/login-settings", s.updateAdminLoginSettings)
+			global.Get("/api/admin/runtime-status", s.runtimeStatus)
+			global.Put("/api/admin/runtime-limits", s.updateRuntimeLimits)
 			global.Get("/api/admin/retention-jobs/{jobID}", s.retentionJob)
 			global.Get("/api/admin/runtime-settings", s.runtimeSettings)
 			global.Post("/api/admin/runtime-settings/test", s.testRuntimeSettings)
@@ -123,10 +141,12 @@ func (s *Server) Handler() http.Handler {
 		admin.Post("/api/admin/sites", s.createSite)
 		admin.Put("/api/admin/sites/{siteID}", s.updateSite)
 		admin.Post("/api/admin/sites/{siteID}/rotate-key", s.rotateSiteKey)
+		admin.Post("/api/admin/sites/{siteID}/clear-data", s.clearSiteData)
+		admin.Get("/api/admin/sites/{siteID}/clear-data/{jobID}", s.limitedRead("query", s.siteDataClearJob))
 		admin.Delete("/api/admin/sites/{siteID}", s.deleteSite)
 		admin.Post("/api/admin/password", s.changePassword)
 		admin.Get("/api/admin/audit", s.auditLog)
-		admin.Get("/api/admin/export", s.limitedRead("export", s.ExportRatePerMinute, s.export))
+		admin.Get("/api/admin/export", s.limitedRead("export", s.export))
 		for _, item := range analytics.Navigation {
 			if item.Slug != "overview" && item.Slug != "settings" {
 				admin.Get("/"+item.Slug, s.dashboardPage)
@@ -134,8 +154,8 @@ func (s *Server) Handler() http.Handler {
 		}
 		for _, route := range []string{
 			"/source", "/engine", "/keyword", "/external", "/internal",
-			"/page", "/landing", "/domain", "/clickmap", "/journey",
-			"/event", "/conversion", "/path", "/region", "/environment",
+			"/page", "/landing", "/domain", "/journey",
+			"/path", "/region", "/environment",
 			"/visitor", "/realtime", "/trend", "/settings",
 			"/search", "/pages", "/domains", "/events", "/paths", "/regions",
 			"/visits", "/compare", "/online", "/new_visitors",
@@ -165,6 +185,8 @@ func requestDeadline(timeout time.Duration) func(http.Handler) http.Handler {
 func (s *Server) static() http.Handler {
 	return http.StripPrefix("/assets/", serveFiles(webassets.Files))
 }
+
+var dummyPasswordHash = []byte("$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy")
 
 func serveFiles(fsys fs.FS) http.Handler {
 	type asset struct {
@@ -203,7 +225,11 @@ func serveFiles(fsys fs.FS) http.Handler {
 		a := cached.(*asset)
 		w.Header().Set("Content-Type", a.mime)
 		w.Header().Set("ETag", a.etag)
-		w.Header().Set("Cache-Control", "public, max-age=300")
+		if r.URL.Query().Get("v") != "" {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		} else {
+			w.Header().Set("Cache-Control", "public, max-age=300")
+		}
 		if r.Method == http.MethodGet && r.Header.Get("Range") == "" && r.Header.Get("If-Match") == "" && r.Header.Get("If-None-Match") == "" {
 			w.Header().Set("Content-Length", a.length)
 			_, _ = w.Write(a.data)
@@ -214,21 +240,16 @@ func serveFiles(fsys fs.FS) http.Handler {
 }
 
 func (s *Server) loginPage(w http.ResponseWriter, r *http.Request) {
-	data, _ := fs.ReadFile(webassets.Files, "login.html")
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write(data)
+	w.Header().Set("Content-Security-Policy", loginContentSecurityPolicy)
+	serveEmbeddedHTML(w, "login.html", http.StatusOK)
 }
 
 func (s *Server) dashboardPage(w http.ResponseWriter, r *http.Request) {
-	data, _ := fs.ReadFile(webassets.Files, "index.html")
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write(data)
+	serveEmbeddedHTML(w, "index.html", http.StatusOK)
 }
 
 func (s *Server) trackingTestPage(w http.ResponseWriter, r *http.Request) {
-	data, _ := fs.ReadFile(webassets.Files, "tracker-test.html")
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = w.Write(data)
+	serveEmbeddedHTML(w, "tracker-test.html", http.StatusOK)
 }
 
 func (s *Server) notFoundPage(w http.ResponseWriter, r *http.Request) {
@@ -236,9 +257,25 @@ func (s *Server) notFoundPage(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusNotFound, "not_found", "请求的资源不存在")
 		return
 	}
-	data, _ := fs.ReadFile(webassets.Files, "404.html")
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		loginPath, err := s.adminLoginPathForRequest(r)
+		if err == nil && loginPath != "/login" && r.URL.Path == loginPath {
+			s.loginPage(w, r)
+			return
+		}
+	}
+	serveEmbeddedHTML(w, "404.html", http.StatusNotFound)
+}
+
+func serveEmbeddedHTML(w http.ResponseWriter, name string, status int) {
+	data, err := fs.ReadFile(webassets.Files, name)
+	if err != nil {
+		http.Error(w, "页面资源不可用", http.StatusInternalServerError)
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.WriteHeader(http.StatusNotFound)
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
 	_, _ = w.Write(data)
 }
 
@@ -258,12 +295,26 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, "invalid_request", "请求格式无效")
 		return
 	}
-	u, hash, err := s.Store.FindUser(r.Context(), body.Username)
+	username := strings.TrimSpace(body.Username)
+	password := []byte(body.Password)
+	passwordValid := len(password) <= 72
+	if !passwordValid {
+		password = []byte("invalid")
+	}
+	if username == "" || len(username) > 64 {
+		jsonError(w, http.StatusUnauthorized, "invalid_credentials", "用户名或密码不正确")
+		return
+	}
+	u, hash, err := s.Store.FindUser(r.Context(), username)
 	if err != nil && !mariadb.IsNotFound(err) {
 		jsonError(w, http.StatusServiceUnavailable, "authentication_unavailable", "认证服务暂时不可用")
 		return
 	}
-	if err != nil || len(body.Password) > 72 || bcrypt.CompareHashAndPassword(hash, []byte(body.Password)) != nil {
+	if err != nil {
+		hash = dummyPasswordHash
+	}
+	passwordOK := bcrypt.CompareHashAndPassword(hash, password) == nil
+	if err != nil || !passwordValid || !passwordOK {
 		jsonError(w, http.StatusUnauthorized, "invalid_credentials", "用户名或密码不正确")
 		return
 	}
@@ -276,8 +327,13 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, "session_error", "无法创建会话")
 		return
 	}
+	csrf, err := s.issueCSRF(w, r)
+	if err != nil {
+		_ = s.Store.DeleteAuthSession(r.Context(), key)
+		jsonError(w, http.StatusInternalServerError, "csrf_error", "无法创建请求校验令牌")
+		return
+	}
 	http.SetCookie(w, &http.Cookie{Name: "gostat_session", Value: key, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: 7 * 24 * 3600, Secure: s.SecureCookies || r.TLS != nil})
-	csrf := s.issueCSRF(w, r)
 	writeJSON(w, http.StatusOK, map[string]any{"user": u, "csrf_token": csrf})
 }
 
@@ -303,7 +359,7 @@ func (s *Server) requireUser(next http.Handler) http.Handler {
 			if strings.HasPrefix(r.URL.Path, "/api/") {
 				jsonError(w, http.StatusUnauthorized, "unauthorized", "请先登录")
 			} else {
-				http.Redirect(w, r, "/login", http.StatusFound)
+				s.notFoundPage(w, r)
 			}
 			return
 		}
@@ -316,7 +372,7 @@ func (s *Server) requireUser(next http.Handler) http.Handler {
 			if strings.HasPrefix(r.URL.Path, "/api/") {
 				jsonError(w, http.StatusUnauthorized, "unauthorized", "登录已过期")
 			} else {
-				http.Redirect(w, r, "/login", http.StatusFound)
+				s.notFoundPage(w, r)
 			}
 			return
 		}
@@ -357,21 +413,32 @@ func (s *Server) publicBaseURL(r *http.Request) string {
 func (s *Server) globalSettings(w http.ResponseWriter, r *http.Request) {
 	settings, version, err := s.Store.GlobalSettingsWithVersion(r.Context())
 	if err != nil {
-		jsonError(w, http.StatusInternalServerError, "settings_error", "读取全局设置失败")
+		jsonError(w, http.StatusInternalServerError, "settings_error", "读取设置失败，请稍后重试")
 		return
 	}
+	loginSuffix, err := s.Store.AdminLoginSuffix(r.Context())
+	if err != nil {
+		jsonError(w, http.StatusInternalServerError, "settings_error", "读取登录入口设置失败，请稍后重试")
+		return
+	}
+	loginPath := domain.AdminLoginPath(loginSuffix)
+	limits := s.runtimeLimitSnapshot()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"retention":      settings,
 		"config_version": version,
+		"admin_login": map[string]any{
+			"suffix": loginSuffix, "login_path": loginPath,
+			"login_url": strings.TrimRight(s.publicBaseURL(r), "/") + loginPath,
+		},
 		"runtime": map[string]any{
 			"base_url":                     s.BaseURL,
 			"workers":                      s.Workers,
 			"trust_proxy_headers":          s.TrustProxyHeaders && len(s.TrustedProxyCIDRs) > 0,
-			"collect_rate_per_minute":      s.CollectRatePerMinute,
-			"collect_peer_rate_per_minute": s.CollectPeerRatePerMinute,
-			"login_rate_per_minute":        s.LoginRatePerMinute,
-			"query_rate_per_minute":        s.QueryRatePerMinute,
-			"export_rate_per_minute":       s.ExportRatePerMinute,
+			"collect_rate_per_minute":      limits.CollectRatePerMinute,
+			"collect_peer_rate_per_minute": limits.CollectPeerRatePerMinute,
+			"login_rate_per_minute":        limits.LoginRatePerMinute,
+			"query_rate_per_minute":        limits.QueryRatePerMinute,
+			"export_rate_per_minute":       limits.ExportRatePerMinute,
 			"metrics_enabled":              s.MetricsToken != "",
 			"secure_cookies":               s.SecureCookies,
 			"geo_ready":                    s.geoStatusReady(),
@@ -395,7 +462,7 @@ func (s *Server) updateGlobalSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.RawEventRetentionDays == nil || body.DetailRetentionDays == nil || body.AggregateRetentionDays == nil ||
 		body.IPFactRetentionDays == nil || body.VisitorRetentionDays == nil {
-		jsonError(w, http.StatusBadRequest, "invalid_retention", "必须提供全部五项数据保存周期")
+		jsonError(w, http.StatusBadRequest, "invalid_retention", "请提交完整的数据保存周期设置")
 		return
 	}
 	settings := domain.GlobalSettings{
@@ -411,7 +478,7 @@ func (s *Server) updateGlobalSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	job, err := s.Store.ScheduleGlobalSettings(r.Context(), settings)
 	if err != nil {
-		jsonError(w, http.StatusInternalServerError, "settings_error", "更新全局设置失败")
+		jsonError(w, http.StatusInternalServerError, "settings_error", "更新数据保存周期失败，请稍后重试")
 		return
 	}
 	settings.UpdatedAt = job.ScheduledAt
@@ -422,16 +489,16 @@ func (s *Server) updateGlobalSettings(w http.ResponseWriter, r *http.Request) {
 func (s *Server) retentionJob(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(chi.URLParam(r, "jobID"), 10, 64)
 	if err != nil || id <= 0 {
-		jsonError(w, http.StatusBadRequest, "invalid_job", "任务编号无效")
+		jsonError(w, http.StatusBadRequest, "invalid_job", "清理任务编号无效")
 		return
 	}
 	job, err := s.Store.RetentionJob(r.Context(), id)
 	if mariadb.IsNotFound(err) {
-		jsonError(w, http.StatusNotFound, "job_not_found", "清理任务不存在")
+		jsonError(w, http.StatusNotFound, "job_not_found", "清理任务不存在或已被删除")
 		return
 	}
 	if err != nil {
-		jsonError(w, http.StatusInternalServerError, "job_error", "读取清理任务失败")
+		jsonError(w, http.StatusInternalServerError, "job_error", "读取清理进度失败，请稍后重试")
 		return
 	}
 	writeJSON(w, http.StatusOK, job)
@@ -439,22 +506,22 @@ func (s *Server) retentionJob(w http.ResponseWriter, r *http.Request) {
 
 func validateGlobalSettings(settings domain.GlobalSettings) error {
 	if settings.RawEventRetentionDays < 1 || settings.RawEventRetentionDays > 3650 {
-		return fmt.Errorf("原始事件保存周期必须在 1 至 3650 天之间")
+		return fmt.Errorf("原始访问事件的保存周期需为 1 至 3650 天")
 	}
 	if settings.DetailRetentionDays < settings.RawEventRetentionDays || settings.DetailRetentionDays > 3650 {
-		return fmt.Errorf("会话明细不能短于原始事件周期，且不能超过 3650 天")
+		return fmt.Errorf("访问会话明细不能短于原始访问事件，且不能超过 3650 天")
 	}
 	if settings.IPFactRetentionDays < 1 || settings.IPFactRetentionDays > 3650 {
-		return fmt.Errorf("IP 指纹保存周期必须在 1 至 3650 天之间")
+		return fmt.Errorf("IP 去重记录的保存周期需为 1 至 3650 天")
 	}
 	if settings.AggregateRetentionDays < 0 || settings.AggregateRetentionDays > 3650 {
-		return fmt.Errorf("聚合数据保存周期必须在 0 至 3650 天之间")
+		return fmt.Errorf("统计汇总数据的保存周期需为 0 至 3650 天")
 	}
 	if settings.AggregateRetentionDays > 0 && settings.AggregateRetentionDays < settings.DetailRetentionDays {
-		return fmt.Errorf("有限的聚合数据保存周期不能短于会话明细周期")
+		return fmt.Errorf("有限的统计汇总周期不能短于访问会话明细")
 	}
 	if settings.VisitorRetentionDays < 0 || settings.VisitorRetentionDays > 3650 {
-		return fmt.Errorf("访客首次事实保存周期必须在 0 至 3650 天之间")
+		return fmt.Errorf("访客首次访问的保存周期需为 0 至 3650 天")
 	}
 	return nil
 }
@@ -474,15 +541,13 @@ func (s *Server) createSite(w http.ResponseWriter, r *http.Request) {
 		Domain   string `json:"domain"`
 		Timezone string `json:"timezone"`
 	}
-	if err := decodeJSON(r, &body); err != nil || strings.TrimSpace(body.Name) == "" || strings.TrimSpace(body.Domain) == "" {
-		jsonError(w, http.StatusBadRequest, "invalid_site", "站点名称和域名不能为空")
+	if err := decodeJSON(r, &body); err != nil {
+		jsonError(w, http.StatusBadRequest, "invalid_site", "站点配置格式无效")
 		return
 	}
-	if body.Timezone == "" {
-		body.Timezone = "Asia/Shanghai"
-	}
-	if _, err := time.LoadLocation(body.Timezone); err != nil {
-		jsonError(w, http.StatusBadRequest, "invalid_timezone", "时区无效")
+	name, domainName, timezone, err := normalizeSiteFields(body.Name, body.Domain, body.Timezone)
+	if err != nil {
+		jsonError(w, http.StatusBadRequest, "invalid_site", err.Error())
 		return
 	}
 	var key string
@@ -506,12 +571,33 @@ func (s *Server) createSite(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, "key_error", "无法生成唯一站点密钥")
 		return
 	}
-	site, err := s.Store.CreateSite(r.Context(), u.ID, strings.TrimSpace(body.Name), strings.ToLower(strings.TrimSpace(body.Domain)), body.Timezone, key)
+	site, err := s.Store.CreateSite(r.Context(), u.ID, name, domainName, timezone, key)
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "create_site_error", "创建站点失败")
 		return
 	}
 	writeJSON(w, http.StatusCreated, site)
+}
+
+func normalizeSiteFields(name, domainName, timezone string) (string, string, string, error) {
+	name = strings.TrimSpace(name)
+	domainName = strings.ToLower(strings.TrimSpace(domainName))
+	timezone = strings.TrimSpace(timezone)
+	if timezone == "" {
+		timezone = "Asia/Shanghai"
+	}
+	if name == "" || utf8.RuneCountInString(name) > 120 || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+		return "", "", "", errors.New("站点名称须为 1 至 120 个非控制字符")
+	}
+	if domainName == "" || utf8.RuneCountInString(domainName) > 255 ||
+		strings.IndexFunc(domainName, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 ||
+		strings.ContainsAny(domainName, " /\\?#@,") || strings.Contains(domainName, "://") {
+		return "", "", "", errors.New("请输入不含协议、路径和查询参数的网站域名")
+	}
+	if _, err := time.LoadLocation(timezone); err != nil {
+		return "", "", "", errors.New("时区无效")
+	}
+	return name, domainName, timezone, nil
 }
 
 func randomSiteKey() (string, error) {
@@ -531,7 +617,11 @@ func (s *Server) siteFromQuery(w http.ResponseWriter, r *http.Request) (domain.S
 	}
 	site, err := s.Store.SiteForUser(r.Context(), u.ID, siteID)
 	if err != nil {
-		jsonError(w, http.StatusForbidden, "forbidden", "无权访问该站点")
+		if errors.Is(err, sql.ErrNoRows) {
+			jsonError(w, http.StatusForbidden, "forbidden", "无权访问该站点")
+		} else {
+			jsonError(w, http.StatusServiceUnavailable, "site_lookup_unavailable", "站点信息暂时不可用")
+		}
 		return domain.Site{}, err
 	}
 	return site, nil
@@ -544,19 +634,19 @@ func (s *Server) export(w http.ResponseWriter, r *http.Request) {
 	}
 	filter, _, err := s.v2Filter(r, site)
 	if err != nil {
-		reportError(w, err)
+		reportError(w, r, "export", err)
 		return
 	}
 	rng, err := exportRange(filter)
 	if err != nil {
-		reportError(w, err)
+		reportError(w, r, "export", err)
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	metrics, err := s.Analytics.ReportSummary(ctx, filter)
 	if err != nil {
-		reportError(w, err)
+		reportError(w, r, "export", err)
 		return
 	}
 	if metrics.Coverage == nil {
@@ -609,16 +699,7 @@ func csvSiteName(name string) string {
 }
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
-	status := map[string]any{"status": "ok", "time": time.Now().UTC()}
-	if err := s.Store.DB().PingContext(r.Context()); err != nil {
-		status["status"] = "degraded"
-		status["database"] = "unavailable"
-	}
-	if err := s.Queue.Client().Ping(r.Context()).Err(); err != nil {
-		status["status"] = "degraded"
-		status["redis"] = "unavailable"
-	}
-	writeJSON(w, http.StatusOK, status)
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "time": time.Now().UTC()})
 }
 
 func (s *Server) collect(w http.ResponseWriter, r *http.Request) {
@@ -638,7 +719,10 @@ func (s *Server) collectEvent(w http.ResponseWriter, r *http.Request, lookup fun
 	identity := s.rateIdentity(r)
 	clientKey := identity.Addr.String()
 	// 即使调用方轮换站点密钥，外层限制仍会约束 SQL 工作量。
-	if !s.collectPeerLimiter.Allow(clientKey, s.CollectPeerRatePerMinute) {
+	limits := s.runtimeLimitSnapshot()
+	peerAllowed := s.collectPeerLimiter.Allow(clientKey, limits.CollectPeerRatePerMinute)
+	s.recordRuntimeUsage("collect_peer", clientKey, peerAllowed)
+	if !peerAllowed {
 		collectRateLimited(w)
 		return
 	}
@@ -681,12 +765,20 @@ func (s *Server) collectEvent(w http.ResponseWriter, r *http.Request, lookup fun
 		}
 		return
 	}
+	if site.ClearingAt != nil {
+		w.Header().Set("Retry-After", "5")
+		jsonError(w, http.StatusServiceUnavailable, "site_data_clearing", "站点统计数据正在清空，请稍后重试")
+		return
+	}
 	// 只有已注册站点才能占用站点级限流器的槽位。
-	if !s.limiter.Allow(key+":"+clientKey, s.collectSiteLimit(identity)) {
+	siteKey := key + ":" + clientKey
+	siteAllowed := s.limiter.Allow(siteKey, s.collectSiteLimit(identity))
+	s.recordRuntimeUsage("collect", siteKey, siteAllowed)
+	if !siteAllowed {
 		collectRateLimited(w)
 		return
 	}
-	// 即使请求经过未列入清单的代理，归因方式仍遵循采集协议。
+	// IP 统计直接读取代理/CDN 转发头；入口 Nginx 必须清洗客户端自带的同名头。
 	client := ingest.ResolveClientIP(r)
 	ev.IP = client.Addr.String()
 	ev.IPSource = client.Source
@@ -695,6 +787,11 @@ func (s *Server) collectEvent(w http.ResponseWriter, r *http.Request, lookup fun
 	ev, err = s.Processor.Normalize(ev, site)
 	if err != nil {
 		jsonError(w, http.StatusBadRequest, "invalid_event", err.Error())
+		return
+	}
+	// 机器人离开事件不参与真实流量或蜘蛛页面统计，直接确认以避免制造孤立死信。
+	if ev.IsRobot && ev.EventName == "page_leave" {
+		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	if s.Geo != nil {
@@ -717,7 +814,10 @@ func collectRateLimited(w http.ResponseWriter) {
 func (s *Server) recoverer(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
-			if recover() != nil {
+			if value := recover(); value != nil {
+				slog.ErrorContext(r.Context(), "http handler panic",
+					"request_id", requestIDFrom(r), "method", r.Method, "path", r.URL.Path,
+					"panic_type", fmt.Sprintf("%T", value), "stack", string(debug.Stack()))
 				jsonError(w, http.StatusInternalServerError, "internal_error", "服务器内部错误")
 			}
 		}()
@@ -727,22 +827,31 @@ func (s *Server) recoverer(next http.Handler) http.Handler {
 
 func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/admin/") || strings.HasPrefix(r.URL.Path, "/api/auth/") {
+		isAPI := strings.HasPrefix(r.URL.Path, "/api/")
+		isAsset := strings.HasPrefix(r.URL.Path, "/assets/")
+		if isAPI {
 			w.Header().Set("Cache-Control", "no-store")
 			r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
+		} else if r.URL.Path == "/metrics" {
+			w.Header().Set("Cache-Control", "no-store")
 		}
 		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.Header().Set("X-Frame-Options", "DENY")
-		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
-		if strings.HasPrefix(r.URL.Path, "/assets/") {
-			w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; connect-src *")
-		} else if r.URL.Path == "/tracker-test" {
-			w.Header().Set("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src *; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
-		} else {
-			w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
-		}
 		if s.SecureCookies {
 			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+		}
+		if isAPI || r.URL.Path == "/metrics" || isAsset {
+			next.ServeHTTP(w, r)
+			return
+		}
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		if r.URL.Path == "/tracker-test" {
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+		} else if strings.HasPrefix(r.URL.Path, "/login") {
+			w.Header().Set("Content-Security-Policy", loginContentSecurityPolicy)
+		} else {
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
 		}
 		next.ServeHTTP(w, r)
 	})
@@ -773,5 +882,5 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 }
 
 func jsonError(w http.ResponseWriter, status int, code, message string) {
-	writeJSON(w, status, map[string]string{"error": code, "message": message, "request_id": ""})
+	writeJSON(w, status, map[string]string{"error": code, "message": message, "request_id": w.Header().Get("X-Request-ID")})
 }

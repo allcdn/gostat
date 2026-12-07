@@ -15,6 +15,8 @@ import (
 	"github.com/go-sql-driver/mysql"
 )
 
+var ErrStaleSiteEpoch = errors.New("stale site analytics epoch")
+
 // ApplyPageView 保存页面浏览、更新所属会话并更新每日维度。
 // 重复事件 ID 会被安全忽略，因此 Redis 的至少一次投递不会造成重复统计。
 func (s *Store) ApplyPageView(ctx context.Context, e IngestEvent) error {
@@ -23,6 +25,9 @@ func (s *Store) ApplyPageView(ctx context.Context, e IngestEvent) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err := checkSiteEpoch(ctx, tx, e.SiteID, e.AnalyticsEpoch); err != nil {
+		return err
+	}
 
 	sessionID, createdSession, err := findOrCreateSession(ctx, tx, e)
 	if err != nil {
@@ -84,10 +89,10 @@ func findOrCreateSession(ctx context.Context, tx *sql.Tx, e IngestEvent) (int64,
 	var id int64
 	var created bool
 	err := tx.QueryRowContext(ctx, `INSERT INTO sessions
-		(site_id,session_key,visitor_key,started_at,last_seen_at,entry_path,is_robot,ip_hash,ip_version,source_type,source_domain,device,os,browser,country,region,city,isp,host,entry_source_type,entry_source_domain,entry_search_keyword,entry_referrer)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-		ON DUPLICATE KEY UPDATE id=id RETURNING id,page_views=0`,
-		e.SiteID, e.SessionKey, e.VisitorKey, e.Time, e.Time, e.Path, e.IsRobot, e.IPHash, e.IPVersion, e.SourceType, e.SourceDomain, e.Device, e.OS, e.Browser, e.Country, e.Region, e.City, e.ISP, e.Host, e.SourceType, e.SourceDomain, e.SearchKeyword, e.Referrer).Scan(&id, &created)
+		(site_id,session_key,visitor_key,started_at,last_seen_at,entry_path,is_robot,ip_hash,ip_version,source_type,source_domain,device,os,browser,user_agent,country,region,city,isp,host,entry_source_type,entry_source_domain,entry_search_keyword,entry_referrer)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+		ON DUPLICATE KEY UPDATE id=id,user_agent=IF(VALUES(user_agent)<>'',VALUES(user_agent),user_agent) RETURNING id,page_views=0`,
+		e.SiteID, e.SessionKey, e.VisitorKey, e.Time, e.Time, e.Path, e.IsRobot, e.IPHash, e.IPVersion, e.SourceType, e.SourceDomain, e.Device, e.OS, e.Browser, e.UserAgent, e.Country, e.Region, e.City, e.ISP, e.Host, e.SourceType, e.SourceDomain, e.SearchKeyword, e.Referrer).Scan(&id, &created)
 	return id, created, err
 }
 
@@ -118,10 +123,14 @@ func eventLocation(ctx context.Context, tx *sql.Tx, siteID int64, timezone strin
 func recordFirstVisit(ctx context.Context, tx *sql.Tx, e IngestEvent, day string) (bool, error) {
 	var firstBucket time.Time
 	err := tx.QueryRowContext(ctx, `INSERT INTO visitor_first_seen
-		(site_id,visitor_key,first_valid_at,first_bucket,version) VALUES(?,?,?,?,1)
+		(site_id,visitor_key,first_valid_at,first_bucket,first_source_type,first_source_domain,first_referrer,version)
+		VALUES(?,?,?,?,?,?,?,1)
 		ON DUPLICATE KEY UPDATE first_bucket=IF(VALUES(first_valid_at)<first_valid_at,VALUES(first_bucket),first_bucket),
+		first_source_type=IF(VALUES(first_valid_at)<first_valid_at,VALUES(first_source_type),first_source_type),
+		first_source_domain=IF(VALUES(first_valid_at)<first_valid_at,VALUES(first_source_domain),first_source_domain),
+		first_referrer=IF(VALUES(first_valid_at)<first_valid_at,VALUES(first_referrer),first_referrer),
 		first_valid_at=LEAST(first_valid_at,VALUES(first_valid_at)) RETURNING first_bucket`,
-		e.SiteID, e.VisitorKey, e.Time, day).Scan(&firstBucket)
+		e.SiteID, e.VisitorKey, e.Time, day, e.SourceType, e.SourceDomain, e.Referrer).Scan(&firstBucket)
 	return day == firstBucket.Format(time.DateOnly), err
 }
 
@@ -154,6 +163,7 @@ func updateDaily(ctx context.Context, tx *sql.Tx, e IngestEvent, day string, pag
 		"host":           e.Host,
 		"source_type":    e.SourceType,
 		"source_path":    e.SourcePath,
+		"search_engine":  e.SearchEngine,
 		"device":         e.Device,
 		"os":             e.OS,
 		"browser":        e.Browser,
@@ -361,12 +371,15 @@ func regionLabel(country, region string) string {
 	return country + " / " + region
 }
 
-func (s *Store) ApplySessionPageLeave(ctx context.Context, siteID int64, sessionKey, pageViewID, eventID string, durationMS int64, scroll int, received time.Time) error {
+func (s *Store) ApplySessionPageLeave(ctx context.Context, siteID int64, analyticsEpoch uint64, sessionKey, pageViewID, eventID string, durationMS int64, scroll int, received time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	if err := checkSiteEpoch(ctx, tx, siteID, analyticsEpoch); err != nil {
+		return err
+	}
 	var sessionID, depth int64
 	var owner, timezone string
 	var started time.Time
@@ -424,42 +437,18 @@ func (s *Store) ApplySessionPageLeave(ctx context.Context, siteID int64, session
 	return tx.Commit()
 }
 
-func (s *Store) ApplyCustomEvent(ctx context.Context, e IngestEvent) error {
-	tx, err := s.db.BeginTx(ctx, nil)
+func checkSiteEpoch(ctx context.Context, tx *sql.Tx, siteID int64, expected uint64) error {
+	var current uint64
+	var clearingAt sql.NullTime
+	err := tx.QueryRowContext(ctx, `SELECT analytics_epoch,clearing_at FROM sites WHERE id=? LOCK IN SHARE MODE`, siteID).Scan(&current, &clearingAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrStaleSiteEpoch
+	}
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
-	props := e.EventProperties
-	if props == "" {
-		props = "{}"
+	if current != expected || clearingAt.Valid {
+		return ErrStaleSiteEpoch
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO event_facts
-		(site_id,event_id,event_key,event_name,event_time,visitor_key,session_key,page_path,properties_json,created_at)
-		VALUES(?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP(3))`,
-		e.SiteID, e.EventID, e.EventKey, e.EventName, e.Time, e.VisitorKey, e.SessionKey, e.Path, props)
-	if err != nil {
-		if duplicateKey(err) {
-			return nil // 原始事件及其转换结果已在同一事务中提交。
-		}
-		return err
-	}
-	if e.ConversionKey != "" {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO conversion_facts
-			(site_id,conversion_key,visitor_key,session_key,completed_at,step_count,created_at)
-			VALUES(?,?,?,?,?,?,UTC_TIMESTAMP(3))`,
-			e.SiteID, e.ConversionKey, e.VisitorKey, e.SessionKey, e.Time, e.ConversionStep); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
-}
-
-func (s *Store) ApplyClick(ctx context.Context, e IngestEvent) error {
-	_, err := s.db.ExecContext(ctx, `INSERT INTO click_facts
-		(site_id,event_id,page_path,x_percent,y_percent,viewport_width,viewport_height,target_selector,clicked_at)
-		VALUES(?,?,?,?,?,?,?,?,?)
-		ON DUPLICATE KEY UPDATE event_id=VALUES(event_id)`,
-		e.SiteID, e.EventID, e.Path, e.ClickXPercent, e.ClickYPercent, e.ViewportWidth, e.ViewportHeight, e.TargetSelector, e.Time)
-	return err
+	return nil
 }

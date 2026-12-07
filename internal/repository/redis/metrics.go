@@ -2,9 +2,39 @@ package redisrepo
 
 import (
 	"context"
+	"time"
 
 	"github.com/redis/go-redis/v9"
 )
+
+type StreamStatus struct {
+	Length    int64
+	Pending   int64
+	Dead      int64
+	OldestAge time.Duration
+}
+
+func (q *Queue) Status(ctx context.Context) (StreamStatus, error) {
+	pipe := q.client.Pipeline()
+	length := pipe.XLen(ctx, q.stream)
+	pending := pipe.XPending(ctx, q.stream, GroupName)
+	dead := pipe.XLen(ctx, q.dead)
+	oldest := q.PipeOldestAgeMillis(ctx, pipe)
+	if _, err := pipe.Exec(ctx); err != nil {
+		return StreamStatus{}, err
+	}
+	if pending.Val() == nil {
+		return StreamStatus{}, redis.Nil
+	}
+	ageMillis, err := oldest.Int64()
+	if err != nil {
+		return StreamStatus{}, err
+	}
+	return StreamStatus{
+		Length: length.Val(), Pending: pending.Val().Count, Dead: dead.Val(),
+		OldestAge: time.Duration(ageMillis) * time.Millisecond,
+	}, nil
+}
 
 // PipeOldestAgeMillis 使用 Redis 时钟计算时间区间的起止。
 // 即使最早的队列记录包含 IP 地址，离开 Redis 的也只有数值。

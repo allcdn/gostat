@@ -48,7 +48,7 @@ func TestIPPrivacyAtReadTime(t *testing.T) {
 		}
 		if i == 0 {
 			// 延迟到达的离开事件会使此会话在今天保持活跃，但不会刷新页面对应的 IP。
-			if err := store.ApplySessionPageLeave(ctx, 1, key, key, "late-leave", 1000, 10, now.Add(-time.Second).UTC()); err != nil {
+			if err := store.ApplySessionPageLeave(ctx, 1, 0, key, key, "late-leave", 1000, 10, now.Add(-time.Second).UTC()); err != nil {
 				t.Fatal(err)
 			}
 		}
