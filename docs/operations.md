@@ -46,7 +46,9 @@ SELECT setting_value FROM app_settings WHERE setting_key='deployment_admin_user_
 
 ## 运行配置
 
-网站列表的今日/昨日数字和精简网站概况自动使用部署已有的 Redis，无需另配开关、导表或修改追踪代码。缓存最多保留 30 秒；命中时 `updated_at` 保留原统计时间。在浏览器网络面板查看这两个接口的 `X-Gostat-Cache`：`hit` 是复用快照，`miss` 是本次回源，`bypass` 是直接查询。Redis 缓存读取超时会转查 MariaDB；这不改变采集队列和就绪探针依赖 Redis 的行为。
+网站列表、精简网站概况，以及趋势、来源、受访、访客分布和蜘蛛等聚合报表自动使用部署已有的 Redis，无需另配开关或修改追踪代码。实时访客、访问明细、最近搜索、完整 IP 明细、导出和设置不复用报表快照；IP、关键词、入口路径或游标筛选也直接回源。完整 IP、会话和 User-Agent 不进入此缓存。
+
+快照最长 30 秒，命中不延期，`updated_at` 始终为原统计截止时间。浏览器网络面板里，报表响应的 `X-Gostat-Cache` 为 `hit` 表示命中、`miss` 表示本次回源、`bypass` 表示未使用缓存。若连续命中仍慢，可分别看接口等待时间、响应体下载时间和页面绘制时间。每个已注册的聚合报表每站最多两个查询槽位，加上一个列表和四个精简概况槽位；单条最多 128 KiB，仅在实际请求时写入。Redis 缓存读取超时会转查 MariaDB，不改变采集队列和就绪探针对 Redis 的依赖。
 
 - 程序自动读取当前目录的 `gostat.env`；进程环境变量优先，可用 `GOSTAT_ENV_FILE` 指定其他文件。
 - “设置 → 连接配置”将 MariaDB、Redis 和 QQWry IPDB 保存到 `data/runtime-config.json`，权限为 `0600`，重启后生效。

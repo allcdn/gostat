@@ -6,8 +6,9 @@ const { createContext, runInContext } = require("node:vm");
 
 function frontEnd() {
   const reportNavigation = { innerHTML: "" };
+  const documentEvents = {};
   const document = {
-    addEventListener() {},
+    addEventListener(name, handler) { documentEvents[name] = handler; },
     getElementById(id) { return id === "report-nav" ? reportNavigation : null; },
     querySelector() { return null; },
     querySelectorAll() { return []; },
@@ -29,6 +30,7 @@ function frontEnd() {
   })`);
   evaluate.reportNavigation = reportNavigation;
   evaluate.windowEvents = windowEvents;
+  evaluate.documentEvents = documentEvents;
   return evaluate;
 }
 
@@ -491,11 +493,12 @@ test("settings copy uses clear user-facing terminology", () => {
     state.account = {username: "gostat", name: "管理员"};
     state.sites = [{id: 1}, {id: 2}];
     state.globalSettings = {retention: {}, runtime: {}, admin_login: {suffix: "manage-7f3k", login_path: "/manage-7f3k"}};
-    state.runtimeSettings = {};
     state.runtimeStatus = null;
     state.ipdbUpdate = {interval_hours: 24};
   `);
-  const globalCopy = evaluate("globalSettingsPage()");
+  const globalCopy = evaluate(`globalSettingsPage() + retentionPanel(state.globalSettings.retention) +
+    adminLoginPanel(state.globalSettings.admin_login) + runtimeStatusPanel() + connectionSettingsPanel({}, {}) +
+    ipdbUpdatePanel(state.ipdbUpdate)`);
   assert.match(globalCopy, /全部网站生效/);
   assert.match(globalCopy, /原始访问事件/);
   assert.match(globalCopy, /保存周期设置/);
@@ -620,7 +623,8 @@ test("限额轮询使用服务端用量，保留当前草稿并同步其他字�
 test("an ordinary owner opening general settings gets their account and audit only", async () => {
   const evaluate = frontEnd();
   await evaluate(`
-    const elements = {"settings-link": {dataset: {}}, content: {removeAttribute() {}}, "account-audit": {}};
+    const elements = {"settings-link": {dataset: {}}, content: {removeAttribute() {}}, "account-audit": {},
+      "settings-body-audit": {dataset: {}, isConnected: true}, "settings-notice-audit": {}};
     const originalGet = document.getElementById;
     document.getElementById = id => elements[id] || originalGet(id);
     const requests = [];
@@ -645,19 +649,30 @@ test("an ordinary owner opening general settings gets their account and audit on
   assert.doesNotMatch(evaluate("elements.content.innerHTML"), />个人账号<|>设置分区</);
   assert.match(evaluate.reportNavigation.innerHTML, /data-nav-key="account"/);
   assert.doesNotMatch(evaluate.reportNavigation.innerHTML, /data-nav-key="settings"/);
+  await evaluate('activateSettingsSection("password")');
+  assert.deepEqual(Array.from(evaluate("requests")), ["/api/admin/bootstrap"]);
+  await evaluate('activateSettingsSection("audit")');
   assert.deepEqual(Array.from(evaluate("requests")), ["/api/admin/bootstrap", "/api/admin/audit"]);
+  assert.match(evaluate('elements["account-audit"].innerHTML'), /暂时没有操作记录/);
 });
 
 function retentionSettings() {
   const evaluate = frontEnd();
   evaluate(`
     state.route = "settings";
+    state.initialized = state.deploymentAdmin = true;
     const fields = {raw: "90", detail: "180", aggregate: "365", ip: "30", visitor: "365"};
     const details = {}, message = {}, title = {}, refresh = {dataset: {}, isConnected: true};
     const elements = {content: {}, "retention-job-title": title, "retention-job-details": details,
       "retention-job-message": message, "retention-job-refresh": refresh, "runtime-db-host": {}};
-    for (const [key, value] of Object.entries(fields)) elements["global-retention-" + key] = {value};
+    for (const [key, value] of Object.entries(fields)) elements["global-retention-" + key] = {value, defaultValue: value};
+    for (const key of ["retention", "login", "connections", "runtime", "ipdb", "audit"]) {
+      elements["settings-body-" + key] = {dataset: {}, isConnected: true, innerHTML: ""};
+      elements["settings-notice-" + key] = {};
+    }
     document.getElementById = id => elements[id] || null;
+    document.querySelectorAll = selector => selector === "[data-settings-ready]"
+      ? Object.values(elements).filter(el => el.dataset?.settingsReady) : [];
     const submit = {}, form = {isConnected: true, querySelector: () => submit};
     const save = () => saveGlobalRetention({target: form});
     const click = () => handleWorkspaceClick({target: {closest: selector => selector === "#retention-job-refresh" ? refresh : null}});
@@ -693,14 +708,125 @@ function retentionSettings() {
   return evaluate;
 }
 
+function controlAPI(evaluate, name = "api") {
+  const calls = [];
+  evaluate("fn => " + name + " = fn")((path, options = {}) =>
+    new Promise((resolve, reject) => calls.push({path, options, resolve, reject})));
+  return calls;
+}
+
+test("shared settings config never holds up connections or overwrites the section selected meanwhile", async () => {
+  const evaluate = retentionSettings();
+  const calls = controlAPI(evaluate);
+  const retention = evaluate("renderSettingsView()");
+  const login = evaluate('activateSettingsSection("login")');
+  const connections = evaluate('activateSettingsSection("connections")');
+  assert.deepEqual(calls.map(c => c.path), ["/api/admin/global-settings", "/api/admin/runtime-settings"]);
+  assert.equal(calls[0].options.signal.aborted, false);
+  calls[1].resolve({database: {host: "configured-db"}});
+  await new Promise(setImmediate);
+  assert.match(evaluate('elements["settings-body-connections"].innerHTML'), /configured-db/);
+  assert.equal(evaluate('elements["settings-notice-connections"].hidden'), true);
+  const revisit = evaluate('elements["runtime-db-host"].value = "draft"; activateSettingsSection("login")');
+  calls[0].resolve({retention: evaluate("policy"), admin_login: {suffix: "saved-login"}, config_version: 0,
+    runtime: {runtime_config_path: "/example/config"}});
+  await Promise.all([retention, login, connections, revisit]);
+  assert.equal(evaluate('elements["settings-body-retention"].innerHTML'), "");
+  assert.match(evaluate('elements["settings-body-login"].innerHTML'), /saved-login/);
+  await evaluate('elements["runtime-config-path"] = {}; activateSettingsSection("connections")');
+  assert.equal(evaluate('elements["runtime-config-path"].textContent'), "/example/config");
+  assert.equal(evaluate('elements["runtime-db-host"].value'), "draft");
+  await evaluate('activateSettingsSection("retention")');
+  assert.match(evaluate('elements["settings-body-retention"].innerHTML'), /global-retention-form/);
+  assert.equal(calls.length, 2);
+});
+
+test("a failed connection config note can be retried without reloading the form", async () => {
+  const evaluate = retentionSettings();
+  const calls = controlAPI(evaluate);
+  const load = evaluate('activateSettingsSection("connections")');
+  calls[0].resolve({database: {host: "db"}});
+  await new Promise(setImmediate);
+  calls[1].reject(new Error("读取配置路径失败"));
+  await load;
+  assert.match(evaluate('elements["settings-notice-connections"].innerHTML'), /读取配置路径失败.*重试/);
+  const retry = evaluate('elements["runtime-config-path"] = {}; elements["runtime-db-host"].value = "draft"; refreshSettingsSection(true)');
+  assert.strictEqual(evaluate("refreshSettingsSection(true)"), retry);
+  calls[2].resolve({runtime: {runtime_config_path: "/custom/settings"}});
+  await retry;
+  assert.deepEqual(calls.map(c => c.path), ["/api/admin/runtime-settings", "/api/admin/global-settings", "/api/admin/global-settings"]);
+  assert.equal(evaluate('elements["runtime-db-host"].value'), "draft");
+  assert.equal(evaluate('elements["runtime-config-path"].textContent'), "/custom/settings");
+  assert.equal(evaluate('elements["settings-notice-connections"].hidden'), true);
+});
+
+test("settings polling and retries belong only to the visible pane and discard late replies", async () => {
+  const evaluate = retentionSettings();
+  evaluate(`
+    const timers = new Map();
+    let timerID = 0;
+    window.setInterval = window.setTimeout = (fn, ms) => { timers.set(++timerID, {fn, ms}); return timerID; };
+    window.clearInterval = window.clearTimeout = id => timers.delete(id);
+    const ipStatus = {}, ipButton = {};
+    elements["ipdb-update-panel"] = {isConnected: true, dataset: {},
+      querySelector: selector => selector === "#ipdb-update-status" ? ipStatus : selector === "#ipdb-interval" ? null : ipButton};
+  `);
+  const calls = controlAPI(evaluate);
+  const initial = evaluate("renderSettingsView()");
+  const runtime = evaluate('activateSettingsSection("runtime")');
+  assert.equal(calls[0].options.signal.aborted, true);
+  calls[1].reject(new Error("限额暂不可用"));
+  await runtime;
+  assert.match(evaluate('elements["settings-notice-runtime"].innerHTML'), /限额暂不可用.*重试/);
+  const retry = evaluate("refreshSettingsSection(true)");
+  calls[2].resolve({counts: {sites: 19}});
+  await retry;
+  assert.deepEqual(Array.from(evaluate("[...timers.values()].map(t => t.ms)")), [10000]);
+  const polling = evaluate("[...timers.values()][0].fn(); settingsRead.pending");
+  const ip = evaluate('activateSettingsSection("ipdb")');
+  assert.equal(calls[3].options.signal.aborted, true);
+  assert.equal(evaluate("timers.size"), 0);
+  calls[4].resolve({version: "visible-version", running: true});
+  await ip;
+  assert.deepEqual(Array.from(evaluate("[...timers.values()].map(t => t.ms)")), [1500]);
+  calls[3].resolve({counts: {sites: 999}});
+  calls[0].resolve({retention: {}, config_version: 42});
+  await Promise.all([initial, polling]);
+  assert.equal(evaluate("state.runtimeStatus.counts.sites"), 19);
+  assert.equal(evaluate("state.globalSettings"), null);
+  const oldTick = evaluate("[...timers.values()][0].fn");
+  oldTick();
+  const hidden = evaluate("settingsRead.pending");
+  evaluate("document.hidden = true");
+  evaluate.documentEvents.visibilitychange();
+  assert.equal(calls[5].options.signal.aborted, true);
+  assert.equal(evaluate("timers.size"), 0);
+  oldTick();
+  assert.equal(calls.length, 6);
+  evaluate("document.hidden = false");
+  evaluate.documentEvents.visibilitychange();
+  const resumed = evaluate("settingsRead.pending");
+  calls[6].resolve({version: "new-version", running: false});
+  calls[5].resolve({version: "obsolete", running: true});
+  await Promise.all([resumed, hidden]);
+  assert.match(evaluate("ipStatus.innerHTML"), /new-version/);
+  assert.deepEqual(Array.from(evaluate("[...timers.values()].map(t => t.ms)")), [30000]);
+  evaluate.windowEvents.pagehide();
+  oldTick();
+  assert.equal(evaluate("timers.size"), 0);
+  assert.deepEqual(calls.map(c => c.path.split("/").pop()), [
+    "global-settings", "runtime-status", "runtime-status", "runtime-status", "ipdb-updates", "ipdb-updates", "ipdb-updates",
+  ]);
+});
+
 test("saving retention shows its job, respects unlimited values and confirms shortening", async () => {
   const evaluate = retentionSettings();
-  await evaluate("loadGlobalSettings()");
+  await evaluate("renderSettingsView()");
   assert.match(evaluate("message.textContent"), /当前没有需要执行的清理任务/);
-  assert.equal(evaluate("requests.length"), 4);
+  assert.deepEqual(Array.from(evaluate("requests")), ["GET /api/admin/global-settings"]);
   await evaluate('elements["global-retention-aggregate"].value = "179"; save()');
   assert.match(evaluate("notices.at(-1)"), /有限.*不能短于访问会话明细/);
-  assert.equal(evaluate("requests.length"), 4);
+  assert.equal(evaluate("requests.length"), 1);
   await evaluate('elements["global-retention-aggregate"].value = elements["global-retention-visitor"].value = "0"; save()');
   assert.equal(evaluate("policy.aggregate_retention_days"), 0);
   assert.equal(evaluate("policy.visitor_retention_days"), 0);
@@ -719,7 +845,7 @@ test("saving retention shows its job, respects unlimited values and confirms sho
 test("reopening loads the saved job and manual refresh keeps drafts and distinguishes terminal states", async () => {
   for (const [status, label] of [["complete", "清理完成"], ["failed", "清理失败，请查看错误详情"], ["superseded", "已被新的保留设置替代"]]) {
     const evaluate = retentionSettings();
-    await evaluate('version = 42; readJob = id => ({...scheduled, id, status: "running", deleted_rows: 3}); loadGlobalSettings()');
+    await evaluate('version = 42; readJob = id => ({...scheduled, id, status: "running", deleted_rows: 3}); renderSettingsView()');
     assert.equal(evaluate("requests.at(-1)"), "GET /api/admin/retention-jobs/42");
     assert.match(evaluate("details.innerHTML"), /正在清理/);
     await evaluate(`
@@ -742,13 +868,13 @@ test("reopening loads the saved job and manual refresh keeps drafts and distingu
     assert.equal(evaluate("elements.content.innerHTML === originalPage"), true);
     assert.equal(evaluate('elements["global-retention-detail"].value'), "200");
     assert.equal(evaluate('elements["runtime-db-host"].value'), "draft.test");
-  assert.deepEqual(Array.from(evaluate("requests.slice(4)")), Array(3).fill("GET /api/admin/retention-jobs/42"));
+    assert.deepEqual(Array.from(evaluate("requests.slice(1)")), Array(3).fill("GET /api/admin/retention-jobs/42"));
   }
 });
 
 test("late retention responses cannot overwrite a new save or a detached settings view", async () => {
   const evaluate = retentionSettings();
-  await evaluate("version = 7; loadGlobalSettings()");
+  await evaluate("version = 7; renderSettingsView()");
   await evaluate(`
     let release;
     readJob = () => new Promise(resolve => { release = resolve; });
@@ -776,18 +902,44 @@ test("late retention responses cannot overwrite a new save or a detached setting
 
 test("restoring cached settings picks up another tab's job while preserving the form", async () => {
   const evaluate = retentionSettings();
-  await evaluate("loadGlobalSettings()");
+  await evaluate("renderSettingsView()");
   evaluate('elements["global-retention-detail"].value = "220"');
   evaluate.windowEvents.pagehide();
   await evaluate("version = 12; click()");
-  assert.equal(evaluate("requests.length"), 4);
+  assert.equal(evaluate("requests.length"), 1);
+  assert.equal(evaluate('elements["settings-body-retention"].hidden'), true);
   await evaluate.windowEvents.pageshow({persisted: true});
-  assert.deepEqual(Array.from(evaluate("requests.slice(3)")), [
-    "GET /api/admin/runtime-status", "GET /api/admin/runtime-status",
+  assert.deepEqual(Array.from(evaluate("requests.slice(1)")), [
     "GET /api/admin/global-settings", "GET /api/admin/retention-jobs/12",
   ]);
   assert.match(evaluate("title.textContent"), /#12$/);
+  assert.equal(evaluate('elements["settings-body-retention"].hidden'), false);
   assert.equal(evaluate('elements["global-retention-detail"].value'), "220");
+});
+
+test("a save completed during page restore invalidates the earlier config read without losing new edits", async () => {
+  const evaluate = retentionSettings();
+  await evaluate("renderSettingsView()");
+  const calls = controlAPI(evaluate);
+  const saved = evaluate('elements["global-retention-raw"].value = "91"; save()');
+  evaluate('elements["global-retention-detail"].value = "210"');
+  evaluate.windowEvents.pagehide();
+  const restored = evaluate.windowEvents.pageshow({persisted: true});
+  const policy = JSON.parse(calls[0].options.body);
+  calls[0].resolve({retention: policy, config_version: 5, job_id: 5});
+  await saved;
+  assert.equal(calls[1].options.signal.aborted, true);
+  const fresh = evaluate("settingsRead.pending");
+  calls[1].resolve({retention: {}, config_version: 4});
+  calls[2].resolve({retention: {...policy, raw_event_retention_days: 92}, config_version: 6});
+  await new Promise(setImmediate);
+  assert.deepEqual(calls.map(call => call.path), ["/api/admin/global-settings", "/api/admin/global-settings",
+    "/api/admin/global-settings", "/api/admin/retention-jobs/6"]);
+  calls[3].resolve({status: "complete", deleted_rows: 2});
+  await Promise.all([restored, fresh]);
+  assert.match(evaluate("title.textContent"), /#6$/);
+  assert.equal(evaluate('elements["global-retention-raw"].value'), "92");
+  assert.equal(evaluate('elements["global-retention-detail"].value'), "210");
 });
 
 const trackerScript = readFileSync(resolve(__dirname, "../web/tracker.js"), "utf8");
@@ -1067,7 +1219,128 @@ test("overview requests dashboard rankings and preserves regional tooltip metric
   }})`);
   assert.match(html, /访问指南[^]*?https:\/\/example\.com\/guide[^]*?<td>37<\/td>[^]*?25\.00%/);
   assert.match(html, /杭州[^]*?独立 IP[^]*?3[^]*?访问次数[^]*?14/);
-  assert.equal(new URLSearchParams(evaluate('state.route = "pages"; reportQuery()')).has("view"), false);
+  assert.equal(new URLSearchParams(evaluate('state.route = "pages"; reportQuery()')).get("view"), "table");
+});
+
+test("only table routes request view=table and their full render never reads series", () => {
+  const evaluate = frontEnd();
+  const table = ["source-overview", "engine", "external", "referrer", "referrer-path", "keywords", "source-rise",
+    "pages", "hotspot", "landing", "domains", "browser", "device", "os", "visitor", "region", "isp", "language", "resolution", "ip"];
+  const noSeries = ["visits", "recent-search", "spider", "loyalty", "activity"];
+  const series = ["overview", "trend", "realtime"];
+  assert.deepEqual(Array.from(evaluate('Object.keys(ROUTES).filter(key => ROUTES[key].type === "report")')).sort(),
+    [...table, ...noSeries, ...series].sort());
+  evaluate(`
+    const content = {};
+    document.getElementById = id => id === "content" ? content : null;
+    const data = {pv: 31, uv: 17, ip: 13, visits: 19};
+    let reads = 0;
+    state.payload = {summary: data, rows: [{...data, key: "/sample", label: "报表样本", share: 0.5}],
+      warnings: ["口径提示"], total: 1, get series() {
+        if (!["overview", "trend", "realtime"].includes(state.route)) throw Error("此视图不可读取序列");
+        reads++;
+        return [{...data, start: "2026-11-01T00:00:00Z", end: "2026-11-01T01:00:00Z"}];
+      }};
+  `);
+  for (const route of [...table, ...noSeries, ...series]) {
+    const query = new URLSearchParams(evaluate(`state.route = ${JSON.stringify(route)}; reportQuery()`));
+    assert.equal(query.get("view"), table.includes(route) ? "table" : route === "overview" ? "dashboard" : null, route);
+    evaluate("reads = 0; renderReport(state.payload)");
+    assert.equal(evaluate("reads > 0"), series.includes(route), route);
+    const html = evaluate("content.innerHTML");
+    if (table.includes(route)) {
+      assert.match(html, /<table[^>]*class="data-table/, route);
+      assert.match(html, /口径提示/, route);
+      assert.match(html, /<strong>17<\/strong>/, route);
+    }
+  }
+});
+
+test("report reads coalesce, replace different filters, and discard revoked or clearing snapshots", async () => {
+  const evaluate = frontEnd();
+  evaluate(`
+    state.initialized = true;
+    state.route = "pages";
+    const status = {};
+    const content = {innerHTML: "", contains: () => false, setAttribute() {}, removeAttribute() {},
+      querySelector(selector) {
+        if (selector === ".report-page") return this.innerHTML.includes('class="report-page"');
+        if (selector === ".report-refresh-status") return status;
+        if (selector === ".page-state") return {append() {}};
+        return null;
+      }};
+    document.getElementById = id => id === "content" ? content : id === "state-action" ? {addEventListener() {}}
+      : id === "clear-site-data-dialog" ? {removeAttribute() {}} : null;
+    document.createElement = () => ({addEventListener() {}});
+    syncReportURL = () => {};
+  `);
+  const calls = controlAPI(evaluate);
+  const first = evaluate("loadReport()");
+  assert.strictEqual(evaluate("loadReport()"), first);
+  const filtered = evaluate('state.visitor = "old"; loadReport()');
+  assert.equal(calls[0].options.signal.aborted, true);
+  assert.deepEqual(calls.map(c => new URL(c.path, "https://test.invalid").searchParams.get("visitor")), [null, "old"]);
+  const payload = {summary: {}, rows: [{key: "/visible", label: "当前条件的页面", pv: 27}],
+    updated_at: "2026-11-02T07:08:00Z"};
+  calls[1].resolve(payload);
+  calls[0].resolve({rows: [{key: "/obsolete", label: "迟到响应"}]});
+  await Promise.all([first, filtered]);
+  assert.match(evaluate("content.innerHTML"), /当前条件的页面/);
+  assert.doesNotMatch(evaluate("content.innerHTML"), /迟到响应/);
+  const refresh = evaluate("loadReport()");
+  calls[2].reject(new Error("暂不可用"));
+  await refresh;
+  assert.match(evaluate("status.textContent"), /仍显示上次结果.*07:08.*暂不可用/);
+  assert.match(evaluate("content.innerHTML"), /当前条件的页面/);
+  for (const [status, code, message] of [[403, "forbidden", "权限已撤销"], [409, "site_data_clearing", "站点数据正在清空"]]) {
+    const invalidate = evaluate("loadReport()");
+    calls.at(-1).reject(Object.assign(new Error(message), {status, body: {error: code, message}}));
+    await invalidate;
+    assert.equal(evaluate("state.payload"), null);
+    assert.equal(evaluate("state.payloadKey"), "");
+    assert.match(evaluate("content.innerHTML"), new RegExp(message + ".*重新加载"));
+    assert.doesNotMatch(evaluate("content.innerHTML"), /当前条件的页面/);
+    const retry = evaluate("loadReport()");
+    calls.at(-1).resolve(payload);
+    await retry;
+    assert.match(evaluate("content.innerHTML"), /当前条件的页面/);
+  }
+  evaluate("closeDialog = toast = () => {}; state.clearDataSiteID = 99; completeSiteDataClear()");
+  assert.equal(evaluate("state.reportRequest"), null);
+  const beforeClear = evaluate("loadReport()");
+  const old = calls.at(-1);
+  const afterClear = evaluate("state.clearDataSiteID = state.site.id; completeSiteDataClear(); state.reportRequest.done");
+  assert.equal(old.options.signal.aborted, true);
+  assert.doesNotMatch(evaluate("content.innerHTML"), /当前条件的页面/);
+  calls.at(-1).resolve({rows: []});
+  old.resolve(payload);
+  await Promise.all([beforeClear, afterClear]);
+  assert.doesNotMatch(evaluate("content.innerHTML"), /当前条件的页面/);
+});
+
+test("export is click-only and a late CSV cannot start a download after pagehide", async () => {
+  const evaluate = frontEnd();
+  evaluate(`
+    state.initialized = true;
+    state.route = "export";
+    const content = {}, error = {}, button = {isConnected: true};
+    let downloads = 0;
+    downloadFile = () => downloads++;
+    document.getElementById = id => id === "content" ? content : error;
+  `);
+  const calls = controlAPI(evaluate, "apiResponse");
+  evaluate("renderExportView()");
+  assert.equal(calls.length, 0);
+  const loading = evaluate("downloadReport(button)");
+  await evaluate("downloadReport(button)");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].options.headers.Accept, "text/csv");
+  evaluate.windowEvents.pagehide();
+  assert.equal(calls[0].options.signal.aborted, true);
+  calls[0].resolve({blob: async () => "CSV"});
+  await loading;
+  assert.equal(evaluate("downloads"), 0);
+  assert.equal(evaluate("error.textContent"), "");
 });
 
 test("unavailable filtered modules keep known values and suppress zero totals and baseline changes", () => {

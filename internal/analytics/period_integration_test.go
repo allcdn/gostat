@@ -120,6 +120,103 @@ func TestReportIdentityPeriods(t *testing.T) {
 			t.Errorf("got %+v, want PV/UV/IP/visits %d/%d/%d/%d", s, pv, uv, ip, visits)
 		}
 	}
+	t.Run("table view preserves report payload and visible charts", func(t *testing.T) {
+		for _, kind := range []string{
+			ReportOverview, ReportTrend, ReportRealtime, ReportVisits, ReportSource, ReportEngine, ReportKeyword,
+			ReportRecentSearch, ReportExternal, ReportInternal, ReportSourceRise, ReportDomain, ReportPage, ReportLanding,
+			ReportJourney, ReportPath, ReportRegion, ReportEnvironment, ReportBrowser, ReportDevice, ReportOS, ReportISP,
+			ReportLanguage, ReportResolution, ReportVisitor, ReportActivity, ReportLoyalty, ReportIP, ReportSpider,
+		} {
+			f := filter
+			f.Now, f.Granularity, f.Compare, f.PageSize = next.Add(3*time.Minute), "day", "previous", 1
+			full := run(t, kind, f)
+			f.TableView = true
+			table := run(t, kind, f)
+			switch kind {
+			case ReportOverview, ReportTrend, ReportRealtime:
+				if len(full.Series) == 0 {
+					t.Fatalf("%s fixture is missing its chart", kind)
+				}
+			default:
+				if table.Series == nil || len(table.Series) != 0 || (full.Granularity != "" && len(full.Series) == 0) {
+					t.Fatalf("%s series: full=%d table=%v", kind, len(full.Series), table.Series)
+				}
+				full.Series = []SeriesPoint{}
+			}
+			if !reflect.DeepEqual(table, full) {
+				t.Errorf("%s table view changed report data", kind)
+			}
+		}
+	})
+	t.Run("path predecessor across dates and simultaneous page views", func(t *testing.T) {
+		f := filter
+		f.SiteID, f.End, f.PageSize = site(), f.Start, 2
+		exec(`INSERT INTO page_views(site_id,event_id,page_view_id,session_id,visitor_key,event_time,path,host,source_type,ip_hash,ip_version,is_robot)
+			SELECT ?,seq,seq,IF(seq=6,34,33),'reader',
+				TIMESTAMPADD(MINUTE,CASE seq WHEN 1 THEN -2 WHEN 2 THEN -1 WHEN 6 THEN 1 WHEN 7 THEN 1440 ELSE 0 END,?),
+				CONCAT('/p',seq),'test.invalid','direct','fingerprint',4,seq IN (2,4)
+			FROM seq_1_to_7 ORDER BY seq`, f.SiteID, day.UTC())
+		first := run(t, ReportPath, f)
+		f.Page = 2
+		second := run(t, ReportJourney, f)
+		keys := make([]string, 0, 3)
+		for _, row := range append(first.Rows, second.Rows...) {
+			if row.Visits != 1 {
+				t.Fatalf("unexpected transition count %d", row.Visits)
+			}
+			keys = append(keys, row.Key)
+		}
+		want := []string{transitionKey("https://test.invalid/p1", "https://test.invalid/p3"),
+			transitionKey("https://test.invalid/p3", "https://test.invalid/p5"), transitionKey("", "https://test.invalid/p6")}
+		if !reflect.DeepEqual(keys, want) || len(first.Rows) != 2 || len(second.Rows) != 1 {
+			t.Fatalf("path pages: %q", keys)
+		}
+	})
+	t.Run("spider totals include all types and deduplicate shared paths and IPs", func(t *testing.T) {
+		f := filter
+		f.SiteID, f.End = site(), f.Start
+		empty := run(t, ReportSpider, f)
+		if empty.Spider == nil || *empty.Spider != (SpiderSummary{}) || len(empty.Rows) != 0 {
+			t.Fatalf("unexpected empty spider report: %+v", empty.Spider)
+		}
+		exec(`INSERT INTO page_views(site_id,event_id,page_view_id,session_id,visitor_key,event_time,path,host,source_type,browser,ip_hash,ip_address,ip_version,is_robot)
+			SELECT ?,seq,seq,0,'spider',?,IF(seq=1,'/first','/shared'),'test.invalid','direct',
+				CASE seq WHEN 1 THEN '' WHEN 102 THEN 'bot-002' ELSE CONCAT('bot-',LPAD(seq,3,'0')) END,'ip','192.0.2.2',4,seq<=102
+			FROM seq_1_to_103`, f.SiteID, day.UTC())
+		r := run(t, ReportSpider, f)
+		want := SpiderSummary{CrawlerTypes: 101, CrawlCount: 102, CrawlPages: 2, CrawlerIPs: 1}
+		if r.Spider == nil || *r.Spider != want || len(r.Rows) != 100 || r.Rows[0].Label != "bot-002" ||
+			r.Rows[0].CrawlCount != 2 || r.Rows[0].Share != share(2, 101) || r.Rows[1].Label != "其他蜘蛛/爬虫" {
+			t.Fatalf("unexpected spider totals %+v, rows %d", r.Spider, len(r.Rows))
+		}
+	})
+	t.Run("IP pagination and legacy geography", func(t *testing.T) {
+		f := filter
+		f.SiteID, f.End, f.PageSize = site(), f.Start, 1
+		exec(`INSERT INTO page_views(site_id,event_id,page_view_id,session_id,visitor_key,event_time,path,host,source_type,ip_hash,ip_address,ip_version,country,region,isp,is_robot)
+			SELECT ?,seq,seq,0,IF(seq=2,'other','reader'),?,'/','test.invalid','direct','hash',
+				IF(seq<=2,'192.0.2.1','192.0.2.2'),4,IF(seq=2,'B','A'),'page-region','page-isp',seq=5 FROM seq_1_to_5`, f.SiteID, day.UTC())
+		exec(`INSERT INTO ip_dimensions(site_id,ip_address,country,region,isp,updated_at)
+			VALUES(?,'192.0.2.2','dimension-country','','dimension-isp',?)`, f.SiteID, day.UTC())
+		first := run(t, ReportIP, f)
+		f.Page = 2
+		second := run(t, ReportIP, f)
+		f.Page = 3
+		empty := run(t, ReportIP, f)
+		for _, page := range []Report{first, second, empty} {
+			if page.TotalRows == nil || *page.TotalRows != 2 {
+				t.Fatal("IP page lost total")
+			}
+		}
+		if len(first.Rows) != 1 || len(second.Rows) != 1 || len(empty.Rows) != 0 {
+			t.Fatal("incorrect IP pagination")
+		}
+		a, b := first.Rows[0], second.Rows[0]
+		if a.Key != "192.0.2.1" || a.UV != 2 || a.PV != 2 || a.Country != "B" || a.Province != "page-region" ||
+			b.Key != "192.0.2.2" || b.UV != 1 || b.PV != 2 || b.Country != "dimension-country" || b.Province != "" || b.ISP != "dimension-isp" {
+			t.Fatalf("incorrect IP geography or grouped metrics: %+v %+v", a, b)
+		}
+	})
 	t.Run("period and series", func(t *testing.T) {
 		for _, grain := range []string{"week", "month"} {
 			f := filter
@@ -180,6 +277,77 @@ func TestReportIdentityPeriods(t *testing.T) {
 		check(t, live.Summary, 2, 1, 1, 2)
 		if len(live.Series) != 1 || live.Series[0].PV != 2 || live.Series[0].Visits != 2 {
 			t.Fatal(live.Series)
+		}
+	})
+	t.Run("realtime fractional bounds agree for hits, sessions and IP", func(t *testing.T) {
+		f := filter
+		f.SiteID, f.Window = site(), 5
+		end := day.Add(12*time.Hour + 123*time.Millisecond)
+		start := end.Add(-5 * time.Minute)
+		for i, at := range []time.Time{start, end, end.Add(time.Millisecond)} {
+			key := fmt.Sprintf("edge-%d", i)
+			hit(f.SiteID, at, key, key, "mobile", "direct", key, false)
+		}
+		for _, delta := range []time.Duration{0, time.Nanosecond, time.Microsecond} {
+			f.Now = end.Add(delta)
+			want := start
+			if delta > 0 {
+				want = end
+			}
+			for _, ip := range []string{"", "192.0.2.1"} {
+				f.IP = ip
+				r := run(t, ReportRealtime, f)
+				check(t, r.Summary, 1, 1, 1, 1)
+				if r.TotalRows == nil || *r.TotalRows != 1 || len(r.Rows) != 1 ||
+					r.Rows[0].StartedAt != want.Format(time.RFC3339) || r.Rows[0].IPDisplay != "192.0.2.1" {
+					t.Fatalf("delta=%s filtered=%t: wrong boundary session or address", delta, f.IP != "")
+				}
+				if !r.UpdatedAt.Equal(f.Now) || !r.Coverage.Start.Equal(start.Add(delta)) || !r.Coverage.End.Equal(f.Now) {
+					t.Fatal("SQL rounding changed the reported window")
+				}
+				var seriesPV int64
+				for _, p := range r.Series {
+					seriesPV += p.PV
+					if p.PV != 0 && !p.Start.Equal(want.Truncate(time.Minute)) {
+						t.Fatalf("delta=%s: PV assigned to the wrong boundary minute", delta)
+					}
+				}
+				if seriesPV != 1 {
+					t.Fatalf("delta=%s: missing or duplicate PV in series", delta)
+				}
+			}
+		}
+	})
+	t.Run("overview and site list respect sub-microsecond live cutoff", func(t *testing.T) {
+		f := filter
+		f.SiteID, f.Dashboard, f.End = site(), true, f.Start
+		cut := day.Add(12*time.Hour + 123*time.Millisecond)
+		for d, at := range []time.Time{cut.AddDate(0, 0, -1), cut} {
+			for i, delta := range []time.Duration{-time.Millisecond, 0, time.Millisecond} {
+				key := fmt.Sprintf("card-%d-%d", d, i)
+				hit(f.SiteID, at.Add(delta), key, key, "mobile", "direct", key, false)
+			}
+		}
+		for i, delta := range []time.Duration{0, time.Nanosecond, time.Millisecond + time.Nanosecond} {
+			f.Now = cut.Add(delta)
+			want := int64(i + 1)
+			counts, err := store.siteMetricsToday(ctx, []int64{f.SiteID}, day, f.Now, applied)
+			if err != nil || counts[f.SiteID] != (SiteCounts{PV: want, UV: want, IP: want, Visits: want}) {
+				t.Fatalf("delta=%s: site counts %+v, error %v", delta, counts[f.SiteID], err)
+			}
+			for _, device := range []string{"", "mobile"} {
+				f.Device = device
+				r := run(t, ReportOverview, f)
+				for _, card := range []Summary{r.Overview.Today, r.Overview.YesterdayAtNow} {
+					check(t, card, want, want, want, want)
+					if card.NewVisitors != want || card.OldVisitors != 0 || (device == "" && !card.BounceRateAvailable) {
+						t.Fatalf("delta=%s device=%q: cutoff disagrees for cohorts or sessions", delta, device)
+					}
+				}
+				if !r.UpdatedAt.Equal(f.Now) || !r.Overview.YesterdayEnd.Equal(f.Now.AddDate(0, 0, -1)) {
+					t.Fatal("overview exposed the SQL cutoff instead of the requested instant")
+				}
+			}
 		}
 	})
 	t.Run("dashboard matches full overview and keeps ranked ties stable", func(t *testing.T) {
@@ -308,6 +476,18 @@ func TestReportIdentityPeriods(t *testing.T) {
 		}
 		assertContext(run(t, ReportRealtime, f))
 		assertContext(run(t, ReportVisits, f))
+		for _, tc := range []struct{ visitor, path string }{{"new", "/first"}, {"old", "/second"}} {
+			f.VisitorType = tc.visitor
+			rows := run(t, ReportVisits, f).Rows
+			if len(rows) != 1 || rows[0].EntryPath != "https://test.invalid"+tc.path {
+				t.Fatalf("historical %s filter returned %d sessions", tc.visitor, len(rows))
+			}
+		}
+		f.VisitorType, f.Window, f.Now = "new", 5, firstLastAt.Add(time.Minute)
+		live := run(t, ReportRealtime, f)
+		if len(live.Rows) != 1 || live.Summary.PV != 1 || live.Rows[0].EntryPath != "https://test.invalid/first" {
+			t.Fatal("live new visitor lost the session that started before the window")
+		}
 	})
 	t.Run("partial day summary", func(t *testing.T) {
 		got, err := store.partialSummary(ctx, id, day, day.Add(12*time.Hour+37*time.Minute), nil, true)
@@ -667,6 +847,9 @@ func TestReportIdentityPeriods(t *testing.T) {
 		}{{"", two, 2, 1}, {one, one, 1, 1}, {two, two, 1, 1}, {earlier, "", 0, 0}} {
 			f.IP = tc.filter
 			r = run(t, ReportRealtime, f)
+			if tc.filter == "" && (r.Summary.UV != 1 || r.Summary.IP != 2 || r.Summary.Visits != 1) {
+				t.Fatalf("repeated visitor/session across minutes: %+v", r.Summary)
+			}
 			var seriesPV int64
 			for _, p := range r.Series {
 				seriesPV += p.PV

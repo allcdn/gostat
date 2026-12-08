@@ -218,12 +218,27 @@ func (s *Store) SiteForUser(ctx context.Context, userID, siteID int64) (domain.S
 	return scanSite(row)
 }
 
+// ReportSiteForUser 同次读取成员关系、清空代次与保存策略，命中报表缓存也必须重新核权。
+func (s *Store) ReportSiteForUser(ctx context.Context, userID, siteID int64) (domain.Site, int64, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT s.id,s.name,s.domain,s.timezone,s.public_key,s.analytics_epoch,s.clearing_at,s.created_at,s.updated_at,COALESCE(p.setting_value,'0')
+		FROM sites s JOIN site_members m ON m.site_id=s.id LEFT JOIN app_settings p ON p.setting_key=?
+		WHERE m.user_id=? AND s.id=?`, RetentionVersionKey, userID, siteID)
+	var raw string
+	site, err := scanSite(row, &raw)
+	version, parseErr := strconv.ParseInt(raw, 10, 64)
+	if parseErr != nil {
+		version = -1 // 策略指针损坏时直接回源，不复用旧快照。
+	}
+	return site, version, err
+}
+
 type scanner interface{ Scan(...any) error }
 
-func scanSite(row scanner) (domain.Site, error) {
+func scanSite(row scanner, extra ...any) (domain.Site, error) {
 	var site domain.Site
 	var clearingAt sql.NullTime
-	err := row.Scan(&site.ID, &site.Name, &site.Domain, &site.Timezone, &site.PublicKey, &site.AnalyticsEpoch, &clearingAt, &site.CreatedAt, &site.UpdatedAt)
+	fields := []any{&site.ID, &site.Name, &site.Domain, &site.Timezone, &site.PublicKey, &site.AnalyticsEpoch, &clearingAt, &site.CreatedAt, &site.UpdatedAt}
+	err := row.Scan(append(fields, extra...)...)
 	if clearingAt.Valid {
 		site.ClearingAt = &clearingAt.Time
 	}

@@ -20,6 +20,7 @@ const (
 	ioBudget      = 60 * time.Millisecond
 	maxPayload    = 128 << 10
 	overviewSlots = 4
+	reportSlots   = 2
 
 	Hit    = "hit"
 	Miss   = "miss"
@@ -27,13 +28,18 @@ const (
 )
 
 type Cache struct {
-	client *redis.Client
-	prefix string
+	client  *redis.Client
+	prefix  string
+	reports map[string]bool
 }
 
-func New(client *redis.Client, namespace string) *Cache {
+func New(client *redis.Client, namespace string, reports ...string) *Cache {
 	sum := sha256.Sum256([]byte(namespace))
-	return &Cache{client: client, prefix: fmt.Sprintf("reports:v1:%x:", sum[:8])}
+	allowed := make(map[string]bool, len(reports))
+	for _, name := range reports {
+		allowed[name] = true
+	}
+	return &Cache{client: client, prefix: fmt.Sprintf("reports:v1:%x:", sum[:8]), reports: allowed}
 }
 
 type Key struct {
@@ -46,11 +52,27 @@ func (c *Cache) prefixFor(siteID int64) string {
 
 // 槽位数量固定。日期、时区、清空代次、保存策略与查询参数只参与摘要，不产生无界 Key。
 func (c *Cache) Key(site domain.Site, policy int64, day string, view []byte) Key {
+	if view == nil {
+		return c.slotKey(site, policy, day, view, "list", 0)
+	}
+	return c.slotKey(site, policy, day, view, "overview:", overviewSlots)
+}
+
+func (c *Cache) SupportsReport(kind string) bool { return c != nil && c.reports[kind] }
+
+// 每种聚合报表保留独立槽位。翻页或更换日期不会挤掉其他报表，也不会无限新增键。
+func (c *Cache) ReportKey(site domain.Site, policy int64, day, kind string, view []byte) (Key, bool) {
+	if !c.SupportsReport(kind) {
+		return Key{}, false
+	}
+	return c.slotKey(site, policy, day, view, "aggregate:"+kind+":", reportSlots), true
+}
+
+func (c *Cache) slotKey(site domain.Site, policy int64, day string, view []byte, slot string, count int) Key {
 	input, _ := json.Marshal([]any{site.PublicKey, site.AnalyticsEpoch, site.UpdatedAt.UnixMicro(), site.Timezone, site.Domain, policy, day, string(view)})
 	sum := sha256.Sum256(input)
-	slot := "list"
-	if view != nil {
-		slot = "overview:" + strconv.Itoa(int(sum[0])%overviewSlots)
+	if count > 0 {
+		slot += strconv.Itoa(int(sum[0]) % count)
 	}
 	prefix := c.prefixFor(site.ID)
 	return Key{address: prefix + slot, fence: prefix + "fence", stamp: hex.EncodeToString(sum[:])}
@@ -141,6 +163,11 @@ func (c *Cache) Purge(ctx context.Context, siteID int64) {
 	keys := []string{prefix + "fence", prefix + "list"}
 	for i := 0; i < overviewSlots; i++ {
 		keys = append(keys, prefix+"overview:"+strconv.Itoa(i))
+	}
+	for kind := range c.reports {
+		for i := 0; i < reportSlots; i++ {
+			keys = append(keys, prefix+"aggregate:"+kind+":"+strconv.Itoa(i))
+		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, ioBudget)
 	defer cancel()

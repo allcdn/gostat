@@ -120,7 +120,8 @@ func (s *Store) jointSummary(ctx context.Context, r resolvedFilter, start, end t
 	if err := s.requireDetail(ctx, r, start, end); err != nil {
 		return Summary{}, err
 	}
-	where, args, err := detailWhere(r.SiteID, start, end, filters)
+	from, until := sqlTimeBound(start), sqlTimeBound(end)
+	where, args, err := detailWhere(r.SiteID, from, until, filters)
 	if err != nil {
 		return Summary{}, err
 	}
@@ -129,7 +130,7 @@ func (s *Store) jointSummary(ctx context.Context, r resolvedFilter, start, end t
 		COUNT(DISTINCT IF(v.first_valid_at>=? AND v.first_valid_at<?,p.visitor_key,NULL)),
 		COUNT(DISTINCT IF(v.first_valid_at<?,p.visitor_key,NULL))` + detailJoins + where
 	out := Summary{Coverage: &Coverage{Start: start, End: end, State: "complete", Accuracy: "exact"}}
-	err = s.reader().QueryRowContext(ctx, query, append([]any{start.UTC(), end.UTC(), start.UTC()}, args...)...).
+	err = s.reader().QueryRowContext(ctx, query, append([]any{from, until, from}, args...)...).
 		Scan(&out.PV, &out.UV, &out.IP, &out.Visits, &out.NewVisitors, &out.OldVisitors)
 	out.Sessions = out.Visits
 	return out, err

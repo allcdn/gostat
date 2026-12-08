@@ -11,97 +11,68 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/redis/go-redis/v9"
 
 	"gostat/internal/analytics"
 	"gostat/internal/domain"
 	"gostat/internal/reportcache"
 )
 
-func (s *Server) v2Overview(w http.ResponseWriter, r *http.Request) {
-	site, err := s.siteFromQuery(w, r)
-	if err != nil {
-		return
-	}
-	filter, _, err := s.v2Filter(r, site)
-	if err != nil {
-		jsonError(w, http.StatusBadRequest, "invalid_filter", err.Error())
-		return
-	}
-	switch r.URL.Query().Get("view") {
-	case "", "full":
-	case "dashboard":
-		filter.Dashboard = true
-	default:
-		jsonError(w, http.StatusBadRequest, "invalid_filter", "概况视图无效")
-		return
-	}
-	if site.ClearingAt != nil {
-		jsonError(w, http.StatusConflict, "site_data_clearing", "站点数据正在清空，请稍后重试")
-		return
-	}
-	base := s.publicBaseURL(r)
-	var found reportcache.Lookup
-	key, cacheable := s.overviewCacheKey(r.Context(), site, filter, base)
-	if cacheable {
-		found = s.ReportCache.Read(r.Context(), []reportcache.Key{key}, filter.Now)
-		if hit, ok := found.Hits[key]; ok {
-			w.Header().Set("X-Gostat-Cache", reportcache.Hit)
-			writeJSON(w, http.StatusOK, hit.Data)
-			return
-		}
-	}
-	store := analytics.NewWithBaseURL(s.Store.DB(), base)
-	report, err := store.V2Overview(r.Context(), filter)
-	if err != nil {
-		reportError(w, r, "overview", err)
-		return
-	}
-	report.URLBase = base
-	w.Header().Set("X-Gostat-Cache", reportcache.Bypass)
-	if found.Available() && len(report.Unavailable) == 0 {
-		if raw, err := json.Marshal(report); err == nil {
-			s.ReportCache.Write(r.Context(), found, map[reportcache.Key]reportcache.Value{key: {At: report.UpdatedAt, Data: raw}})
-			w.Header().Set("X-Gostat-Cache", reportcache.Miss)
-			writeJSON(w, http.StatusOK, json.RawMessage(raw))
-			return
-		}
-	}
-	writeJSON(w, http.StatusOK, report)
+// NewReportCache 只注册返回聚合行的报表。新增报表默认回源，实时与可识别的访问记录不入缓存。
+func NewReportCache(client *redis.Client, namespace string) *reportcache.Cache {
+	return reportcache.New(client, namespace,
+		analytics.ReportTrend, analytics.ReportSource, analytics.ReportEngine, analytics.ReportKeyword,
+		analytics.ReportExternal, analytics.ReportInternal, analytics.ReportSourceRise, analytics.ReportPage,
+		analytics.ReportLanding, analytics.ReportDomain, analytics.ReportRegion, analytics.ReportEnvironment,
+		analytics.ReportVisitor, analytics.ReportLoyalty, analytics.ReportActivity, analytics.ReportBrowser,
+		analytics.ReportDevice, analytics.ReportOS, analytics.ReportISP, analytics.ReportLanguage,
+		analytics.ReportResolution, analytics.ReportSpider)
 }
 
-func (s *Server) overviewCacheKey(ctx context.Context, site domain.Site, f analytics.Filter, base string) (reportcache.Key, bool) {
-	if s.ReportCache == nil || !f.Dashboard || f.IP != "" || f.EntryPath != "" || f.Keyword != "" || f.Cursor != "" {
+func (s *Server) reportSnapshotKey(site domain.Site, version int64, kind string, f analytics.Filter, base string) (reportcache.Key, bool) {
+	overview := kind == analytics.ReportOverview && f.Dashboard
+	if s.ReportCache == nil || version < 0 || f.IP != "" || f.EntryPath != "" || f.Keyword != "" || f.Cursor != "" ||
+		(!overview && !s.ReportCache.SupportsReport(kind)) {
 		return reportcache.Key{}, false
 	}
 	loc, err := time.LoadLocation(site.Timezone)
 	if err != nil {
 		return reportcache.Key{}, false
 	}
-	version, err := s.Store.ReportRetentionVersion(ctx)
-	if err != nil {
-		return reportcache.Key{}, false
-	}
-	// Filter 的 JSON 不含每次请求都会变化的 Now。卡片永远包含今日数据，站点本地换日必须失效。
+	// Filter 的 JSON 不含每次请求变化的 Now，也不含视图标记；精简表格不能复用完整序列。
 	variant, err := json.Marshal(struct {
 		Base   string
 		Filter analytics.Filter
-	}{base, f})
+		Table  bool
+	}{base, f, f.TableView})
 	if err != nil {
 		return reportcache.Key{}, false
 	}
-	return s.ReportCache.Key(site, version, f.Now.In(loc).Format("2006-01-02"), variant), true
+	day := f.Now.In(loc).Format(time.DateOnly)
+	if overview {
+		return s.ReportCache.Key(site, version, day, variant), true
+	}
+	return s.ReportCache.ReportKey(site, version, day, kind, variant)
+}
+
+func (s *Server) v2Overview(w http.ResponseWriter, r *http.Request) {
+	s.serveV2Report(w, r, analytics.ReportOverview)
 }
 
 func (s *Server) v2Report(w http.ResponseWriter, r *http.Request) {
-	site, err := s.siteFromQuery(w, r)
-	if err != nil {
-		return
-	}
 	reportType := chi.URLParam(r, "reportType")
 	if reportType == "" {
 		reportType = strings.TrimPrefix(r.URL.Path, "/api/admin/v2/report/")
 	}
-	reportType, err = analytics.ParseReportType(reportType)
+	s.serveV2Report(w, r, reportType)
+}
+
+func (s *Server) serveV2Report(w http.ResponseWriter, r *http.Request, kind string) {
+	site, version, err := s.siteFromQuery(w, r)
+	if err != nil {
+		return
+	}
+	reportType, err := analytics.ParseReportType(kind)
 	if err != nil {
 		jsonError(w, http.StatusNotFound, "unknown_report", "报表不存在")
 		return
@@ -111,11 +82,33 @@ func (s *Server) v2Report(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, "invalid_filter", err.Error())
 		return
 	}
+	view := r.URL.Query().Get("view")
+	filter.Dashboard = view == "dashboard" && reportType == analytics.ReportOverview
+	filter.TableView = view == "table" && reportType != analytics.ReportOverview && reportType != analytics.ReportTrend && reportType != analytics.ReportRealtime
+	if view != "" && view != "full" && !filter.Dashboard && !filter.TableView {
+		jsonError(w, http.StatusBadRequest, "invalid_filter", "报表视图无效")
+		return
+	}
+	if site.ClearingAt != nil {
+		jsonError(w, http.StatusConflict, "site_data_clearing", "站点数据正在清空，请稍后重试")
+		return
+	}
 	if reportType == analytics.ReportRealtime {
 		// 实时窗口始终以服务器时钟为准，即使跨越本地午夜也不例外。
 		filter.Start, filter.End = "", ""
 	}
-	store := analytics.NewWithBaseURL(s.Store.DB(), s.publicBaseURL(r))
+	base := s.publicBaseURL(r)
+	key, cacheable := s.reportSnapshotKey(site, version, reportType, filter, base)
+	var found reportcache.Lookup
+	if cacheable {
+		found = s.ReportCache.Read(r.Context(), []reportcache.Key{key}, filter.Now)
+		if hit, ok := found.Hits[key]; ok {
+			w.Header().Set("X-Gostat-Cache", reportcache.Hit)
+			writeJSON(w, http.StatusOK, hit.Data)
+			return
+		}
+	}
+	store := analytics.NewWithBaseURL(s.Store.DB(), base)
 	report, err := store.V2Report(r.Context(), reportType, filter)
 	if err != nil {
 		reportError(w, r, reportType, err)
@@ -134,7 +127,16 @@ func (s *Server) v2Report(w http.ResponseWriter, r *http.Request) {
 		}
 		report.Columns = columns
 	}
-	report.URLBase = s.publicBaseURL(r)
+	report.URLBase = base
+	w.Header().Set("X-Gostat-Cache", reportcache.Bypass)
+	if found.Available() && len(report.Unavailable) == 0 {
+		if raw, err := json.Marshal(report); err == nil {
+			s.ReportCache.Write(r.Context(), found, map[reportcache.Key]reportcache.Value{key: {At: report.UpdatedAt, Data: raw}})
+			w.Header().Set("X-Gostat-Cache", reportcache.Miss)
+			writeJSON(w, http.StatusOK, json.RawMessage(raw))
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, report)
 }
 

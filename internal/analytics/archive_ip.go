@@ -50,19 +50,27 @@ func (s *Store) mergeArchivedIPs(ctx context.Context, siteID int64, start, end t
 	if err := rows.Err(); err != nil || len(merged) == 0 {
 		return err
 	}
-	live, err := tx.QueryContext(ctx, `SELECT bucket_date,identity_key FROM metric_identity_days
-		WHERE site_id=? AND kind='i' AND bucket_date>=? AND bucket_date<?`, siteID, from, until)
+	// 同一原始字节串在同一个 sketch 中只需插入一次。按桶去重，避免把跨日重复指纹逐条传回。
+	slot := "0"
+	var args []any
+	if width > 0 {
+		slot = "(DATEDIFF(bucket_date,?) DIV ?)"
+		args = append(args, from, width)
+	}
+	live, err := tx.QueryContext(ctx, "SELECT DISTINCT "+slot+`,BINARY identity_key
+		FROM metric_identity_days FORCE INDEX (idx_identity_day_expiry)
+		WHERE site_id=? AND kind='i' AND bucket_date>=? AND bucket_date<?`, append(args, siteID, from, until)...)
 	if err != nil {
 		return err
 	}
 	defer live.Close()
 	for live.Next() {
-		var day time.Time
+		var slot int
 		var key []byte
-		if err := live.Scan(&day, &key); err != nil {
+		if err := live.Scan(&slot, &key); err != nil {
 			return err
 		}
-		if idx, ok := slots[periodIndex(start, day, width)]; ok && merged[idx] != nil {
+		if idx, ok := slots[slot]; ok && merged[idx] != nil {
 			merged[idx].Insert(key)
 		}
 	}

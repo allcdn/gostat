@@ -166,19 +166,28 @@ func (s *Store) fillSeries(ctx context.Context, report *Report, r resolvedFilter
 		return err
 	}
 	report.Granularity = seriesGrain(r, len(filters) > 0)
-	report.Series, err = s.loadSeries(ctx, r, report)
+	var width int
+	switch report.Granularity {
+	case "hour":
+	case "day":
+		width = 1
+	case "week":
+		width = 7
+	case "month":
+		width = 30
+	default:
+		return fmt.Errorf("%w: unsupported granularity %q", ErrInvalidSort, report.Granularity)
+	}
+	if r.TableView && report.Type != ReportOverview && report.Type != ReportTrend && report.Type != ReportRealtime {
+		report.Series = []SeriesPoint{}
+		return nil
+	}
+	report.Series, err = s.loadSeries(ctx, r, report, filters, width)
 	return err
 }
 
-func (s *Store) loadSeries(ctx context.Context, filter resolvedFilter, report *Report) ([]SeriesPoint, error) {
-	filters, err := activeDimensionFilters(filter.Filter)
-	if err != nil {
-		return nil, err
-	}
-	granularity := seriesGrain(filter, len(filters) > 0)
-	var width int
-	switch granularity {
-	case "hour", "hourly":
+func (s *Store) loadSeries(ctx context.Context, filter resolvedFilter, report *Report, filters []dimensionFilter, width int) ([]SeriesPoint, error) {
+	if width == 0 {
 		hourly := func(r resolvedFilter, module string, expected int64) ([]SeriesPoint, error) {
 			points, err := s.hourlySeries(ctx, r)
 			if err != nil || report == nil {
@@ -208,14 +217,6 @@ func (s *Store) loadSeries(ctx context.Context, filter resolvedFilter, report *R
 		return s.attachComparisonSeries(ctx, filter, points, func(r resolvedFilter) ([]SeriesPoint, error) {
 			return hourly(r, "series.compare", comparePV)
 		})
-	case "day", "daily":
-		width = 1
-	case "week", "weekly":
-		width = 7
-	case "month", "monthly":
-		width = 30
-	default:
-		return nil, fmt.Errorf("%w: unsupported granularity %q", ErrInvalidSort, granularity)
 	}
 	load := func(r resolvedFilter) ([]SeriesPoint, error) {
 		classify := cohortSeries(r.ReportType) || width > 1
@@ -508,11 +509,12 @@ func rankQuery(r resolvedFilter, dimensions []string, filters []dimensionFilter,
 			}
 			args = append(args, factArgs...)
 		}
-		query = prefix + "candidates AS (" + grouped + `), memberships AS (
-			SELECT i.dimension,i.dimension_hash,COUNT(DISTINCT IF(i.kind='v',i.identity_key,NULL)) uv,
-			COUNT(DISTINCT IF(i.kind='i',i.identity_key,NULL)) ip,
-			COUNT(IF(i.kind='v',1,NULL)) visitor_days,COUNT(IF(i.kind='i',1,NULL)) ip_days
-			` + members + ` GROUP BY i.dimension,i.dimension_hash)
+		query = prefix + "candidates AS (" + grouped + `), by_kind AS (
+			SELECT i.dimension,i.dimension_hash,i.kind,COUNT(DISTINCT i.identity_key) identities,COUNT(*) member_days
+			` + members + ` GROUP BY i.dimension,i.dimension_hash,i.kind), memberships AS (
+			SELECT dimension,dimension_hash,SUM(IF(kind='v',identities,0)) uv,SUM(IF(kind='i',identities,0)) ip,
+				SUM(IF(kind='v',member_days,0)) visitor_days,SUM(IF(kind='i',member_days,0)) ip_days
+			FROM by_kind GROUP BY dimension,dimension_hash)
 			SELECT a.dimension,a.dimension_key,a.label,a.pv,GREATEST(a.max_uv,COALESCE(m.uv,0)) uv,
 			GREATEST(a.max_ip,COALESCE(m.ip,0)) ip,a.visits,
 			(COALESCE(m.visitor_days,0)=a.visitor_days AND COALESCE(m.ip_days,0)=a.ip_days) reconciled
@@ -646,13 +648,12 @@ func (s *Store) searchEngineRows(ctx context.Context, filter Filter, resolved re
 		if resolved.EndAt.After(resolved.StartAt.AddDate(0, 0, maxSearchDetailDays)) {
 			report.Warnings = append(report.Warnings, "部分日期缺少搜索引擎汇总。本页仅展示已完成汇总的数据，可缩短至 30 天以内查询仍在保存期内的明细。")
 		} else {
-			var detailPV int64
-			if err := s.reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM page_views p`+searchDetailWhere,
-				resolved.SiteID, resolved.StartAt.UTC(), resolved.EndAt.UTC()).Scan(&detailPV); err != nil {
-				return nil, fmt.Errorf("verify search engine detail coverage: %w", err)
+			rows, detailPV, err := s.rawSearchEngineRows(ctx, filter, resolved, report.Summary)
+			if err != nil {
+				return nil, err
 			}
 			if detailPV == expectedPV {
-				return s.rawSearchEngineRows(ctx, filter, resolved, report.Summary)
+				return rows, nil
 			}
 			report.Warnings = append(report.Warnings, "部分日期的搜索明细已缺失。本页仅展示已完成汇总的数据。")
 		}
@@ -667,32 +668,41 @@ func (s *Store) searchEngineRows(ctx context.Context, filter Filter, resolved re
 const searchDetailWhere = ` WHERE p.site_id=? AND p.event_time>=? AND p.event_time<? AND p.is_robot=0
 	AND p.source_type='search' AND p.search_engine<>''`
 
-func (s *Store) rawSearchEngineRows(ctx context.Context, filter Filter, resolved resolvedFilter, total Summary) ([]ReportRow, error) {
+func (s *Store) rawSearchEngineRows(ctx context.Context, filter Filter, resolved resolvedFilter, total Summary) ([]ReportRow, int64, error) {
 	limit, offset, err := normalizePagination(filter)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	column, direction, err := normalizeSort(filter, dimensionSortColumns, "visits")
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	query := `SELECT 'search_engine' dimension,p.search_engine dimension_key,p.search_engine label,
+	query := `WITH engines AS (SELECT 'search_engine' dimension,p.search_engine dimension_key,p.search_engine label,
 		COUNT(*) pv,COUNT(DISTINCT p.visitor_key) uv,COUNT(DISTINCT NULLIF(p.ip_hash,'')) ip,
 		COUNT(IF(` + detailEntry + `,1,NULL)) visits,
 		COUNT(*)=COUNT(NULLIF(p.ip_hash,'')) AND COUNT(*)=COUNT(s.id) complete
 		FROM page_views p LEFT JOIN sessions s ON s.site_id=p.site_id AND s.id=p.session_id` + searchDetailWhere +
-		" GROUP BY p.search_engine ORDER BY " + column + " " + direction + ",p.search_engine ASC LIMIT ? OFFSET ?"
-	rows, err := s.reader().QueryContext(ctx, query, resolved.SiteID, resolved.StartAt.UTC(), resolved.EndAt.UTC(), limit, offset)
+		` GROUP BY p.search_engine), ranked AS (
+			SELECT engines.*,SUM(pv) OVER () detail_pv,
+				ROW_NUMBER() OVER (ORDER BY ` + column + " " + direction + `,dimension_key ASC) position FROM engines)
+		SELECT dimension,dimension_key,label,pv,uv,ip,visits,complete,detail_pv,position FROM ranked
+		WHERE position=1 OR (position>? AND position<=?) ORDER BY position`
+	rows, err := s.reader().QueryContext(ctx, query, resolved.SiteID, resolved.StartAt.UTC(), resolved.EndAt.UTC(), offset, offset+limit)
 	if err != nil {
-		return nil, fmt.Errorf("load raw search engine rows: %w", err)
+		return nil, 0, fmt.Errorf("load raw search engine rows: %w", err)
 	}
 	defer rows.Close()
 	out := make([]ReportRow, 0)
+	var detailPV int64
 	for rows.Next() {
 		var row ReportRow
 		var complete bool
-		if err := rows.Scan(&row.Dimension, &row.Key, &row.Label, &row.PV, &row.UV, &row.IP, &row.Visits, &complete); err != nil {
-			return nil, fmt.Errorf("scan raw search engine rows: %w", err)
+		var position int
+		if err := rows.Scan(&row.Dimension, &row.Key, &row.Label, &row.PV, &row.UV, &row.IP, &row.Visits, &complete, &detailPV, &position); err != nil {
+			return nil, 0, fmt.Errorf("scan raw search engine rows: %w", err)
+		}
+		if position <= offset {
+			continue
 		}
 		row.Accuracy = "estimated"
 		if complete {
@@ -701,10 +711,10 @@ func (s *Store) rawSearchEngineRows(ctx context.Context, filter Filter, resolved
 		out = append(out, row)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	s.applyRowShares(out, total, filter.Metric)
-	return out, nil
+	return out, detailPV, nil
 }
 
 func (s *Store) formatPathRows(rows []ReportRow) {
@@ -921,7 +931,7 @@ func (s *Store) Realtime(ctx context.Context, filter Filter) (Report, error) {
 	report.UpdatedAt = resolved.Now.UTC()
 	report.Coverage = newCoverage(resolved)
 	report.Columns = reportColumns
-	filters, err := realtimeFilters(filter)
+	filters, err := realtimeFilters(filter, time.Time{})
 	if err != nil {
 		return Report{}, err
 	}
@@ -949,25 +959,21 @@ func (s *Store) Realtime(ctx context.Context, filter Filter) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
-	address, sessions, hits := realtimeAddressConditions(Range{Start: liveStart, End: liveEnd}, cutoff, ip, filters)
-	report.Summary, err = s.realtimeSummary(ctx, filter.SiteID, liveStart, liveEnd, hits)
+	sqlStart, sqlEnd := sqlTimeBound(liveStart), sqlTimeBound(liveEnd)
+	address, sessions, hits := realtimeAddressConditions(Range{Start: sqlStart, End: sqlEnd}, cutoff, ip, filters)
+	report.Summary, report.Series, err = s.realtimeTraffic(ctx, filter.SiteID, liveStart, liveEnd, hits)
 	if err != nil {
 		return Report{}, err
 	}
 	report.Coverage = Coverage{Start: liveStart, End: liveEnd, State: "complete", Accuracy: "exact"}
 	report.Window = window
 	report.Columns = realtimeColumns
-	totalRows, err := s.realtimeSessionCount(ctx, filter.SiteID, liveStart, liveEnd, sessions)
+	totalRows, err := s.realtimeSessionCount(ctx, filter.SiteID, sqlStart, sqlEnd, sessions)
 	if err != nil {
 		return Report{}, err
 	}
 	report.TotalRows = &totalRows
-	series, err := s.realtimeSeries(ctx, filter.SiteID, liveStart, liveEnd, hits)
-	if err != nil {
-		return Report{}, err
-	}
-	report.Series = series
-	query := `SELECT s.id,s.last_seen_at,s.started_at,s.entry_path,COALESCE(s.exit_path,''),s.page_views,
+	query := `SELECT STRAIGHT_JOIN s.id,s.last_seen_at,s.started_at,s.entry_path,COALESCE(s.exit_path,''),s.page_views,
 		IF(s.ended_at IS NULL AND s.duration_ms=0,NULL,s.duration_ms*0.001),` + sessionReportHost + `,
 		s.country,s.region,s.city,s.isp,s.os,s.browser,s.device,s.user_agent,
 		v.first_valid_at,
@@ -979,13 +985,9 @@ func (s *Store) Realtime(ctx context.Context, filter Filter) (Report, error) {
 		CASE WHEN v.first_valid_at IS NULL THEN 'unknown' WHEN v.first_valid_at>=s.started_at THEN 'new' ELSE 'old' END,
 		v.first_source_type,v.first_source_domain,v.first_referrer,
 		s.entry_search_keyword,s.entry_source_domain,s.entry_source_type,COALESCE(NULLIF(s.entry_referrer,''),s.source_domain),
-		` + address.SQL + `
-		FROM sessions s
-		LEFT JOIN visitor_first_seen v ON v.site_id=s.site_id AND v.visitor_key=s.visitor_key
-		WHERE s.site_id=? AND s.last_seen_at>=? AND s.last_seen_at<?
-		AND s.is_robot=0`
+		` + address.SQL + realtimeSessionWindow
 	args := append([]any(nil), address.Args...)
-	args = append(args, filter.SiteID, liveStart.UTC(), liveEnd.UTC())
+	args = append(args, filter.SiteID, sqlStart, sqlEnd)
 	query += realtimeWhere(sessions)
 	query += ` ORDER BY s.last_seen_at DESC,s.id DESC LIMIT ? OFFSET ?`
 	args = append(args, realtimeArgs(sessions)...)
@@ -1070,7 +1072,7 @@ func (s *Store) Visits(ctx context.Context, filter Filter) (Report, error) {
 	if filter.IP != "" {
 		return Report{}, fmt.Errorf("%w: historical sessions do not support IP lookups", ErrInvalidFilter)
 	}
-	filters, err := realtimeFilters(filter)
+	filters, err := realtimeFilters(filter, resolved.StartAt)
 	if err != nil {
 		return Report{}, err
 	}
@@ -1294,7 +1296,7 @@ type realtimeFilter struct {
 	Args []any
 }
 
-func realtimeFilters(filter Filter) ([]realtimeFilter, error) {
+func realtimeFilters(filter Filter, earliestStart time.Time) ([]realtimeFilter, error) {
 	filters := make([]realtimeFilter, 0, 9)
 	add := func(sql, value string, max int, literal bool) error {
 		value = strings.TrimSpace(value)
@@ -1328,11 +1330,20 @@ func realtimeFilters(filter Filter) ([]realtimeFilter, error) {
 		}
 		visitorType = alias
 	}
-	if visitorType != "" {
-		if visitorType != "new" && visitorType != "old" {
-			return nil, fmt.Errorf("%w: invalid visitor_type", ErrInvalidFilter)
+	switch visitorType {
+	case "new":
+		condition := realtimeFilter{SQL: "v.first_valid_at>=s.started_at"}
+		if !earliestStart.IsZero() {
+			// 历史列表按会话开始日期筛选；实时会话可能在窗口开始前就已建立。
+			condition.SQL += " AND v.first_valid_at>=?"
+			condition.Args = []any{earliestStart.UTC()}
 		}
-		filters = append(filters, realtimeFilter{SQL: "CASE WHEN v.first_valid_at>=s.started_at THEN 'new' WHEN v.first_valid_at<s.started_at THEN 'old' END = ?", Args: []any{visitorType}})
+		filters = append(filters, condition)
+	case "old":
+		filters = append(filters, realtimeFilter{SQL: "v.first_valid_at<s.started_at"})
+	case "":
+	default:
+		return nil, fmt.Errorf("%w: invalid visitor_type", ErrInvalidFilter)
 	}
 	if err := add("s.browser LIKE ?", filter.Browser, 64, false); err != nil {
 		return nil, err
@@ -1394,10 +1405,15 @@ func escapeLike(value string) string {
 	return replacer.Replace(value)
 }
 
+// Go 的纳秒时间参数可能令 MariaDB 只使用 site_id 索引前缀。只转换参数，保留时间列的范围扫描。
+const realtimeSessionWindow = `
+	FROM sessions s FORCE INDEX (idx_sessions_site_last_seen)
+	LEFT JOIN visitor_first_seen v ON v.site_id=s.site_id AND v.visitor_key=s.visitor_key
+	WHERE s.site_id=? AND s.last_seen_at>=CAST(? AS DATETIME(6)) AND s.last_seen_at<CAST(? AS DATETIME(6))
+	AND s.is_robot=0`
+
 func (s *Store) realtimeSessionCount(ctx context.Context, siteID int64, start, end time.Time, filters []realtimeFilter) (int64, error) {
-	query := `SELECT COUNT(*) FROM sessions s
-		LEFT JOIN visitor_first_seen v ON v.site_id=s.site_id AND v.visitor_key=s.visitor_key
-		WHERE s.site_id=? AND s.last_seen_at>=? AND s.last_seen_at<? AND s.is_robot=0`
+	query := `SELECT STRAIGHT_JOIN COUNT(*)` + realtimeSessionWindow
 	args := []any{siteID, start.UTC(), end.UTC()}
 	query += realtimeWhere(filters)
 	args = append(args, realtimeArgs(filters)...)
@@ -1408,49 +1424,40 @@ func (s *Store) realtimeSessionCount(ctx context.Context, siteID int64, start, e
 	return total, nil
 }
 
-func (s *Store) realtimeSummary(ctx context.Context, siteID int64, start, end time.Time, filters []realtimeFilter) (Summary, error) {
-	query := `SELECT COUNT(*),COUNT(DISTINCT p.visitor_key),COUNT(DISTINCT NULLIF(p.ip_hash,'')),COUNT(DISTINCT s.id)
-		FROM page_views p JOIN sessions s ON s.site_id=p.site_id AND s.id=p.session_id
-		LEFT JOIN visitor_first_seen v ON v.site_id=s.site_id AND v.visitor_key=s.visitor_key
-		WHERE p.site_id=? AND p.event_time>=? AND p.event_time<? AND p.is_robot=0`
-	args := []any{siteID, start.UTC(), end.UTC()}
-	query += realtimeWhere(filters)
-	args = append(args, realtimeArgs(filters)...)
-	var summary Summary
-	if err := s.reader().QueryRowContext(ctx, query, args...).Scan(&summary.PV, &summary.UV, &summary.IP, &summary.Visits); err != nil {
-		return Summary{}, fmt.Errorf("load realtime summary: %w", err)
-	}
-	return summary, nil
-}
-
-func (s *Store) realtimeSeries(ctx context.Context, siteID int64, start, end time.Time, filters []realtimeFilter) ([]SeriesPoint, error) {
+func (s *Store) realtimeTraffic(ctx context.Context, siteID int64, start, end time.Time, filters []realtimeFilter) (Summary, []SeriesPoint, error) {
 	bucket := time.Minute
 	query := `SELECT
-		DATE_FORMAT(p.event_time,'%Y-%m-%d %H:%i:00'),
+		DATE_FORMAT(p.event_time,'%Y-%m-%d %H:%i:00') minute_bucket,
 		COUNT(*),COUNT(DISTINCT p.visitor_key),COUNT(DISTINCT NULLIF(p.ip_hash,'')),COUNT(DISTINCT s.id)
-		FROM page_views p JOIN sessions s ON s.site_id=p.site_id AND s.id=p.session_id
+		FROM page_views p FORCE INDEX (idx_page_views_site_time)
+		STRAIGHT_JOIN sessions s FORCE INDEX (PRIMARY) ON s.site_id=p.site_id AND s.id=p.session_id
 		LEFT JOIN visitor_first_seen v ON v.site_id=s.site_id AND v.visitor_key=s.visitor_key
-		WHERE p.site_id=? AND p.event_time>=? AND p.event_time<? AND p.is_robot=0`
-	args := []any{siteID, start.UTC(), end.UTC()}
+		WHERE p.site_id=? AND p.event_time>=CAST(? AS DATETIME(6)) AND p.event_time<CAST(? AS DATETIME(6)) AND p.is_robot=0`
+	args := []any{siteID, sqlTimeBound(start), sqlTimeBound(end)}
 	query += realtimeWhere(filters)
 	args = append(args, realtimeArgs(filters)...)
-	query += ` GROUP BY DATE_FORMAT(p.event_time,'%Y-%m-%d %H:%i:00') ORDER BY 1`
+	query += ` GROUP BY minute_bucket WITH ROLLUP`
 	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, fmt.Errorf("load realtime series: %w", err)
+		return Summary{}, nil, fmt.Errorf("load realtime traffic: %w", err)
 	}
 	defer rows.Close()
+	var summary Summary
 	actual := make(map[string]SeriesPoint)
 	for rows.Next() {
-		var key string
-		var pv, uv, ip, visits int64
-		if err := rows.Scan(&key, &pv, &uv, &ip, &visits); err != nil {
-			return nil, err
+		var minute sql.NullString
+		var point SeriesPoint
+		if err := rows.Scan(&minute, &point.PV, &point.UV, &point.IP, &point.Visits); err != nil {
+			return Summary{}, nil, err
 		}
-		actual[key] = SeriesPoint{PV: pv, UV: uv, IP: ip, Visits: visits}
+		if minute.Valid {
+			actual[minute.String] = point
+		} else {
+			summary = Summary{PV: point.PV, UV: point.UV, IP: point.IP, Visits: point.Visits}
+		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return Summary{}, nil, err
 	}
 	points := make([]SeriesPoint, 0, int(end.Sub(start)/bucket)+1)
 	cursor := start.UTC().Truncate(time.Minute)
@@ -1462,7 +1469,7 @@ func (s *Store) realtimeSeries(ctx context.Context, siteID int64, start, end tim
 		points = append(points, point)
 		cursor = cursor.Add(bucket)
 	}
-	return points, nil
+	return summary, points, nil
 }
 
 // Region 返回由 dimension_daily 支撑的地理位置和运营商数据行。
@@ -1531,23 +1538,33 @@ func (s *Store) Journey(ctx context.Context, filter Filter) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
-	from := " FROM page_views p"
-	if len(filters) > 0 {
-		if err := s.requireDetail(ctx, resolved, resolved.StartAt, resolved.EndAt); err != nil {
-			err = report.rowsError("rows", err)
-			return report, err
-		}
-		from = detailJoins
-	}
 	where, args, err := detailWhere(filter.SiteID, resolved.StartAt, resolved.EndAt, filters)
 	if err != nil {
 		return Report{}, err
 	}
-	rows, err := s.reader().QueryContext(ctx, `SELECT COALESCE(prev.path,''),p.path,COUNT(*)`+from+`
-		LEFT JOIN page_views prev ON prev.id=(SELECT p2.id FROM page_views p2 WHERE p2.site_id=p.site_id
-			AND p2.session_id=p.session_id AND p2.is_robot=0 AND (p2.event_time<p.event_time OR (p2.event_time=p.event_time AND p2.id<p.id))
-			ORDER BY p2.event_time DESC,p2.id DESC LIMIT 1)`+where+
-		" GROUP BY prev.path,p.path ORDER BY COUNT(*) DESC,p.path,prev.path LIMIT ? OFFSET ?", append(args, limit, offset)...)
+	var query string
+	if len(filters) == 0 {
+		// 窗口内按会话一次定位前页；仅每个会话的首条记录需要检查窗口开始之前的历史。
+		query = `WITH timeline AS (
+			SELECT p.id,p.session_id,LAG(p.id) OVER (PARTITION BY p.session_id ORDER BY p.event_time,p.id) previous_id
+			FROM page_views p` + where + `)
+			SELECT COALESCE(prev.path,''),p.path,COUNT(*) FROM timeline t JOIN page_views p ON p.id=t.id
+			LEFT JOIN page_views prev ON prev.id=COALESCE(t.previous_id,(
+				SELECT p2.id FROM page_views p2 WHERE p2.site_id=? AND p2.session_id=t.session_id
+				AND p2.is_robot=0 AND p2.event_time<? ORDER BY p2.event_time DESC,p2.id DESC LIMIT 1))`
+		args = append(args, filter.SiteID, resolved.StartAt.UTC())
+	} else {
+		if err := s.requireDetail(ctx, resolved, resolved.StartAt, resolved.EndAt); err != nil {
+			err = report.rowsError("rows", err)
+			return report, err
+		}
+		query = `SELECT COALESCE(prev.path,''),p.path,COUNT(*)` + detailJoins + `
+			LEFT JOIN page_views prev ON prev.id=(SELECT p2.id FROM page_views p2 WHERE p2.site_id=p.site_id
+				AND p2.session_id=p.session_id AND p2.is_robot=0 AND (p2.event_time<p.event_time OR (p2.event_time=p.event_time AND p2.id<p.id))
+				ORDER BY p2.event_time DESC,p2.id DESC LIMIT 1)` + where
+	}
+	query += " GROUP BY prev.path,p.path ORDER BY COUNT(*) DESC,p.path,prev.path LIMIT ? OFFSET ?"
+	rows, err := s.reader().QueryContext(ctx, query, append(args, limit, offset)...)
 	if err != nil {
 		return Report{}, fmt.Errorf("load journey rows: %w", err)
 	}
@@ -1693,21 +1710,31 @@ func (s *Store) IPReport(ctx context.Context, filter Filter) (Report, error) {
 		where += " AND p.ip_address LIKE ?"
 		args = append(args, "%"+escapeLike(ipFilter)+"%")
 	}
-	rows, err := s.reader().QueryContext(ctx, `SELECT p.ip_address,
-		COALESCE(MAX(d.country),MAX(p.country),''),COALESCE(MAX(d.region),MAX(p.region),''),COALESCE(MAX(d.isp),MAX(p.isp),''),
-		COUNT(DISTINCT p.visitor_key),COUNT(*),COUNT(*) OVER()`+from+`
-		LEFT JOIN ip_dimensions d ON d.site_id=p.site_id AND d.ip_address=p.ip_address`+where+`
-		GROUP BY p.ip_address
-		ORDER BY COUNT(*) DESC,p.ip_address ASC LIMIT ? OFFSET ?`,
-		append(args, limit, offset)...)
+	// 第一行携带越界页的总数。已有地址维度时用 NULL 跳过页面索引，只为缺少维度的地址查询历史地域。
+	rows, err := s.reader().QueryContext(ctx, `WITH hits AS (
+		SELECT p.ip_address,p.visitor_key,p.country,p.region,p.isp`+from+where+`), ranked AS (
+		SELECT ip_address,COUNT(DISTINCT visitor_key) uv,COUNT(*) pv,COUNT(*) OVER () total_rows,
+			ROW_NUMBER() OVER (ORDER BY COUNT(*) DESC,ip_address ASC) position
+		FROM hits GROUP BY ip_address)
+		SELECT a.ip_address,COALESCE(d.country,MAX(h.country),''),COALESCE(d.region,MAX(h.region),''),
+			COALESCE(d.isp,MAX(h.isp),''),a.uv,a.pv,a.total_rows,a.position
+		FROM ranked a LEFT JOIN ip_dimensions d ON d.site_id=? AND d.ip_address=a.ip_address
+		LEFT JOIN hits h ON h.ip_address=IF(d.ip_address IS NULL,a.ip_address,NULL)
+		WHERE a.position=1 OR (a.position>? AND a.position<=?)
+		GROUP BY a.position,a.ip_address,a.uv,a.pv,a.total_rows,d.country,d.region,d.isp ORDER BY a.position`,
+		append(args, filter.SiteID, offset, offset+limit)...)
 	if err != nil {
 		return Report{}, fmt.Errorf("load IP report: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var row ReportRow
-		if err := rows.Scan(&row.Key, &row.Country, &row.Province, &row.ISP, &row.UV, &row.PV, &totalRows); err != nil {
+		var position int
+		if err := rows.Scan(&row.Key, &row.Country, &row.Province, &row.ISP, &row.UV, &row.PV, &totalRows, &position); err != nil {
 			return Report{}, err
+		}
+		if position <= offset {
+			continue
 		}
 		row.Label = row.Key
 		row.IP = 1
@@ -1715,11 +1742,6 @@ func (s *Store) IPReport(ctx context.Context, filter Filter) (Report, error) {
 	}
 	if err := rows.Err(); err != nil {
 		return Report{}, err
-	}
-	if offset > 0 && len(report.Rows) == 0 {
-		if err := s.reader().QueryRowContext(ctx, "SELECT COUNT(DISTINCT p.ip_address)"+from+where, args...).Scan(&totalRows); err != nil {
-			return Report{}, fmt.Errorf("count empty IP report page: %w", err)
-		}
 	}
 	return report, nil
 }
@@ -1757,26 +1779,36 @@ func (s *Store) SpiderReport(ctx context.Context, filter Filter) (Report, error)
 	if err != nil {
 		return Report{}, err
 	}
-	query := `SELECT COALESCE(NULLIF(browser,''),'其他蜘蛛/爬虫'),COUNT(*),COUNT(DISTINCT path),` + spiderIPCount + `,
-		MIN(event_time),MAX(event_time)
+	query := `SELECT browser IS NULL,COALESCE(NULLIF(browser,''),'其他蜘蛛/爬虫'),types,crawls,pages,ips,first_at,last_at
+		FROM (SELECT browser,COUNT(DISTINCT browser) types,COUNT(*) crawls,COUNT(DISTINCT path) pages,
+			COUNT(DISTINCT CASE WHEN event_time>=? THEN NULLIF(ip_address,'') END) ips,
+			MIN(event_time) first_at,MAX(event_time) last_at
 		FROM page_views WHERE site_id=? AND event_time>=? AND event_time<? AND is_robot=1
-		GROUP BY browser ORDER BY COUNT(*) DESC,browser ASC LIMIT 100`
+		GROUP BY browser WITH ROLLUP) grouped
+		ORDER BY browser IS NULL DESC,crawls DESC,browser ASC LIMIT 101`
 	rows, err := s.reader().QueryContext(ctx, query, cutoff, filter.SiteID, resolved.StartAt.UTC(), resolved.EndAt.UTC())
 	if err != nil {
 		return Report{}, fmt.Errorf("load spider report: %w", err)
 	}
 	defer rows.Close()
+	report.Spider = &SpiderSummary{}
 	totalCrawls := int64(0)
 	for rows.Next() {
 		var row ReportRow
-		var first, last time.Time
-		if err := rows.Scan(&row.Label, &row.CrawlCount, &row.CrawlPages, &row.CrawlerIPs, &first, &last); err != nil {
+		var total bool
+		var types int64
+		var first, last sql.NullTime
+		if err := rows.Scan(&total, &row.Label, &types, &row.CrawlCount, &row.CrawlPages, &row.CrawlerIPs, &first, &last); err != nil {
 			return Report{}, err
+		}
+		if total {
+			*report.Spider = SpiderSummary{CrawlerTypes: types, CrawlCount: row.CrawlCount, CrawlPages: row.CrawlPages, CrawlerIPs: row.CrawlerIPs}
+			continue
 		}
 		row.Key = row.Label
 		row.Dimension = "spider"
-		row.StartedAt = first.UTC().Format(time.RFC3339Nano)
-		row.EndedAt = last.UTC().Format(time.RFC3339Nano)
+		row.StartedAt = first.Time.UTC().Format(time.RFC3339Nano)
+		row.EndedAt = last.Time.UTC().Format(time.RFC3339Nano)
 		totalCrawls += row.CrawlCount
 		report.Rows = append(report.Rows, row)
 	}
@@ -1786,24 +1818,7 @@ func (s *Store) SpiderReport(ctx context.Context, filter Filter) (Report, error)
 	for i := range report.Rows {
 		report.Rows[i].Share = share(report.Rows[i].CrawlCount, totalCrawls)
 	}
-	report.Spider, err = s.spiderSummary(ctx, filter.SiteID, resolved.StartAt, resolved.EndAt, cutoff)
-	if err != nil {
-		return Report{}, err
-	}
 	return report, nil
-}
-
-const spiderIPCount = `COUNT(DISTINCT CASE WHEN event_time>=? THEN NULLIF(ip_address,'') END)`
-
-func (s *Store) spiderSummary(ctx context.Context, siteID int64, start, end, cutoff time.Time) (*SpiderSummary, error) {
-	var summary SpiderSummary
-	err := s.reader().QueryRowContext(ctx, `SELECT COUNT(DISTINCT browser),COUNT(*),COUNT(DISTINCT path),`+spiderIPCount+`
-		FROM page_views WHERE site_id=? AND event_time>=? AND event_time<? AND is_robot=1`,
-		cutoff, siteID, start.UTC(), end.UTC()).Scan(&summary.CrawlerTypes, &summary.CrawlCount, &summary.CrawlPages, &summary.CrawlerIPs)
-	if err != nil {
-		return nil, fmt.Errorf("load spider summary: %w", err)
-	}
-	return &summary, nil
 }
 
 // Visitor 报表展示新老访客分布和回访信息。

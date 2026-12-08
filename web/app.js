@@ -108,7 +108,6 @@ const state = {
   reportPending: false,
   reportRequest: null,
   page: 1,
-  requestID: 0,
   expanded: new Set(["traffic"]),
   realtimeTimer: null,
   trackingSite: null,
@@ -116,7 +115,6 @@ const state = {
   baseURL: window.location.origin,
   globalSettings: null,
   retentionJob: null,
-  runtimeSettings: null,
   runtimeStatus: null,
   ipdbUpdate: null,
   ipdbTimer: null,
@@ -125,6 +123,7 @@ const state = {
   clearDataTimer: null,
   clearDataSiteID: null,
   settingsSuspended: false,
+  settingsSection: null,
 };
 
 const TIMEZONE_GROUPS = [
@@ -144,24 +143,39 @@ document.addEventListener("DOMContentLoaded", () => {
 window.addEventListener("popstate", route);
 window.addEventListener("pagehide", () => {
   state.settingsSuspended = true;
+  stopSettingsReads();
+  state.globalSettings = null;
+  for (const body of document.querySelectorAll("[data-settings-ready]")) {
+    body.dataset.revalidate = "true";
+    body.hidden = true;
+  }
+  stopReportRequest();
+  exportRequest?.abort();
   siteMetricsController?.abort();
   stopRealtime();
-  stopRuntimeStatusPolling();
-  window.clearTimeout?.(state.ipdbTimer);
   stopClearDataPolling();
 });
 window.addEventListener("pageshow", (event) => {
   state.settingsSuspended = false;
-  if (event.persisted && state.initialized && state.route === "sites") return route({ hydrate: false });
-  if (event.persisted && state.route === "realtime") loadReport();
-  if (event.persisted && state.route === "settings") {
-    startRuntimeStatusPolling();
-    refreshIPDBStatus(document.getElementById("ipdb-update-panel"), state.ipdbUpdate);
-    return Promise.all([refreshRuntimeStatus(), showRetentionJob()]);
-  }
+  if (!event.persisted || !state.initialized) return;
+  if (state.route === "sites") return route({ hydrate: false });
+  if (ROUTES[state.route].type === "report") return loadReport();
+  if (state.settingsSection) return activateSettingsSection(state.settingsSection, true);
+});
+document.addEventListener("visibilitychange", () => {
+  if (!state.initialized || state.settingsSuspended || !["runtime", "ipdb"].includes(state.settingsSection)) return;
+  if (document.hidden) stopSettingsReads();
+  else activateSettingsSection(state.settingsSection, true);
 });
 
 const REPORT_PAGE_SIZE = 20;
+// 这些报表的图和明细都来自 rows；未列出的报表沿用各自的完整响应。
+const TABLE_REPORTS = new Set([
+  "source", "engine", "external", "internal", "keyword", "source_rise", "page", "domain", "landing",
+  "region", "isp", "browser", "device", "os", "language", "resolution", "ip", "visitor",
+]);
+const RETENTION_FIELDS = {raw: "raw_event_retention_days", detail: "detail_retention_days",
+  aggregate: "aggregate_retention_days", ip: "ip_fact_retention_days", visitor: "visitor_retention_days"};
 const MAX_REPORT_PAGE = 500;
 const SITE_METRICS_FIRST_BATCH_SIZE = 12;
 const SITE_METRICS_BATCH_SIZE = 50;
@@ -169,30 +183,33 @@ const SITE_METRICS_CONCURRENCY = 2;
 const SITE_TOTAL_METRICS = ["pv", "uv", "ip", "visits"];
 const siteDailyMetrics = new WeakMap();
 let siteMetricsController;
+let settingsRead, settingsConfigRead, exportRequest;
 const metricNumber = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 0 });
 
 async function init() {
-  populateTimezoneSelects();
   try {
     const bootstrap = await api("/api/admin/bootstrap");
     state.sites = Array.isArray(bootstrap.sites) ? bootstrap.sites : [];
     state.account = bootstrap.user || null;
     state.deploymentAdmin = bootstrap.deployment_admin === true;
-    const settingsLink = document.getElementById("settings-link");
-    const settingsRoute = state.deploymentAdmin ? "settings" : "account";
-    settingsLink.href = routeURL(settingsRoute);
-    settingsLink.dataset.route = settingsRoute;
-    settingsLink.title = state.deploymentAdmin ? "打开全局设置" : "打开账号设置";
+    updateSettingsLink();
     state.baseURL = bootstrap.base_url || window.location.origin;
     let saved;
     try { saved = Number(localStorage.getItem("gostat.site")); } catch (_) {}
     state.site = state.sites.find((site) => Number(site.id) === saved) || state.sites[0] || null;
-    populateSiteChrome();
     state.initialized = true;
     await route();
   } catch (error) {
     if (!error.auth) renderPageState("error", "无法读取网站", error.message, "重新加载", init);
   }
+}
+
+function updateSettingsLink() {
+  const link = document.getElementById("settings-link");
+  const key = state.deploymentAdmin ? "settings" : "account";
+  link.href = routeURL(key);
+  link.dataset.route = key;
+  link.title = state.deploymentAdmin ? "打开全局设置" : "打开账号设置";
 }
 
 function populateTimezoneSelects() {
@@ -210,6 +227,7 @@ function populateTimezoneSelects() {
 function setTimezoneValue(id, value) {
   const select = document.getElementById(id);
   if (!select) return;
+  if (!select.options.length) populateTimezoneSelects();
   const timezone = value || "Asia/Shanghai";
   if (![...select.options].some((option) => option.value === timezone)) {
     select.insertAdjacentHTML("beforeend", `<optgroup label="已保存时区"><option value="${escapeAttr(timezone)}">${escapeHtml(timezone)}</option></optgroup>`);
@@ -227,6 +245,11 @@ function bindChrome() {
   document.getElementById("account-name").addEventListener("click", () => navigate("account"));
   document.addEventListener("click", (event) => {
     if (!event.target.closest(".site-switch")) closeSiteMenu();
+    const link = event.target.closest("a[data-route]");
+    if (link && state.initialized && !event.defaultPrevented && event.button === 0 && !event.ctrlKey && !event.metaKey && !event.shiftKey && !event.altKey) {
+      event.preventDefault();
+      navigate(link.dataset.route);
+    }
   });
   document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape") return;
@@ -289,6 +312,13 @@ function bindChrome() {
 }
 
 function handleSiteMenuClick(event) {
+  const site = event.target.closest("[data-site-id]");
+  if (site) {
+    selectSite(Number(site.dataset.siteId));
+    document.getElementById("site-switcher").focus();
+    route({ hydrate: false });
+    return;
+  }
   if (!event.target.closest('[data-action="open-add-site"]')) return;
   closeSiteMenu();
   openAddSite();
@@ -296,11 +326,9 @@ function handleSiteMenuClick(event) {
 
 async function route(options = {}) {
   if (!state.initialized) return;
-  state.requestID++;
-  state.reportRequest?.abort();
   stopRealtime();
-  stopRuntimeStatusPolling();
-  window.clearTimeout?.(state.ipdbTimer);
+  resetSettingsWorkspace();
+  exportRequest?.abort();
   setSidebar(false);
   closeSiteMenu();
   if (options.hydrate !== false) hydrateFromURL();
@@ -339,10 +367,10 @@ async function route(options = {}) {
   if (state.route !== previousRoute) window.scrollTo?.({ top: 0, left: 0, behavior: "auto" });
   if (state.route !== previousRoute && ROUTES[state.route].group) state.expanded.add(ROUTES[state.route].group);
   if (ROUTES[state.route].type !== "report") {
+    stopReportRequest();
     state.payload = null;
     state.payloadKey = "";
     state.realtimeDetailKey = null;
-    state.reportPending = false;
     document.getElementById("content").removeAttribute("aria-busy");
   }
   updateChrome();
@@ -351,14 +379,11 @@ async function route(options = {}) {
     return;
   }
   if (ROUTES[state.route].type === "settings") {
-    if (state.route === "settings") await loadGlobalSettings();
-    else {
-      renderSettingsView();
-      loadAccountAudit();
-    }
+    await renderSettingsView();
     return;
   }
   if (!state.sites.length) {
+    stopReportRequest();
     renderEmptySites();
     return;
   }
@@ -480,15 +505,11 @@ function populateSiteChrome() {
   document.getElementById("current-site-label").textContent = state.site.name;
   document.getElementById("site-switcher").title = `${state.site.name} · ${state.site.domain}`;
   document.getElementById("sidebar-footnote").textContent = state.site.timezone;
+}
+
+function renderSiteMenu() {
   const menu = document.getElementById("site-menu");
   menu.innerHTML = state.sites.map((site) => `<button type="button" data-site-id="${escapeAttr(site.id)}" class="${Number(site.id) === Number(state.site.id) ? "active" : ""}"><b>${escapeHtml(site.name)}</b><span>${escapeHtml(site.domain)}</span></button>`).join("") + `<button class="new-site" type="button" data-action="open-add-site">＋ 添加网站</button>`;
-  menu.querySelectorAll("[data-site-id]").forEach((button) => {
-    button.addEventListener("click", () => {
-      selectSite(Number(button.dataset.siteId));
-      document.getElementById("site-switcher").focus();
-      route({ hydrate: false });
-    });
-  });
 }
 
 function syncSiteLabels() {
@@ -535,7 +556,10 @@ function rememberSiteSelection() {
 function toggleSiteMenu() {
   const menu = document.getElementById("site-menu");
   const open = menu.hidden;
-  if (open) setSidebar(false);
+  if (open) {
+    renderSiteMenu();
+    setSidebar(false);
+  }
   menu.hidden = !open;
   document.getElementById("site-switcher").setAttribute("aria-expanded", String(open));
 }
@@ -630,20 +654,33 @@ function navIcon(id) {
   return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><g stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${paths[id] || paths.overview}</g></svg>`;
 }
 
-async function loadReport() {
-  const requestID = ++state.requestID;
-  state.reportRequest?.abort();
-  const controller = new AbortController();
-  state.reportRequest = controller;
-  const content = document.getElementById("content");
+function stopReportRequest() {
+  state.reportRequest?.controller.abort();
+  state.reportRequest = null;
+  state.reportPending = false;
+}
+
+function loadReport() {
   const report = ROUTES[state.route].report;
+  if (!state.initialized || !state.site || !report) return;
   const endpoint = report === "overview" ? "/api/admin/v2/overview" : `/api/admin/v2/report/${report}`;
   const url = `${endpoint}?${reportQuery()}`;
   const key = `${state.route}:${url}`;
+  syncReportURL();
+  if (state.reportRequest?.key === key) return state.reportRequest.done;
+  stopReportRequest();
+  const request = {key, controller: new AbortController()};
+  state.reportRequest = request;
+  request.done = readReport(request, report, url);
+  return request.done;
+}
+
+async function readReport(request, report, url) {
+  const { key, controller } = request;
+  const content = document.getElementById("content");
   const refreshing = state.payloadKey === key && Boolean(content.querySelector(".report-page"));
   const active = document.activeElement;
   const selector = content.contains(active) ? reportControlSelector(active) : "";
-  syncReportURL();
   state.reportPending = true;
   content.setAttribute("aria-busy", "true");
   if (!refreshing) {
@@ -654,7 +691,7 @@ async function loadReport() {
   }
   try {
     const payload = await api(url, { signal: controller.signal });
-    if (requestID !== state.requestID) return;
+    if (state.reportRequest !== request) return;
     state.payload = payload || {};
     state.payloadKey = key;
     renderReport(state.payload, refreshing);
@@ -664,14 +701,17 @@ async function loadReport() {
       else content.focus({ preventScroll: true });
     }
   } catch (error) {
-    if (requestID !== state.requestID || error.auth) return;
-    if (refreshing) {
+    if (state.reportRequest !== request || error.auth) return;
+    if (refreshing && ![403, 409].includes(error.status)) {
       const status = content.querySelector(".report-refresh-status");
       status.hidden = false;
       status.textContent = `刷新失败，仍显示上次结果（${payloadTime()}）。${error.message}`;
       const badge = content.querySelector(".live-badge");
       if (badge) badge.textContent = "等待下次刷新";
     } else {
+      if (report === "realtime") stopRealtime();
+      state.payload = null;
+      state.payloadKey = "";
       renderPageState("error", "报表加载失败", error.message, "重新加载", loadReport);
       const reset = document.createElement("button");
       reset.type = "button";
@@ -685,7 +725,7 @@ async function loadReport() {
       content.querySelector(".page-state").append(reset);
     }
   } finally {
-    if (requestID === state.requestID) {
+    if (state.reportRequest === request) {
       state.reportRequest = null;
       state.reportPending = false;
       content.removeAttribute("aria-busy");
@@ -710,7 +750,7 @@ function reportQuery() {
   const currentRoute = ROUTES[state.route];
   const { report } = currentRoute;
   const compare = report === "trend" ? state.compare || "none" : report === "source_rise" ? state.compare || "previous" : "none";
-  const metric = ["source", "engine", "external", "internal", "keyword", "recent_search"].includes(report) ? "visits" : report === "overview" ? "" : routeMetric(state.route, state.metric);
+  const metric = ["source", "engine", "external", "internal", "keyword", "recent_search"].includes(report) ? "visits" : ["overview", "trend"].includes(report) ? "" : routeMetric(state.route, state.metric);
   const params = new URLSearchParams({
     site_id: String(state.site.id),
     compare,
@@ -718,6 +758,7 @@ function reportQuery() {
     page_size: String(REPORT_PAGE_SIZE),
   });
   if (report === "overview") params.set("view", "dashboard");
+  if (TABLE_REPORTS.has(report)) params.set("view", "table");
   if (report !== "realtime") {
     params.set("start", state.range.start);
     params.set("end", state.range.end);
@@ -738,6 +779,7 @@ function reportQuery() {
     }
   }
   if (report === "ip" && filters.ip) params.set("ip", filters.ip);
+  params.sort();
   return params.toString();
 }
 
@@ -1449,7 +1491,7 @@ function summaryCell(label, value, metric = "") {
   const body = `<span>${escapeHtml(label)}</span><strong>${number(value)}</strong><small>${escapeHtml(rangeLabel())}</small>`;
   if (!metric) return `<div class="summary-cell">${body}</div>`;
   const active = state.metric === metric;
-  const action = state.route === "trend" ? "切换为" : "按此指标排序";
+  const action = ["overview", "trend"].includes(state.route) ? "切换图表指标" : "按此指标排序";
   return `<button class="summary-cell${active ? " active" : ""}" type="button" data-summary-metric="${metric}" aria-pressed="${active}" title="${action}">${body}</button>`;
 }
 
@@ -1749,13 +1791,13 @@ function trendDetailTable(rows, series, showComparison = state.compare !== "") {
 
 function settingsPageShell(isGlobal, body) {
   const related = isGlobal ? "account" : state.deploymentAdmin ? "settings" : "sites";
-  return `<div class="settings-page settings-console"><header class="page-heading"><h1>${ROUTES[isGlobal ? "settings" : "account"].label}</h1><a href="${escapeAttr(routeURL(related))}">${escapeHtml(ROUTES[related].label)}</a></header>${body}</div>`;
+  return `<div class="settings-page settings-console"><header class="page-heading"><h1>${ROUTES[isGlobal ? "settings" : "account"].label}</h1><a href="${escapeAttr(routeURL(related))}" data-route="${related}">${escapeHtml(ROUTES[related].label)}</a></header>${body}</div>`;
 }
 
 function renderSettingsView() {
   const isGlobal = state.route === "settings";
   document.getElementById("content").innerHTML = settingsPageShell(isGlobal, isGlobal ? globalSettingsPage() : accountSetting());
-  if (isGlobal) refreshIPDBStatus(document.getElementById("ipdb-update-panel"), state.ipdbUpdate);
+  return activateSettingsSection(isGlobal ? "retention" : "profile");
 }
 
 function settingsWorkspace(sections) {
@@ -1766,7 +1808,7 @@ function settingsWorkspace(sections) {
       </div>
       <select id="settings-section-select" aria-label="设置分区">${sections.map(([key, title]) => `<option value="${key}">${escapeHtml(title)}</option>`).join("")}</select>
     </div>
-    <div class="settings-panes">${sections.map(([key, , body], index) => `<div id="settings-pane-${key}" role="tabpanel" aria-labelledby="settings-tab-${key}" tabindex="0"${index ? " hidden" : ""}>${body}</div>`).join("")}</div>
+    <div class="settings-panes">${sections.map(([key, , body = ""], index) => `<div id="settings-pane-${key}" role="tabpanel" aria-labelledby="settings-tab-${key}" tabindex="0"${index ? " hidden" : ""}><div id="settings-notice-${key}" role="status" hidden></div><div id="settings-body-${key}">${body}</div></div>`).join("")}</div>
   </div>`;
 }
 
@@ -1786,6 +1828,7 @@ function selectSettingsSection(key) {
   if (workspace.getBoundingClientRect().top < (document.querySelector(".product-bar")?.offsetHeight || 0)) {
     workspace.scrollIntoView({ block: "start" });
   }
+  if (key !== state.settingsSection) return activateSettingsSection(key);
 }
 
 function handleSettingsTabKey(event) {
@@ -1801,14 +1844,9 @@ function handleSettingsTabKey(event) {
 }
 
 function globalSettingsPage() {
-  const settings = state.globalSettings?.retention || {};
-  const runtime = state.globalSettings?.runtime || {};
   return settingsWorkspace([
-    ["retention", "数据保存周期", retentionPanel(settings)],
-    ["runtime", "系统运行与限额", runtimeStatusPanel(runtime)],
-    ["connections", "服务连接", connectionSettingsPanel(state.runtimeSettings || {}, runtime)],
-    ["ipdb", "IP 库更新", ipdbUpdatePanel(state.ipdbUpdate || {})],
-    ["login", "后台登录入口", adminLoginPanel(state.globalSettings?.admin_login)],
+    ["retention", "数据保存周期"], ["runtime", "系统运行与限额"], ["connections", "服务连接"],
+    ["ipdb", "IP 库更新"], ["login", "后台登录入口"],
   ]);
 }
 
@@ -1853,7 +1891,7 @@ function connectionSettingsPanel(connections, runtime) {
         <label><span>IP 库文件路径</span><input id="runtime-geo-path" value="${escapeAttr(connections.geo_ipdb_path || runtime.geo_ipdb_path || "")}" required autocomplete="off"></label>
       </div></fieldset>
       <div id="runtime-checks" class="runtime-checks" aria-live="polite"></div>
-      <div class="settings-form-foot"><p>配置文件：${escapeHtml(runtime.runtime_config_path || "由 GOSTAT_RUNTIME_CONFIG_PATH 指定")}</p><div class="form-actions"><button class="outline-button" type="button" data-action="test-runtime-settings">测试连接</button><button class="solid-button" type="submit">测试并保存</button></div></div>
+      <div class="settings-form-foot"><p>配置文件：<span id="runtime-config-path">${escapeHtml(runtime.runtime_config_path || "由 GOSTAT_RUNTIME_CONFIG_PATH 指定")}</span></p><div class="form-actions"><button class="outline-button" type="button" data-action="test-runtime-settings">测试连接</button><button class="solid-button" type="submit">测试并保存</button></div></div>
     </form>
   </section>`;
 }
@@ -2000,23 +2038,15 @@ function auditTargetLabel(item) {
   return item.target_id ? `${label} #${item.target_id}` : label;
 }
 
-async function loadAccountAudit() {
-  const node = document.getElementById("account-audit");
-  if (!node) return;
-  try {
-    const payload = await api("/api/admin/audit");
-    const items = Array.isArray(payload.items) ? payload.items : [];
-    node.innerHTML = items.length
+function auditRows(payload) {
+  const items = Array.isArray(payload.items) ? payload.items : [];
+  return items.length
       ? items.map((item) => `<div class="audit-row"><b>${escapeHtml(auditActionLabel(item.action))}</b><span>${escapeHtml(auditTargetLabel(item))}</span><time>${escapeHtml(formatDateTime(item.created_at))}</time></div>`).join("")
       : '<span class="muted">暂时没有操作记录</span>';
-  } catch (error) {
-    const message = error.message || "操作记录读取失败，请稍后重试";
-    node.innerHTML = `<span class="muted">${escapeHtml(message)}</span>`;
-  }
 }
 
 function renderExportView() {
-  document.getElementById("content").innerHTML = `<div class="settings-page"><header class="page-heading"><div><h1>导出数据</h1><p>${escapeHtml(state.site.name)} · ${escapeHtml(state.site.timezone)}</p></div><a class="outline-button" href="${escapeAttr(routeURL("sites"))}">返回网站列表</a></header><section class="panel settings-panel"><div class="settings-panel-head"><div><h2>CSV 流量汇总</h2><p>导出 ${escapeHtml(rangeLabel())} 的 PV、UV、IP 与访问次数。</p></div><button type="button" class="solid-button" data-action="download-report">下载 CSV</button></div>${periodCountNote()}<p class="form-error" id="export-error" role="alert"></p></section></div>`;
+  document.getElementById("content").innerHTML = `<div class="settings-page"><header class="page-heading"><div><h1>导出数据</h1><p>${escapeHtml(state.site.name)} · ${escapeHtml(state.site.timezone)}</p></div><a class="outline-button" data-route="sites" href="${escapeAttr(routeURL("sites"))}">返回网站列表</a></header><section class="panel settings-panel"><div class="settings-panel-head"><div><h2>CSV 流量汇总</h2><p>导出 ${escapeHtml(rangeLabel())} 的 PV、UV、IP 与访问次数。</p></div><button type="button" class="solid-button" data-action="download-report">下载 CSV</button></div>${periodCountNote()}<p class="form-error" id="export-error" role="alert"></p></section></div>`;
 }
 
 function exportQuery() {
@@ -2031,13 +2061,17 @@ async function downloadReport(button) {
   errorNode.textContent = "";
   button.disabled = true;
   button.textContent = "正在生成";
+  const controller = new AbortController();
+  exportRequest?.abort();
+  exportRequest = controller;
   try {
-    const response = await apiResponse(`/api/admin/export?${exportQuery()}`, { headers: { Accept: "text/csv" } });
+    const response = await apiResponse(`/api/admin/export?${exportQuery()}`, { headers: { Accept: "text/csv" }, signal: controller.signal });
     const file = await response.blob();
-    if (button.isConnected) downloadFile(file, "gostat-report.csv");
+    if (button.isConnected && !controller.signal.aborted) downloadFile(file, "gostat-report.csv");
   } catch (error) {
-    if (!error.auth) errorNode.textContent = error.message;
+    if (button.isConnected && !controller.signal.aborted && !error.auth) errorNode.textContent = error.message;
   } finally {
+    if (exportRequest === controller) exportRequest = null;
     button.disabled = false;
     button.textContent = "下载 CSV";
   }
@@ -2057,12 +2091,14 @@ function renderSignedOutState(title, message) {
   state.initialized = false;
   state.settingsSuspended = true;
   document.querySelectorAll("dialog[open]").forEach((dialog) => dialog.close());
-  state.reportRequest?.abort();
+  stopReportRequest();
+  state.payload = null;
+  state.payloadKey = "";
+  resetSettingsWorkspace();
+  exportRequest?.abort();
   siteMetricsController?.abort();
   siteMetricsController = null;
   stopRealtime();
-  stopRuntimeStatusPolling();
-  window.clearTimeout?.(state.ipdbTimer);
   stopClearDataPolling();
   document.getElementById("content").innerHTML = `<section class="page-state"><h1>${escapeHtml(title)}</h1><p>${escapeHtml(message)}</p></section>`;
   document.title = `${title} · gostat`;
@@ -2322,8 +2358,9 @@ function hideChartTooltip(root) {
 function handleWorkspaceClick(event) {
   const settingsTab = event.target.closest("[data-settings-tab]");
   if (settingsTab) return selectSettingsSection(settingsTab.dataset.settingsTab);
+  if (event.target.closest('[data-action="retry-settings-section"]')) return refreshSettingsSection(true);
   if (event.target.closest("#retention-job-refresh")) return refreshRetentionJob();
-  if (event.target.closest('[data-action="refresh-runtime-status"]')) return refreshRuntimeStatus(true);
+  if (event.target.closest('[data-action="refresh-runtime-status"]')) return refreshRuntimeStatus();
   const updateIPDB = event.target.closest('[data-action="update-ipdb"]');
   if (updateIPDB) {
     changeIPDBUpdates(updateIPDB, "POST");
@@ -2373,20 +2410,23 @@ function handleWorkspaceClick(event) {
     return;
   }
   const chartMetric = event.target.closest("button[data-chart-metric]");
-  if (chartMetric) {
-    state.metric = chartMetric.dataset.chartMetric || "ip";
+  const summaryMetric = event.target.closest("[data-summary-metric]");
+  if (chartMetric || (summaryMetric && ["overview", "trend"].includes(state.route))) {
+    const metric = chartMetric?.dataset.chartMetric || summaryMetric?.dataset.summaryMetric;
+    if (!["ip", "uv", "pv", "visits"].includes(metric) || metric === state.metric) return;
+    state.metric = metric;
     syncReportURL();
-    if (state.route === "trend") loadReport();
-    else {
+    if (state.payload) {
       const status = document.querySelector(".report-refresh-status");
       renderReport(state.payload || {});
-      document.querySelector(".report-refresh-status").replaceWith(status);
-      document.querySelector(`button[data-chart-metric="${state.metric}"]`)?.focus({ preventScroll: true });
-    }
+      if (status) document.querySelector(".report-refresh-status").replaceWith(status);
+      document.querySelector(`[${chartMetric ? "data-chart-metric" : "data-summary-metric"}="${metric}"]`)?.focus({ preventScroll: true });
+    } else loadReport();
     return;
   }
   const realtimeWindow = event.target.closest("[data-realtime-window]");
   if (realtimeWindow) {
+    if (state.realtimeWindow === Number(realtimeWindow.dataset.realtimeWindow)) return;
     state.realtimeWindow = Number(realtimeWindow.dataset.realtimeWindow);
     syncReportURL();
     loadReport();
@@ -2407,9 +2447,9 @@ function handleWorkspaceClick(event) {
     loadReport();
     return;
   }
-  const summaryMetric = event.target.closest("[data-summary-metric]");
   if (summaryMetric) {
     const metric = summaryMetric.dataset.summaryMetric;
+    if (state.metric === metric && state.page === 1) return;
     if (["ip", "uv", "pv", "visits"].includes(metric)) {
       state.metric = metric;
       state.page = 1;
@@ -2448,6 +2488,7 @@ function handleWorkspaceClick(event) {
   }
   const visitor = event.target.closest("[data-visitor]");
   if (visitor) {
+    if (visitor.dataset.visitor === state.visitor && state.page === 1 && !state.visitsCursor) return;
     state.visitor = visitor.dataset.visitor;
     if (state.route === "trend") state.granularity = "";
     state.page = 1;
@@ -2480,54 +2521,161 @@ function readRealtimeFilters(form) {
   return filters;
 }
 
-async function loadGlobalSettings() {
-  const requestID = state.requestID;
-  const content = document.getElementById("content");
-  if (state.route === "settings" && content) {
-    content.innerHTML = settingsPageShell(true, '<div class="page-loader"><span class="loader-ring"></span><span>正在加载设置</span></div>');
+function stopSettingsReads(keepConfig = false) {
+  settingsRead?.controller.abort();
+  settingsRead = null;
+  if (!keepConfig) {
+    settingsConfigRead?.controller.abort();
+    settingsConfigRead = null;
   }
+  stopRuntimeStatusPolling();
+  window.clearTimeout?.(state.ipdbTimer);
+  state.ipdbTimer = null;
+}
+
+function resetSettingsWorkspace() {
+  stopSettingsReads();
+  state.settingsSection = null;
+  state.globalSettings = state.runtimeStatus = state.ipdbUpdate = state.retentionJob = null;
+}
+
+// 保存周期和登录入口来自同一个响应；切换这两个分区时沿用在途读取。
+function readSettingsConfig() {
+  if (state.globalSettings) return Promise.resolve(state.globalSettings);
+  if (!settingsConfigRead) {
+    const read = {controller: new AbortController()};
+    settingsConfigRead = read;
+    read.done = api("/api/admin/global-settings", {signal: read.controller.signal}).then(settings => {
+      if (settingsConfigRead === read) state.globalSettings = settings;
+      return settings;
+    }).finally(() => { if (settingsConfigRead === read) settingsConfigRead = null; });
+  }
+  return settingsConfigRead.done;
+}
+
+function applySettingsSave(values) {
+  if (state.globalSettings) {
+    Object.assign(state.globalSettings, values);
+    return true;
+  }
+  // 页面恢复时启动的读可能早于保存；让当前分区重新取得完整配置。
+  if (settingsConfigRead) {
+    stopSettingsReads();
+    activateSettingsSection(state.settingsSection, true);
+  }
+  return false;
+}
+
+function activateSettingsSection(key, fresh = false) {
+  stopSettingsReads(["retention", "login", "connections"].includes(key));
+  state.settingsSection = key;
+  if (state.settingsSuspended || key === "profile" || key === "password" ||
+      (document.hidden && ["runtime", "ipdb"].includes(key))) return;
+  if (key === "ipdb" && document.getElementById("ipdb-update-panel")?.dataset.saving) return;
+  settingsRead = {key, controller: new AbortController()};
+  return refreshSettingsSection(fresh);
+}
+
+function refreshSettingsSection(fresh = false) {
+  const read = settingsRead;
+  if (!read || state.settingsSuspended) return;
+  if (!read.pending) read.pending = readSettingsPane(read, fresh).finally(() => { read.pending = null; });
+  return read.pending;
+}
+
+function syncDraft(id, value) {
+  const input = document.getElementById(id);
+  if (!input || value == null) return;
+  if (input.value === input.defaultValue) input.value = String(value);
+  input.defaultValue = String(value);
+}
+
+async function readSettingsPane(read, fresh) {
+  const { key, controller } = read;
+  const body = document.getElementById(`settings-body-${key}`);
+  const notice = document.getElementById(`settings-notice-${key}`);
+  if (!body || !notice) return;
+  const active = () => settingsRead === read && body.isConnected && !controller.signal.aborted;
+  const options = {signal: controller.signal};
+  const first = !body.dataset.settingsReady;
+  const revalidate = Boolean(body.dataset.revalidate);
+  fresh ||= revalidate;
+  notice.hidden = !first && !revalidate;
+  if (!notice.hidden) notice.innerHTML = '<div class="page-loader"><span class="loader-ring"></span><span>正在加载设置</span></div>';
   try {
-    const [settings, runtime, ipdb, runtimeStatus] = await Promise.all([
-      api("/api/admin/global-settings"),
-      api("/api/admin/runtime-settings"),
-      api("/api/admin/ipdb-updates"),
-      api("/api/admin/runtime-status"),
-    ]);
-    if (requestID !== state.requestID) return;
-    state.globalSettings = settings;
-    state.runtimeSettings = runtime;
-    state.ipdbUpdate = ipdb;
-    state.runtimeStatus = runtimeStatus;
-    if (state.route === "settings") {
-      renderSettingsView();
-      updateRuntimeStatusPanel(runtimeStatus);
+    if (key === "retention" || key === "login") {
+      const settings = await readSettingsConfig();
+      if (!active()) return;
+      if (key === "retention") {
+        if (first) body.innerHTML = retentionPanel(settings.retention);
+        else if (fresh) {
+          for (const [id, name] of Object.entries(RETENTION_FIELDS)) syncDraft("global-retention-" + id, settings.retention[name]);
+        }
+      } else if (first) body.innerHTML = adminLoginPanel(settings.admin_login);
+      else if (fresh) {
+        syncDraft("admin-login-suffix", settings.admin_login?.suffix || "");
+        updateAdminLoginPreview();
+      }
+    } else if (key === "connections") {
+      if (first || revalidate) {
+        const connections = await api("/api/admin/runtime-settings", options);
+        if (!active()) return;
+        const runtime = state.globalSettings?.runtime || state.runtimeStatus?.process || {};
+        if (first) body.innerHTML = connectionSettingsPanel(connections, runtime);
+        else {
+          for (const [id, value] of Object.entries({"db-host": connections.database?.host, "db-port": connections.database?.port,
+            "db-name": connections.database?.name, "db-user": connections.database?.user, "redis-host": connections.redis?.host,
+            "redis-port": connections.redis?.port, "redis-db": connections.redis?.db, "geo-path": connections.geo_ipdb_path || runtime.geo_ipdb_path})) syncDraft("runtime-" + id, value);
+          document.getElementById("runtime-restart-status").hidden = !connections.restart_required;
+        }
+        body.dataset.settingsReady = "true";
+        delete body.dataset.revalidate;
+        body.hidden = false;
+        notice.hidden = true;
+      }
+      // 表单先可用；配置文件说明可独立重试，不重建表单或丢失草稿。
+      const runtime = state.globalSettings?.runtime || state.runtimeStatus?.process;
+      const configPath = runtime?.runtime_config_path || (!state.globalSettings && (await readSettingsConfig()).runtime?.runtime_config_path);
+      if (!active()) return;
+      if (configPath) document.getElementById("runtime-config-path").textContent = configPath;
+    } else if (key === "runtime") {
+      const status = await api("/api/admin/runtime-status", options);
+      if (!active()) return;
+      state.runtimeStatus = status;
+      if (first) body.innerHTML = runtimeStatusPanel();
+      updateRuntimeStatusPanel(status);
       startRuntimeStatusPolling();
-      await showRetentionJob(settings.config_version);
+    } else if (key === "ipdb") {
+      const status = await api("/api/admin/ipdb-updates", options);
+      if (!active()) return;
+      if (first) body.innerHTML = ipdbUpdatePanel(status);
+      refreshIPDBStatus(document.getElementById("ipdb-update-panel"), status);
+    } else if (key === "audit") {
+      const audit = document.getElementById("account-audit");
+      audit.textContent = "";
+      notice.hidden = false;
+      notice.textContent = "正在读取操作记录";
+      const payload = await api("/api/admin/audit", options);
+      if (!active()) return;
+      audit.innerHTML = auditRows(payload);
     }
+    body.dataset.settingsReady = "true";
+    delete body.dataset.revalidate;
+    body.hidden = false;
+    notice.hidden = true;
+    if (key === "retention") await showRetentionJob(state.globalSettings.config_version);
   } catch (error) {
-    if (!error.auth && requestID === state.requestID && state.route === "settings") {
-      renderPageState("error", "设置读取失败", error.message, "重新加载", loadGlobalSettings);
-    }
+    if (!active() || error.auth) return;
+    notice.hidden = false;
+    const stale = !first && !body.hidden && ["runtime", "ipdb"].includes(key) ? "刷新失败，仍显示上次数据。" : "";
+    notice.innerHTML = `<p class="form-error">${escapeHtml(stale + (error.message || "读取失败"))} <button type="button" class="text-button" data-action="retry-settings-section">重试</button></p>`;
+    if (key === "runtime" && !first) startRuntimeStatusPolling();
+    if (key === "ipdb" && !first) scheduleIPDBPoll();
   }
 }
 
-async function refreshRuntimeStatus(manual = false) {
-  if (state.settingsSuspended || state.route !== "settings") return;
-  const requestID = state.requestID;
-  const button = document.querySelector('[data-action="refresh-runtime-status"]');
-  if (button?.disabled) return;
-  if (button) button.disabled = true;
-  try {
-    const status = await api("/api/admin/runtime-status");
-    if (!state.settingsSuspended && state.requestID === requestID) updateRuntimeStatusPanel(status);
-  } catch (error) {
-    if (state.settingsSuspended || state.requestID !== requestID) return;
-    if (manual) toast(error.message, true);
-    const updated = document.getElementById("runtime-live-updated");
-    if (updated) updated.textContent = "刷新失败，显示上次数据";
-  } finally {
-    if (button?.isConnected) button.disabled = false;
-  }
+function refreshRuntimeStatus() {
+  if (state.settingsSection === "runtime" && !document.hidden) return refreshSettingsSection(true);
 }
 
 function updateRuntimeStatusPanel(status) {
@@ -2579,7 +2727,7 @@ function updateRuntimeStatusPanel(status) {
 
 function startRuntimeStatusPolling() {
   stopRuntimeStatusPolling();
-  if (state.route !== "settings") return;
+  if (state.settingsSection !== "runtime" || state.settingsSuspended || document.hidden) return;
   state.runtimeTimer = window.setInterval(() => {
     if (!document.hidden) refreshRuntimeStatus();
   }, 10000);
@@ -2629,9 +2777,12 @@ async function saveAdminLoginSuffix(form) {
       body: JSON.stringify({ suffix }),
     });
     if (!form.isConnected) return;
-    state.globalSettings.admin_login = response;
-    input.value = response.suffix || "";
-    document.getElementById("admin-login-url").textContent = response.login_url || targetURL;
+    applySettingsSave({admin_login: response});
+    input.defaultValue = response.suffix || "";
+    if (input.value.trim() === suffix) {
+      input.value = input.defaultValue;
+      document.getElementById("admin-login-url").textContent = response.login_url || targetURL;
+    } else updateAdminLoginPreview();
     toast(response.suffix ? "后台登录后缀已保存并立即生效" : "已恢复默认登录地址 /login");
   } catch (error) {
     if (form.isConnected && !error.auth) toast(error.message, true);
@@ -2660,7 +2811,7 @@ async function saveRuntimeLimits(form) {
   try {
     await api("/api/admin/runtime-limits", { method: "PUT", body: JSON.stringify(payload) });
     toast("访问限流设置已保存并立即生效");
-    await refreshRuntimeStatus();
+    if (form.isConnected && state.settingsSection === "runtime") await activateSettingsSection("runtime", true);
   } catch (error) {
     toast(error.message, true);
   } finally {
@@ -2677,21 +2828,16 @@ function showRetentionJob(id) {
 async function refreshRetentionJob() {
   const task = state.retentionJob;
   const button = document.getElementById("retention-job-refresh");
-  if (!button?.isConnected || state.settingsSuspended || !task || task.loading) return;
+  const read = settingsRead;
+  if (!button?.isConnected || read?.key !== "retention" || !task || task.loading) return;
   const details = document.getElementById("retention-job-details");
   const message = document.getElementById("retention-job-message");
   task.loading = true;
   button.hidden = false;
   button.disabled = true;
   message.textContent = "正在读取清理进度";
-  const current = () => button.isConnected && !state.settingsSuspended && state.retentionJob === task;
+  const current = () => button.isConnected && settingsRead === read && state.retentionJob === task;
   try {
-    if (task.id == null) {
-      // 恢复的浏览器页面可能早于在其他标签页中保存的策略。
-      const settings = await api("/api/admin/global-settings");
-      if (!current()) return;
-      task.id = settings.config_version;
-    }
     if (button.dataset.jobId !== String(task.id)) {
       button.dataset.jobId = String(task.id);
       details.innerHTML = "";
@@ -2702,7 +2848,7 @@ async function refreshRetentionJob() {
       message.textContent = task.id === 0 ? "当前没有需要执行的清理任务" : "服务端未返回清理任务编号，请刷新页面后重试";
       return;
     }
-    const job = await api(`/api/admin/retention-jobs/${encodeURIComponent(task.id)}`);
+    const job = await api(`/api/admin/retention-jobs/${encodeURIComponent(task.id)}`, {signal: read.controller.signal});
     if (!current()) return;
     details.innerHTML = retentionJobDetails(job);
     message.textContent = "";
@@ -2727,7 +2873,6 @@ function retentionJobDetails(job) {
 
 function refreshIPDBStatus(panel, status) {
   if (!panel?.isConnected || state.settingsSuspended) return;
-  clearTimeout(state.ipdbTimer);
   state.ipdbUpdate = status;
   const details = panel.querySelector("#ipdb-update-status");
   const html = ipdbStatusDetails(status);
@@ -2735,31 +2880,53 @@ function refreshIPDBStatus(panel, status) {
   const button = panel.querySelector('[data-action="update-ipdb"]');
   button.disabled = status.running;
   button.textContent = status.running ? "正在检查更新" : "检查更新";
-  document.getElementById("runtime-geo-ready").textContent = status.build_time ? "已加载" : "未加载";
-  state.ipdbTimer = setTimeout(async () => {
-    if (!panel.isConnected || state.settingsSuspended) return;
-    try {
-      refreshIPDBStatus(panel, await api("/api/admin/ipdb-updates"));
-    } catch (error) {
-      if (!error.auth) refreshIPDBStatus(panel, status);
-    }
-  }, status.running ? 1500 : 30000);
+  const interval = panel.querySelector("#ipdb-interval");
+  if (interval && status.interval_hours != null) {
+    const draft = interval.value;
+    const previous = [...interval.options].find(option => option.defaultSelected) || interval.options[0];
+    const clean = draft === previous.value;
+    for (const option of interval.options) option.defaultSelected = Number(option.value) === status.interval_hours;
+    interval.value = clean ? String(status.interval_hours) : draft;
+  }
+  if (state.settingsSection === "ipdb") scheduleIPDBPoll();
+}
+
+function scheduleIPDBPoll() {
+  window.clearTimeout?.(state.ipdbTimer);
+  const read = settingsRead;
+  if (read?.key !== "ipdb" || document.hidden) return;
+  state.ipdbTimer = window.setTimeout(() => {
+    if (settingsRead === read && !document.hidden) refreshSettingsSection(true);
+  }, state.ipdbUpdate?.running ? 1500 : 30000);
 }
 
 async function changeIPDBUpdates(button, method, data) {
   const panel = button.closest("#ipdb-update-panel");
-  button.disabled = true;
+  if (button.disabled || panel.dataset.saving) return;
+  panel.dataset.saving = "true";
+  stopSettingsReads();
+  const check = panel.querySelector('[data-action="update-ipdb"]');
+  const save = panel.querySelector('button[type="submit"]');
+  check.disabled = save.disabled = true;
+  let status;
   try {
     const options = { method };
     if (data) options.body = JSON.stringify(data);
-    const status = await api("/api/admin/ipdb-updates", options);
-    refreshIPDBStatus(panel, status);
+    status = await api("/api/admin/ipdb-updates", options);
     if (panel.isConnected && method === "PUT") toast("IP 地址库自动更新设置已保存");
   } catch (error) {
-    button.disabled = false;
-    if (panel.isConnected) toast(error.message, true);
+    if (panel.isConnected && !error.auth) toast(error.message, true);
   } finally {
-    if (method === "PUT") button.disabled = false;
+    delete panel.dataset.saving;
+    save.disabled = false;
+    check.disabled = Boolean((status || state.ipdbUpdate)?.running);
+    if (panel.isConnected && state.settingsSection === "ipdb" && !state.settingsSuspended && !document.hidden) {
+      if (status && !document.getElementById("settings-body-ipdb").dataset.revalidate) {
+        settingsRead = {key: "ipdb", controller: new AbortController()};
+        document.getElementById("settings-notice-ipdb").hidden = true;
+        refreshIPDBStatus(panel, status);
+      } else activateSettingsSection("ipdb", true);
+    }
   }
 }
 
@@ -2779,6 +2946,7 @@ async function checkRuntimeSettings(form, save) {
     if (!form.isConnected) return;
     renderRuntimeChecks(response.checks || []);
     if (save) {
+      form.querySelectorAll('input:not([type="password"]):not([type="checkbox"])').forEach(input => { input.defaultValue = input.value; });
       form.querySelectorAll('input[type="password"]').forEach((input) => { input.value = ""; input.disabled = false; });
       form.querySelectorAll('.runtime-clear input').forEach((input) => { input.checked = false; });
       document.getElementById("runtime-restart-status").hidden = !response.restart_required;
@@ -2936,13 +3104,8 @@ async function saveGlobalRetention(event) {
   const form = event.target;
   const button = form.querySelector('button[type="submit"]');
   if (button.disabled) return;
-  const payload = {
-    raw_event_retention_days: Number(document.getElementById("global-retention-raw").value),
-    detail_retention_days: Number(document.getElementById("global-retention-detail").value),
-    aggregate_retention_days: Number(document.getElementById("global-retention-aggregate").value),
-    ip_fact_retention_days: Number(document.getElementById("global-retention-ip").value),
-    visitor_retention_days: Number(document.getElementById("global-retention-visitor").value),
-  };
+  const payload = Object.fromEntries(Object.entries(RETENTION_FIELDS).map(([id, name]) =>
+    [name, Number(document.getElementById("global-retention-" + id).value)]));
   if (payload.detail_retention_days < payload.raw_event_retention_days) {
     toast("访问会话明细不能短于原始访问事件", true);
     return;
@@ -2951,7 +3114,8 @@ async function saveGlobalRetention(event) {
     toast("有限的统计汇总周期不能短于访问会话明细", true);
     return;
   }
-  const current = state.globalSettings.retention;
+  const current = state.globalSettings?.retention;
+  if (!current) return;
   const changed = Object.entries(payload).filter(([key, days]) => days !== current[key]);
   if (!changed.length) {
     toast("数据保存周期没有变化");
@@ -2964,9 +3128,11 @@ async function saveGlobalRetention(event) {
   try {
     const response = await api("/api/admin/global-settings", { method: "PUT", body: JSON.stringify(payload) });
     if (!form.isConnected) return;
-    Object.assign(state.globalSettings, response);
+    for (const [id, name] of Object.entries(RETENTION_FIELDS)) {
+      document.getElementById("global-retention-" + id).defaultValue = String(response.retention?.[name] ?? payload[name]);
+    }
     toast("数据保存周期已更新");
-    return showRetentionJob(response.job_id ?? response.config_version);
+    if (applySettingsSave(response)) return showRetentionJob(response.job_id ?? response.config_version);
   } catch (error) {
     if (form.isConnected && !error.auth) toast(error.message, true);
   } finally {
@@ -3005,6 +3171,7 @@ function openSiteConfig(id) {
 }
 
 function openAddSite() {
+  if (!document.getElementById("new-site-timezone").options.length) populateTimezoneSelects();
   openDialog("add-site-dialog");
 }
 
@@ -3240,7 +3407,11 @@ function completeSiteDataClear() {
   closeDialog("clear-site-data-dialog");
   toast("站点统计数据已清空");
   if (state.route === "sites") loadSiteMetrics(state.clearDataSiteID);
-  else loadReport();
+  else if (ROUTES[state.route].type === "report" && Number(state.site?.id) === Number(state.clearDataSiteID)) {
+    stopReportRequest();
+    state.payloadKey = "";
+    loadReport();
+  }
 }
 
 function failSiteDataClear() {
@@ -3676,9 +3847,11 @@ async function apiResponse(url, options = {}) {
   let response;
   try {
     response = await fetch(url, { ...options, headers, credentials: "same-origin" });
-  } catch {
+  } catch (error) {
+    if (options.signal?.aborted) throw error;
     throw new Error("无法连接统计服务");
   }
+  options.signal?.throwIfAborted();
   if (response.status === 401) {
     renderSignedOutState("登录已过期", "为避免暴露后台登录后缀，页面不会自动跳转。请打开您保存的后台登录地址。");
     const error = new Error("登录已过期");
@@ -3687,8 +3860,16 @@ async function apiResponse(url, options = {}) {
   }
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
+    options.signal?.throwIfAborted();
+    if (response.status === 403 && state.deploymentAdmin && (body.error === "deployment_admin_required" ||
+        (method === "GET" && /^\/api\/admin\/(?:global-settings|runtime-settings|runtime-status|ipdb-updates|retention-jobs)(?:\/|$)/.test(url)))) {
+      state.deploymentAdmin = false;
+      updateSettingsLink();
+      if (state.route === "settings") navigate("account", {replace: true});
+    }
     const requestID = body.request_id ? `（请求编号：${body.request_id}）` : "";
     const error = new Error((body.message || body.error || `请求失败（${response.status}）`) + requestID);
+    error.status = response.status;
     error.body = body;
     throw error;
   }

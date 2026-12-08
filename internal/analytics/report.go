@@ -95,6 +95,7 @@ type Filter struct {
 	Cursor      string    `json:"cursor,omitempty"`
 	Now         time.Time `json:"-"`
 	Dashboard   bool      `json:"-"`
+	TableView   bool      `json:"-"`
 
 	// 控制台 API 接受的查询筛选条件。值为空表示全部。
 	Source      string `json:"source,omitempty"`

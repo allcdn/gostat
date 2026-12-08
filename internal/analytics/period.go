@@ -176,9 +176,13 @@ func (s *Store) periodBuckets(ctx context.Context, siteID int64, start, end time
 		return nil, err
 	}
 	if len(filters) == 0 && width != 1 {
-		err = s.mergeArchivedIPs(ctx, siteID, start, end, width, positions, buckets)
+		for _, bucket := range buckets {
+			if bucket.Coverage.Accuracy != "exact" {
+				return buckets, s.mergeArchivedIPs(ctx, siteID, start, end, width, positions, buckets)
+			}
+		}
 	}
-	return buckets, err
+	return buckets, nil
 }
 
 func periodIdentityQuery(siteID int64, start, end time.Time, width int, filters []dimensionFilter, classify bool) (string, []any) {

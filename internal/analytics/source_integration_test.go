@@ -169,6 +169,16 @@ func TestSourceAnalysisRecentSearchRiseAndInternalPath(t *testing.T) {
 			fallbackRows["Google"].Accuracy != "exact" || len(fallbackEngines.Warnings) != 0 {
 			t.Fatalf("fallback search engines = %+v", fallbackEngines.Rows)
 		}
+		f := filter
+		f.PageSize, f.TableView = 1, true
+		for _, page := range []int{2, 3} {
+			f.Page = page
+			r, err := store.V2Report(ctx, ReportEngine, f)
+			if err != nil || len(r.Warnings) != 0 || (page == 2 && (len(r.Rows) != 1 || r.Rows[0].Key != fallbackEngines.Rows[1].Key)) ||
+				(page == 3 && len(r.Rows) != 0) {
+				t.Fatalf("engine fallback page %d: rows=%+v, warnings=%v, err=%v", page, r.Rows, r.Warnings, err)
+			}
+		}
 	})
 	t.Run("long ranges retain available engine aggregates", func(t *testing.T) {
 		longRange := filter

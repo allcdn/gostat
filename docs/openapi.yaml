@@ -134,12 +134,17 @@ paths:
         支持来源、客户端、地区、浏览器、系统、搜索词和新老访客筛选。两类报表的续页请求沿用原筛选并传回 next_cursor。
         recent_search 也接受已有的 page 页码，无游标时返回匹配的记录总数。
         其余使用页码的报表按各自支持的维度和排序查询。查询和概览共享按用户计的限流额度。
+        常用聚合报表可复用 30 秒内的服务端快照，命中保留原 updated_at。实时访客、访问明细、最近搜索和 IP 明细不使用快照。
       parameters:
         - name: reportType
           in: path
           required: true
           description: 枚举列出规范化名称。解析器会去首尾空白并转为小写。
           schema: {$ref: '#/components/schemas/ReportType'}
+        - name: view
+          in: query
+          schema: {type: string, enum: [full, table, dashboard], default: full}
+          description: full 保留完整接口。table 为不展示时间序列的页面省去序列查询，series 返回空数组，汇总、排行和分页不变。trend 和 realtime 必须使用 full；overview 仅接受 full 或 dashboard。
         - {$ref: '#/components/parameters/SiteID'}
         - {$ref: '#/components/parameters/Start'}
         - {$ref: '#/components/parameters/End'}
@@ -181,6 +186,8 @@ paths:
       responses:
         '200':
           description: 根据 type 读取相应模块。unavailable 中列出的模块须按原因显示不可用。
+          headers:
+            X-Gostat-Cache: {$ref: '#/components/headers/ReportCache'}
           content:
             application/json: {schema: {$ref: '#/components/schemas/Report'}}
         '400': {$ref: '#/components/responses/InvalidQuery'}
@@ -188,6 +195,10 @@ paths:
         '403': {$ref: '#/components/responses/SiteForbidden'}
         '404':
           description: unknown_report，报表类型不存在。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '409':
+          description: site_data_clearing，清空期间不读取该站点的报表。
           content:
             application/json: {schema: {$ref: '#/components/schemas/Error'}}
         '429': {$ref: '#/components/responses/RateLimited'}

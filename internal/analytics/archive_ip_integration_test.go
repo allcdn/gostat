@@ -121,4 +121,22 @@ func TestArchiveAndLiveIPOverlap(t *testing.T) {
 	if report.Summary.IP != 1 || report.Summary.PV != 1 || report.Coverage.Reason == "archived_ip" {
 		t.Fatalf("filtered summary %+v coverage %+v", report.Summary, report.Coverage)
 	}
+	// 草图使用原始字节，旧数据中的大小写必须分别计数。另一个周桶的指纹不进入首周。
+	for _, sample := range []struct {
+		day int
+		key string
+	}{{2, "B"}, {3, "b"}, {8, "next"}} {
+		event := fmt.Sprintf("extra-%d", sample.day)
+		err := repo.ApplyPageView(ctx, mariadb.IngestEvent{SiteID: id, Timezone: loc.String(), Time: old.AddDate(0, 0, sample.day).UTC(),
+			EventID: event, PageViewID: event, SessionKey: event, VisitorKey: event, IPHash: sample.key, IPVersion: 4,
+			Host: "archive.invalid", Path: "https://archive.invalid/", SourceType: "direct"})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.Device, f.End = "", old.AddDate(0, 0, 8).Format(dateLayout)
+	report, err = store.V2Report(ctx, ReportTrend, f)
+	if err != nil || report.Summary.IP != 5 || len(report.Series) != 2 || report.Series[0].IP != 4 || report.Series[1].IP != 1 {
+		t.Fatalf("archive union across weeks: summary=%+v series=%+v err=%v", report.Summary, report.Series, err)
+	}
 }

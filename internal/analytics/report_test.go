@@ -316,7 +316,7 @@ func TestRealtimeFiltersAreBoundedAndEscaped(t *testing.T) {
 		Keyword:     "统计",
 		Source:      "google.com",
 		EntryPath:   "/pricing",
-	})
+	}, time.Time{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -340,20 +340,42 @@ func TestRealtimeFiltersAreBoundedAndEscaped(t *testing.T) {
 		t.Fatalf("IP filter = %q, want %q", got, want)
 	}
 	for _, condition := range []realtimeFilter{address, sessions[7], hits[7]} {
-		if !strings.Contains(condition.SQL, "ip_address") || !strings.Contains(condition.SQL, "event_time>=?") ||
+		if !strings.Contains(condition.SQL, "ip_address") || !strings.Contains(condition.SQL, "event_time>=CAST(? AS DATETIME(6))") ||
 			strings.Contains(condition.SQL, "ip_hash") || condition.Args[0] != window.Start {
 			t.Fatalf("unbounded address expression: %q", condition.SQL)
 		}
 	}
+	for _, condition := range []realtimeFilter{address, sessions[7]} {
+		if !strings.Contains(condition.SQL, "event_time<CAST(? AS DATETIME(6))") || condition.Args[1] != window.End {
+			t.Fatal("address lookup did not respect the window end")
+		}
+	}
 
-	if _, err := realtimeFilters(Filter{VisitorType: "returning"}); !errors.Is(err, ErrInvalidFilter) {
+	if _, err := realtimeFilters(Filter{VisitorType: "returning"}, time.Time{}); !errors.Is(err, ErrInvalidFilter) {
 		t.Fatalf("invalid visitor type error = %v, want ErrInvalidFilter", err)
 	}
-	if _, err := realtimeFilters(Filter{Host: strings.Repeat("a", 256)}); !errors.Is(err, ErrInvalidFilter) {
+	if _, err := realtimeFilters(Filter{Host: strings.Repeat("a", 256)}, time.Time{}); !errors.Is(err, ErrInvalidFilter) {
 		t.Fatalf("oversized host error = %v, want ErrInvalidFilter", err)
 	}
 	if _, err := validateIPReportFilter(strings.Repeat("1", 46)); !errors.Is(err, ErrInvalidFilter) {
 		t.Fatalf("oversized IP filter error = %v, want ErrInvalidFilter", err)
+	}
+}
+
+func TestTableViewResolvesGranularityWithoutReadingSeries(t *testing.T) {
+	f := Filter{SiteID: 1, Start: "2026-11-07", End: "2026-12-06", Granularity: "weekly", TableView: true}
+	r, err := resolveFilter(f, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := Report{Type: ReportIP}
+	store := &Store{}
+	if err := store.fillSeries(t.Context(), &report, r); err != nil || report.Granularity != "week" || report.Series == nil || len(report.Series) != 0 {
+		t.Fatalf("table granularity=%q series=%v err=%v", report.Granularity, report.Series, err)
+	}
+	r.Granularity = "unsupported"
+	if err := store.fillSeries(t.Context(), &report, r); !errors.Is(err, ErrInvalidSort) {
+		t.Fatalf("invalid table granularity: %v", err)
 	}
 }
 

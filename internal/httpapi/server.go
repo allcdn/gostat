@@ -192,11 +192,18 @@ func (s *Server) static() http.Handler {
 var dummyPasswordHash = []byte("$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy")
 
 func serveFiles(fsys fs.FS) http.Handler {
-	type asset struct {
+	type representation struct {
 		data   []byte
-		mime   string
 		etag   string
 		length string
+	}
+	describe := func(data []byte) representation {
+		return representation{data: data, etag: fmt.Sprintf(`"%x"`, sha256.Sum256(data)), length: strconv.Itoa(len(data))}
+	}
+	type asset struct {
+		mime     string
+		identity representation
+		gzip     func() (representation, error)
 	}
 	var cache sync.Map // 缓存中只会存入不可变嵌入式文件系统中已存在的文件。
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -216,29 +223,77 @@ func serveFiles(fsys fs.FS) http.Handler {
 				http.NotFound(w, r)
 				return
 			}
-			contentType := http.DetectContentType(data)
+			a := &asset{identity: describe(data)}
 			switch {
 			case strings.HasSuffix(name, ".css"):
-				contentType = "text/css; charset=utf-8"
+				a.mime = "text/css; charset=utf-8"
 			case strings.HasSuffix(name, ".js"):
-				contentType = "application/javascript; charset=utf-8"
+				a.mime = "application/javascript; charset=utf-8"
 			}
-			cached, _ = cache.LoadOrStore(name, &asset{data, contentType, fmt.Sprintf(`"%x"`, sha256.Sum256(data)), strconv.Itoa(len(data))})
+			if a.mime == "" {
+				a.mime = http.DetectContentType(data)
+			} else {
+				a.gzip = sync.OnceValues(func() (representation, error) {
+					encoded, err := gzipAsset(data)
+					if err != nil {
+						return representation{}, err
+					}
+					return describe(encoded), nil
+				})
+			}
+			cached, _ = cache.LoadOrStore(name, a)
 		}
 		a := cached.(*asset)
+		rep := a.identity
+		rangeHeader := r.Header.Get("Range")
+		encoding := "identity"
+		if a.gzip != nil {
+			w.Header().Add("Vary", "Accept-Encoding")
+			preferIdentity := rangeHeader != ""
+			if preferIdentity {
+				ifRange := strings.TrimSpace(r.Header.Get("If-Range"))
+				preferIdentity = ifRange == "" || ifRange == a.identity.etag
+			}
+			encoding = assetEncoding(r.Header.Values("Accept-Encoding"), preferIdentity)
+			switch encoding {
+			case "":
+				http.Error(w, "no acceptable encoding", http.StatusNotAcceptable)
+				return
+			case "gzip":
+				var err error
+				rep, err = a.gzip()
+				if err != nil {
+					http.Error(w, "asset encoding failed", http.StatusInternalServerError)
+					return
+				}
+				// 多段响应本身不是 gzip 流；客户端选择 gzip 时发送完整压缩内容。
+				if strings.Contains(rangeHeader, ",") {
+					r = r.Clone(r.Context())
+					r.Header.Del("Range")
+					rangeHeader = ""
+				}
+			}
+		}
 		w.Header().Set("Content-Type", a.mime)
-		w.Header().Set("ETag", a.etag)
+		w.Header().Set("ETag", rep.etag)
 		if r.URL.Query().Get("v") != "" {
 			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		} else {
 			w.Header().Set("Cache-Control", "public, max-age=300")
 		}
-		if r.Method == http.MethodGet && r.Header.Get("Range") == "" && r.Header.Get("If-Match") == "" && r.Header.Get("If-None-Match") == "" {
-			w.Header().Set("Content-Length", a.length)
-			_, _ = w.Write(a.data)
+		if r.Method == http.MethodGet && rangeHeader == "" && r.Header.Get("If-Match") == "" && r.Header.Get("If-None-Match") == "" {
+			if encoding == "gzip" {
+				w.Header().Set("Content-Encoding", "gzip")
+			}
+			w.Header().Set("Accept-Ranges", "bytes")
+			w.Header().Set("Content-Length", rep.length)
+			_, _ = w.Write(rep.data)
 			return
 		}
-		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(a.data))
+		if encoding == "gzip" {
+			w = gzipAssetResponseWriter{w}
+		}
+		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(rep.data))
 	})
 }
 
@@ -611,27 +666,27 @@ func randomSiteKey() (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
-func (s *Server) siteFromQuery(w http.ResponseWriter, r *http.Request) (domain.Site, error) {
+func (s *Server) siteFromQuery(w http.ResponseWriter, r *http.Request) (domain.Site, int64, error) {
 	u := userFrom(r)
 	siteID, err := intQuery(r, "site_id")
 	if err != nil {
 		jsonError(w, http.StatusBadRequest, "invalid_site", "站点参数无效")
-		return domain.Site{}, err
+		return domain.Site{}, 0, err
 	}
-	site, err := s.Store.SiteForUser(r.Context(), u.ID, siteID)
+	site, version, err := s.Store.ReportSiteForUser(r.Context(), u.ID, siteID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			jsonError(w, http.StatusForbidden, "forbidden", "无权访问该站点")
 		} else {
 			jsonError(w, http.StatusServiceUnavailable, "site_lookup_unavailable", "站点信息暂时不可用")
 		}
-		return domain.Site{}, err
+		return domain.Site{}, 0, err
 	}
-	return site, nil
+	return site, version, nil
 }
 
 func (s *Server) export(w http.ResponseWriter, r *http.Request) {
-	site, err := s.siteFromQuery(w, r)
+	site, _, err := s.siteFromQuery(w, r)
 	if err != nil {
 		return
 	}

@@ -35,7 +35,7 @@ func realtimeAddressConditions(live Range, cutoff time.Time, ip string, filters 
 		start = live.Start.UTC()
 	}
 	from := ` FROM page_views ip_view WHERE ip_view.site_id=s.site_id AND ip_view.session_id=s.id
-		AND ip_view.is_robot=0 AND ip_view.event_time>=? AND ip_view.event_time<?`
+		AND ip_view.is_robot=0 AND ip_view.event_time>=CAST(? AS DATETIME(6)) AND ip_view.event_time<CAST(? AS DATETIME(6))`
 	args := []any{start, live.End.UTC()}
 	sessions, hits = filters, filters
 	if ip != "" {
@@ -43,7 +43,7 @@ func realtimeAddressConditions(live Range, cutoff time.Time, ip string, filters 
 		from += " AND ip_view.ip_address LIKE ?"
 		args = append(args, pattern)
 		sessions = append(slices.Clone(filters), realtimeFilter{SQL: "EXISTS (SELECT 1" + from + ")", Args: args})
-		hits = append(slices.Clone(filters), realtimeFilter{SQL: "p.event_time>=? AND p.ip_address LIKE ?", Args: []any{start, pattern}})
+		hits = append(slices.Clone(filters), realtimeFilter{SQL: "p.event_time>=CAST(? AS DATETIME(6)) AND p.ip_address LIKE ?", Args: []any{start, pattern}})
 	}
 	address = realtimeFilter{SQL: "COALESCE((SELECT ip_view.ip_address" + from + " ORDER BY ip_view.event_time DESC,ip_view.id DESC LIMIT 1),'')", Args: args}
 	return address, sessions, hits

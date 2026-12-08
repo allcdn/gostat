@@ -7,6 +7,15 @@ import (
 	"time"
 )
 
+// MariaDB 的时间比较最多精确到微秒。对 [start,end) 的两个参数向上取整，避免截断改变边界记录的归属。
+func sqlTimeBound(at time.Time) time.Time {
+	bound := at.UTC().Truncate(time.Microsecond)
+	if bound.Before(at) {
+		return bound.Add(time.Microsecond)
+	}
+	return bound
+}
+
 // 在夏令时切换时匹配昨天的本地时刻。若春季跳时导致该时刻不存在，则使用切换时刻；若秋季重复该时刻，则优先选择偏移量匹配的时刻。
 func yesterdayAtNow(now time.Time) time.Time {
 	start := dateAt(now, now.Location()).AddDate(0, 0, -1)
@@ -130,10 +139,11 @@ func (s *Store) partialSummary(ctx context.Context, siteID int64, start, end tim
 	}
 	edgesCovered := true
 	for _, edge := range edges {
+		from, until := sqlTimeBound(edge.Start), sqlTimeBound(edge.End)
 		terms = append(terms, `SELECT k.kind,CONVERT(IF(k.kind='v',p.visitor_key,p.ip_hash) USING ascii) AS identity_key,0 AS full_hour,1 AS edge_pv
 			FROM page_views p CROSS JOIN (SELECT 'v' AS kind UNION ALL SELECT 'i') k
 			WHERE p.site_id=? AND p.event_time>=? AND p.event_time<? AND p.is_robot=0 AND (k.kind='v' OR p.ip_hash<>'')`)
-		args = append(args, siteID, edge.Start.UTC(), edge.End.UTC())
+		args = append(args, siteID, from, until)
 		var visits, rawPV, hourPV, rawVisits, hourVisits, erasedIP int64
 		hour := edge.Start.UTC().Truncate(time.Hour)
 		err = s.reader().QueryRowContext(ctx, `SELECT
@@ -143,8 +153,8 @@ func (s *Store) partialSummary(ctx context.Context, siteID int64, start, end tim
 			COALESCE((SELECT visits FROM hourly_metrics WHERE site_id=? AND bucket_hour=?),0),
 			EXISTS(SELECT 1 FROM page_views WHERE site_id=? AND ip_hash='' AND event_time>=? AND event_time<? AND is_robot=0)
 			FROM sessions s WHERE s.site_id=? AND s.started_at>=? AND s.started_at<? AND s.is_robot=0`,
-			edge.Start.UTC(), edge.End.UTC(), siteID, hour, hour.Add(time.Hour), siteID, hour, siteID, hour,
-			siteID, edge.Start.UTC(), edge.End.UTC(), siteID, hour, hour.Add(time.Hour)).Scan(&visits, &rawVisits, &rawPV, &hourPV, &hourVisits, &erasedIP)
+			from, until, siteID, hour, hour.Add(time.Hour), siteID, hour, siteID, hour,
+			siteID, from, until, siteID, hour, hour.Add(time.Hour)).Scan(&visits, &rawVisits, &rawPV, &hourPV, &hourVisits, &erasedIP)
 		if err != nil {
 			return Summary{}, err
 		}
@@ -157,7 +167,8 @@ func (s *Store) partialSummary(ctx context.Context, siteID int64, start, end tim
 		if classify {
 			classCounts = `COUNT(CASE WHEN f.first_valid_at>=? AND f.first_valid_at<? THEN 1 END),COUNT(CASE WHEN f.first_valid_at<? THEN 1 END)`
 			join = firstSeenForIdentity
-			args = append([]any{start.UTC(), end.UTC(), start.UTC()}, args...)
+			from, until := sqlTimeBound(start), sqlTimeBound(end)
+			args = append([]any{from, until, from}, args...)
 			args = append(args, siteID)
 		}
 		query := `SELECT COUNT(CASE WHEN a.kind='v' THEN 1 END),COUNT(CASE WHEN a.kind='i' THEN 1 END),
@@ -214,7 +225,7 @@ func (s *Store) cardSummary(ctx context.Context, siteID int64, start, end time.T
 	var sessions, bounces, closed, duration int64
 	err = s.reader().QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(page_views=1),0),COUNT(ended_at),
 		COALESCE(SUM(IF(ended_at IS NULL,0,duration_ms)),0) FROM sessions
-		WHERE site_id=? AND started_at>=? AND started_at<? AND is_robot=0`, siteID, start.UTC(), end.UTC()).
+		WHERE site_id=? AND started_at>=? AND started_at<? AND is_robot=0`, siteID, sqlTimeBound(start), sqlTimeBound(end)).
 		Scan(&sessions, &bounces, &closed, &duration)
 	if sessions > 0 {
 		out.BounceRate, out.AvgDuration = bounceRate(bounces, sessions), averageDuration(duration, closed)

@@ -154,6 +154,7 @@ test("设置分区在桌面和手机之间同步，切换后保留表单草稿",
   assert.equal(await page.getByText(/^(系统管理|设置分区)$/).count(), 0);
   await readable(page.getByRole("tab", { selected: true }), "浅色选中的设置分区");
   await page.locator("#global-retention-detail").fill("205");
+  assert.deepEqual(requests, ["bootstrap", "global-settings"]);
   await tabs.first().press("ArrowDown");
   assert.equal(await pane.getAttribute("id"), "settings-pane-runtime");
   await page.locator("#runtime-limit-login").fill("900");
@@ -185,6 +186,174 @@ test("设置分区在桌面和手机之间同步，切换后保留表单草稿",
   await active.press("Home");
   assert.equal(await page.locator("#global-retention-detail").inputValue(), "205");
   assert.equal(requests.filter(key => key === "global-settings").length, 1);
+});
+
+test("慢配置不阻塞连接表单，实时分区只在可见时轮询，撤权后移除全局设置", async (t) => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  const requests = [];
+  const count = name => requests.filter(key => key === name).length;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  t.after(release);
+  let revoked = false;
+  await openDashboard(page, "/settings/general", async (route, path) => {
+    const key = path.split("/").pop();
+    requests.push(key);
+    if (key === "bootstrap") return route.fulfill({json: {user: {username: "owner"}, deployment_admin: true}});
+    if (key === "global-settings") {
+      await gate;
+      return route.fulfill({json: {retention: {}, config_version: 0, runtime: {runtime_config_path: "/private/config"}}});
+    }
+    if (key === "runtime-settings") return route.fulfill({json: {database: {host: "db"}}});
+    if (key === "runtime-status") {
+      if (revoked) return route.fulfill({status: 403, json: {error: "deployment_admin_required"}});
+      if (count(key) === 1) return route.fulfill({status: 503, json: {message: "运行信息暂不可用"}});
+      return route.fulfill({json: {limits: {login_rate_per_minute: 100}, counts: {sites: count(key)}}});
+    }
+    if (key === "ipdb-updates") return route.fulfill({json: {interval_hours: 24, version: "版本 " + count(key)}});
+    if (key === "audit") {
+      if (count(key) === 1) return route.fulfill({status: 503, json: {message: "审计暂不可用"}});
+      if (count(key) === 3) return route.fulfill({status: 401});
+      return route.fulfill({json: {items: [{action: "site.update", target_type: "site", target_id: 9}]}});
+    }
+    return route.fulfill({status: 404});
+  });
+  const tab = key => page.locator('[data-settings-tab="' + key + '"]');
+  await page.locator("#settings-notice-retention").getByText("正在加载设置").waitFor();
+  await tab("connections").click();
+  const host = page.locator("#runtime-db-host");
+  await host.fill("draft.example");
+  assert.deepEqual(requests, ["bootstrap", "global-settings", "runtime-settings"]);
+  assert.equal(await page.locator("#global-retention-form").count(), 0);
+  release();
+  await page.locator("#runtime-config-path").getByText("/private/config").waitFor();
+  assert.equal(await host.inputValue(), "draft.example");
+  await page.clock.install();
+  await tab("runtime").click();
+  const pane = page.getByRole("tabpanel");
+  await pane.getByText(/运行信息暂不可用/).waitFor();
+  await pane.getByRole("button", {name: "重试"}).click();
+  await page.locator("#runtime-site-count").getByText("2", {exact: true}).waitFor();
+  await page.locator("#runtime-limit-login").fill("500");
+  await page.clock.fastForward(10000);
+  await page.locator("#runtime-site-count").getByText("3", {exact: true}).waitFor();
+  assert.equal(await page.locator("#runtime-limit-login").inputValue(), "500");
+  await tab("ipdb").click();
+  await pane.getByText("版本 1", {exact: true}).waitFor();
+  await page.locator("#ipdb-interval").selectOption("72");
+  await page.clock.fastForward(30000);
+  await pane.getByText("版本 2", {exact: true}).waitFor();
+  assert.equal(await page.locator("#ipdb-interval").inputValue(), "72");
+  assert.equal(count("runtime-status"), 3);
+  await tab("connections").click();
+  await page.clock.fastForward(30000);
+  assert.equal(count("ipdb-updates"), 2);
+  assert.equal(await host.inputValue(), "draft.example");
+  revoked = true;
+  await tab("runtime").click();
+  await page.getByRole("heading", {name: "账号信息"}).waitFor();
+  assert.equal(new URL(page.url()).pathname, "/settings/account");
+  assert.equal(await host.count(), 0);
+  assert.equal(await page.locator("#settings-link").getAttribute("data-route"), "account");
+  await tab("password").click();
+  await page.locator("#password-current").fill("draft-password");
+  assert.equal(count("audit"), 0);
+  await tab("audit").click();
+  await pane.getByText(/审计暂不可用/).waitFor();
+  await pane.getByRole("button", {name: "重试"}).click();
+  await pane.getByText("修改网站设置").waitFor();
+  await tab("password").click();
+  assert.equal(await page.locator("#password-current").inputValue(), "draft-password");
+  await tab("audit").click();
+  await page.getByRole("heading", {name: "登录已过期"}).waitFor();
+  await page.clock.fastForward(30000);
+  assert.equal(await tab("audit").count(), 0);
+  assert.equal(count("audit"), 3);
+  assert.equal(count("runtime-status"), 4);
+  assert.equal(count("ipdb-updates"), 2);
+  assert.equal(count("bootstrap"), 1);
+});
+
+test("趋势切指标复用序列，筛选与分页请求真实条件，导出只在点击后读取", async (t) => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(5000);
+  const calls = [], sites = [{id: 7, name: "主站", domain: "main.example", timezone: "UTC"},
+    {id: 8, name: "分站", domain: "other.example", timezone: "UTC"}];
+  const list = key => calls.filter(call => call.key === key);
+  await openDashboard(page, "/analysis/traffic/trend", async (route, path) => {
+    const key = path.split("/").pop();
+    const params = new URL(route.request().url()).searchParams;
+    calls.push({key, params});
+    if (key === "bootstrap") return route.fulfill({json: {sites, user: {username: "viewer"}}});
+    const values = {ip: 7, pv: 18, uv: 12, visits: 14, compare_ip: 7, compare_pv: 9, compare_uv: 4, compare_visits: 7};
+    if (key === "trend") return route.fulfill({json: {summary: values, rows: [{...values, label: "时间桶"}],
+      series: [{...values, start: "2026-11-01T00:00:00Z", end: "2026-11-01T01:00:00Z"}]}});
+    if (key === "page") {
+      const offset = (Number(params.get("page")) - 1) * 20;
+      return route.fulfill({json: {summary: values, total: 22,
+        rows: Array.from({length: Math.min(20, 22 - offset)}, (_, i) => ({...values,
+          key: "/guide/" + (offset + i + 1), label: "受访样本 " + (offset + i + 1)}))}});
+    }
+    if (key === "overview") {
+      if (list(key).length === 2) return route.fulfill({status: 409, json: {error: "site_data_clearing", message: "站点数据正在清空"}});
+      return route.fulfill({json: {summary: values, overview: {top_pages: [{key: "/guide", label: "旧快照页面", pv: 18}]}}});
+    }
+    if (key === "export") {
+      if (list(key).length === 1) return route.fulfill({status: 503, json: {message: "生成暂不可用"}});
+      return route.fulfill({contentType: "text/csv", body: "date,pv,uv,ip,visits\n2026-11-01,18,12,7,14\n"});
+    }
+    return route.fulfill({status: 404});
+  });
+  await page.locator('[data-chart-metric="pv"]').click();
+  assert.equal(new URL(page.url()).searchParams.get("metric"), "pv");
+  assert.equal(list("trend").length, 1);
+  await page.locator("[data-compare-control]").selectOption("previous");
+  const detail = page.locator(".trend-detail-table");
+  await detail.getByText("+100.00%").waitFor();
+  await page.locator('[data-summary-metric="uv"]').click();
+  await detail.getByText("+200.00%").waitFor();
+  assert.equal(list("trend").length, 2);
+  await page.locator('[data-visitor="new"]').click();
+  await detail.waitFor();
+  assert.equal(list("trend").length, 3);
+  assert.equal(list("trend")[2].params.get("visitor"), "new");
+  assert.ok(list("trend").every(call => !call.params.has("view")));
+  await page.locator("#site-switcher").click();
+  await page.locator('#site-menu [data-site-id="8"]').click();
+  await detail.waitFor();
+  assert.equal(list("trend").at(-1).params.get("site_id"), "8");
+  await page.locator('[data-nav-section="content"]').click();
+  await page.locator('[data-nav-key="pages"]').click();
+  await page.getByText("受访样本 1", {exact: true}).waitFor();
+  await page.locator('[data-report-page="2"]').click();
+  await page.getByText("受访样本 21", {exact: true}).waitFor();
+  assert.deepEqual(list("page").map(c => c.params.get("view")), ["table", "table"]);
+  assert.equal(list("page")[1].params.get("site_id"), "8");
+  await page.locator('[data-nav-key="overview"]').click();
+  const oldRow = page.locator(".rank-table td").filter({hasText: "旧快照页面"});
+  await oldRow.waitFor();
+  await page.getByRole("button", {name: "刷新概况"}).click();
+  await page.getByText("站点数据正在清空", {exact: true}).waitFor();
+  assert.equal(await oldRow.count(), 0);
+  assert.ok(await page.getByRole("button", {name: "重新加载"}).isVisible());
+  assert.ok(list("overview").every(call => call.params.get("view") === "dashboard"));
+  await page.locator('[data-nav-key="export"]').click();
+  const download = page.getByRole("button", {name: "下载 CSV"});
+  await download.waitFor();
+  assert.equal(list("export").length, 0);
+  await download.click();
+  await page.getByRole("alert").getByText("生成暂不可用").waitFor();
+  const complete = page.waitForEvent("download");
+  await download.click();
+  assert.equal((await complete).suggestedFilename(), "gostat-report.csv");
+  assert.equal(list("export").length, 2);
+  assert.equal(list("export")[1].params.get("site_id"), "8");
+  assert.equal(list("bootstrap").length, 1);
 });
 
 for (const [colorScheme, width] of [["light", 1280], ["dark", 320]]) {

@@ -187,7 +187,7 @@ func (s *Store) siteMetricsDailyToday(ctx context.Context, ids []int64, start, e
 	var args []any
 	window := func(column string, from, until time.Time) string {
 		args = append(args, idArgs...)
-		args = append(args, from.UTC(), until.UTC())
+		args = append(args, sqlTimeBound(from), sqlTimeBound(until))
 		return " WHERE site_id IN (" + marks + ") AND " + column + ">=? AND " + column + "<?"
 	}
 	hours, edges := fullHours(start, end)
@@ -207,7 +207,7 @@ func (s *Store) siteMetricsDailyToday(ctx context.Context, ids []int64, start, e
 			FROM sessions`+window("started_at", edge.Start, edge.End)+" AND is_robot=0 GROUP BY site_id")
 	}
 	// 两天覆盖新旧时区的本地日期差；刚改过配置的站点保守回退。毫秒相同也走精确的排他边界。
-	args = append(args, day, start.UTC(), end.UTC().Truncate(time.Millisecond), !start.Before(applied.Time), applied.Time, start.AddDate(0, 0, -2).UTC(), end.UTC(), start.AddDate(0, 0, 1).UTC())
+	args = append(args, day, start.UTC(), end.UTC().Truncate(time.Millisecond), !start.Before(applied.Time), applied.Time, start.AddDate(0, 0, -2).UTC(), sqlTimeBound(end), start.AddDate(0, 0, 1).UTC())
 	// 演示数据可能存在截止点之后的明细；按候选站点索引查到第一条即可排除，不汇总所有未来事件。
 	rows, err := s.reader().QueryContext(ctx, `SELECT d.site_id,d.pv,d.uv,d.ip,d.visits FROM (
 		SELECT site_id,SUM(pv) pv,SUM(visits) visits,MAX(lo_uv) lo_uv,SUM(hi_uv) hi_uv,MAX(lo_ip) lo_ip,SUM(hi_ip) hi_ip,MAX(gap) gap
@@ -259,7 +259,7 @@ func (s *Store) siteMetricsPartial(ctx context.Context, ids []int64, start, end 
 	}
 	for _, edge := range edges {
 		members = append(members, `SELECT site_id,CONVERT(visitor_key USING ascii) visitor,CONVERT(NULLIF(ip_hash,'') USING ascii) ip_key,1 edge_pv
-			FROM page_views`+scope("is_robot=0 AND event_time>=? AND event_time<?", edge.Start.UTC(), edge.End.UTC()))
+			FROM page_views`+scope("is_robot=0 AND event_time>=? AND event_time<?", sqlTimeBound(edge.Start), sqlTimeBound(edge.End)))
 	}
 	if len(members) > 0 {
 		counts = append(counts, `SELECT site_id,SUM(edge_pv),COUNT(DISTINCT visitor),COUNT(DISTINCT ip_key),0 FROM (`+
@@ -267,7 +267,7 @@ func (s *Store) siteMetricsPartial(ctx context.Context, ids []int64, start, end 
 	}
 	for _, edge := range edges {
 		counts = append(counts, `SELECT site_id,0,0,0,COUNT(*) FROM sessions`+
-			scope("is_robot=0 AND started_at>=? AND started_at<?", edge.Start.UTC(), edge.End.UTC())+" GROUP BY site_id")
+			scope("is_robot=0 AND started_at>=? AND started_at<?", sqlTimeBound(edge.Start), sqlTimeBound(edge.End))+" GROUP BY site_id")
 	}
 	rows, err := s.reader().QueryContext(ctx, strings.Join(counts, " UNION ALL "), args...)
 	if err != nil {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"reflect"
 	"strconv"
 	"testing"
 	"time"
@@ -26,7 +27,7 @@ func TestCachedSiteListAndDashboard(t *testing.T) {
 	_, session := reportTestSession(t, store)
 	client := redis.NewClient(&redis.Options{Addr: addr, DB: 11, ContextTimeoutEnabled: true, MaxRetries: -1})
 	defer client.Close()
-	cache := reportcache.New(client, ns)
+	cache := NewReportCache(client, ns)
 	s := &Server{Store: store, ReportCache: cache}
 	handler, ctx := s.Handler(), t.Context()
 	site, err := store.SiteForUser(ctx, 1, 1)
@@ -74,9 +75,49 @@ func TestCachedSiteListAndDashboard(t *testing.T) {
 		}
 		return v
 	}
+	path := func(kind string) string {
+		return "/api/admin/v2/report/" + kind + "?site_id=1&start=" + yesterday.Format(time.DateOnly) + "&end=" + yesterday.Format(time.DateOnly)
+	}
+	aggregate := func(query string) analytics.Report {
+		t.Helper()
+		var v analytics.Report
+		if err := json.Unmarshal(get(query, 200), &v); err != nil || v.UpdatedAt.IsZero() {
+			t.Fatalf("标准报表无效：%v", err)
+		}
+		return v
+	}
 	add("first")
 	a, b := list("1"), report("dashboard")
+	sourceTable := path("source") + "&view=table"
+	source := aggregate(sourceTable)
+	if lastCache != reportcache.Miss || len(source.Series) != 0 || len(source.Rows) == 0 {
+		t.Fatal("来源表格视图应首次回源且不查询时间序列")
+	}
+	if hit := aggregate(sourceTable); lastCache != reportcache.Hit || !reflect.DeepEqual(hit, source) {
+		t.Fatal("普通报表未复用包含原截止时间的完整结果")
+	}
+	if full := aggregate(path("source")); lastCache != reportcache.Miss || len(full.Series) == 0 || !reflect.DeepEqual(full.Rows, source.Rows) || !reflect.DeepEqual(full.Summary, source.Summary) {
+		t.Fatal("完整来源报表错误复用表格视图，或表格数据与完整视图不一致")
+	}
+	trendPath := path("trend")
+	trend := aggregate(trendPath)
+	if lastCache != reportcache.Miss || len(trend.Series) == 0 || len(trend.Rows) == 0 {
+		t.Fatal("首次趋势缺少实际序列或明细")
+	}
 	add("second")
+	if hit := aggregate(trendPath); lastCache != reportcache.Hit || !reflect.DeepEqual(hit, trend) || hit.Summary.PV != 1 {
+		t.Fatal("趋势快照更新了截止时间或计数")
+	}
+	if filtered := aggregate(trendPath + "&compare=previous"); lastCache != reportcache.Miss || filtered.Summary.PV != 2 {
+		t.Fatal("对比选项错误复用了普通趋势数据")
+	}
+	for _, kind := range []string{"ip", "visits", "recent_search", "realtime"} {
+		aggregate(path(kind))
+		if lastCache != reportcache.Bypass {
+			t.Fatalf("%s 不应写入或读取共享快照", kind)
+		}
+	}
+	get(trendPath+"&view=table", http.StatusBadRequest)
 	if hit := list("1"); lastCache != reportcache.Hit || !hit.UpdatedAt.Equal(a.UpdatedAt) || hit.Sites[0].Yesterday.PV != 1 {
 		t.Fatalf("列表命中未保留原数据和截止时间: %+v", hit)
 	}
@@ -99,6 +140,9 @@ func TestCachedSiteListAndDashboard(t *testing.T) {
 	if hit := report("dashboard"); lastCache != reportcache.Miss || hit.Summary.PV != 2 {
 		t.Fatal("保存策略换代后仍命中旧概况")
 	}
+	if out := aggregate(trendPath); lastCache != reportcache.Miss || out.Summary.PV != 2 {
+		t.Fatal("新保存策略仍复用旧趋势")
+	}
 	second, err := store.CreateSite(ctx, 1, "Second", "second.test", "UTC", "second-site")
 	if err != nil {
 		t.Fatal(err)
@@ -117,19 +161,23 @@ func TestCachedSiteListAndDashboard(t *testing.T) {
 		t.Fatal("列表缓存向已撤销权限的用户展示了数据")
 	}
 	get(overview+"&view=dashboard", http.StatusForbidden)
+	get(trendPath, http.StatusForbidden)
 	if _, err := store.DB().ExecContext(ctx, "INSERT INTO site_members(site_id,user_id,role,created_at) VALUES(1,1,'owner',UTC_TIMESTAMP(3))"); err != nil {
 		t.Fatal(err)
 	}
 	// Redis 读写失败只跳过缓存，不把异常当作零值或延长旧快照寿命。
 	down := redis.NewClient(&redis.Options{Addr: addr, DB: 11})
 	_ = down.Close()
-	handler = (&Server{Store: store, ReportCache: reportcache.New(down, ns)}).Handler()
+	handler = (&Server{Store: store, ReportCache: NewReportCache(down, ns)}).Handler()
 	add("third")
 	if hit := list("1"); lastCache != reportcache.Bypass || hit.Sites[0].Yesterday.PV != 3 {
 		t.Fatal("Redis 不可用时列表没有回退到数据库")
 	}
 	if hit := report("dashboard"); lastCache != reportcache.Bypass || hit.Summary.PV != 3 {
 		t.Fatal("Redis 不可用时概况没有回退到数据库")
+	}
+	if out := aggregate(trendPath); lastCache != reportcache.Bypass || out.Summary.PV != 3 {
+		t.Fatal("Redis 不可用时趋势没有回退到数据库")
 	}
 	handler = s.Handler()
 	confirm, _ := json.Marshal(map[string]string{"confirmation": site.Domain})
@@ -140,6 +188,7 @@ func TestCachedSiteListAndDashboard(t *testing.T) {
 		t.Fatal("清空期间不应展示旧统计")
 	}
 	get(overview+"&view=dashboard", http.StatusConflict)
+	get(trendPath, http.StatusConflict)
 	if res := adminRequest(handler, "DELETE", "/api/admin/sites/"+id, session, "", true); res.Code != http.StatusNoContent || len(list(id).Sites) != 0 {
 		t.Fatal("删除后不应通过列表缓存访问该站点")
 	}

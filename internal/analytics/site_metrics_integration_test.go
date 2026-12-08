@@ -71,9 +71,10 @@ func TestSiteListMetricsReadOnlyParity(t *testing.T) {
 	s := NewWithBaseURL(db, "")
 	start := civilDate(bucket, loc)
 	next := start.AddDate(0, 0, 1)
-	cuts := []time.Time{start.Add(12*time.Hour + 15*time.Minute), next.Add(-time.Millisecond), next}
+	noonCut := start.Add(12*time.Hour + 15*time.Minute)
+	cuts := []time.Time{noonCut, noonCut.Add(123456789 * time.Nanosecond), next.Add(-time.Millisecond), next.Add(-time.Nanosecond), next}
 	if !updated.Before(start) && updated.Before(next) {
-		cuts = append(cuts, updated, updated.Add(time.Millisecond))
+		cuts = append(cuts, updated, updated.Add(time.Nanosecond), updated.Add(time.Millisecond))
 	}
 	for _, now := range cuts {
 		snapshot, err := s.SiteListMetrics(ctx, user, ids, now, nil)
