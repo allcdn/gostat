@@ -76,7 +76,7 @@ func TestClassifySource(t *testing.T) {
 		{"https://www.google.com/search?q=gostat", "example.com", "search"},
 	}
 	for _, test := range tests {
-		got, _, _ := classifySource(test.referrer, test.host)
+		got := classifySource(test.referrer, test.host).kind
 		if got != test.want {
 			t.Errorf("classifySource(%q) = %q, want %q", test.referrer, got, test.want)
 		}
@@ -102,9 +102,9 @@ func TestNormalizeAboutBlankWithTrackerHost(t *testing.T) {
 }
 
 func TestClassifySourceReturnsAbsoluteURL(t *testing.T) {
-	_, _, sourcePath := classifySource("https://www.baidu.com/s?wd=gostat", "example.com")
-	if sourcePath != "https://www.baidu.com/s?wd=gostat" {
-		t.Fatalf("source path = %q, want absolute URL", sourcePath)
+	source := classifySource("https://www.baidu.com/s?wd=gostat", "example.com")
+	if source.page != "https://www.baidu.com/s" || source.term != "gostat" {
+		t.Fatalf("source = %+v, want absolute URL and separate keyword", source)
 	}
 }
 
@@ -360,9 +360,9 @@ func TestClassifyUserAgent(t *testing.T) {
 }
 
 func TestSearchDetails(t *testing.T) {
-	engine, keyword := searchDetails("https://www.baidu.com/s?wd=%E7%BB%9F%E8%AE%A1")
-	if engine != "百度" || keyword != "统计" {
-		t.Fatalf("unexpected search details: %q %q", engine, keyword)
+	source := classifySource("https://www.baidu.com/s?wd=%E7%BB%9F%E8%AE%A1", "example.com")
+	if source.engine != "百度" || source.term != "统计" {
+		t.Fatalf("unexpected search details: %q %q", source.engine, source.term)
 	}
 }
 

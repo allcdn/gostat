@@ -12,6 +12,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"gostat/internal/searchref"
 )
 
 const (
@@ -561,9 +563,9 @@ func demoIPAddress(siteID int64, index int) string {
 
 func clearSiteData(ctx context.Context, tx *sql.Tx, siteID int64) error {
 	tables := []string{
-		"metric_identity_days", "metric_identity_hours", "dimension_identity_days",
+		"metric_identity_days", "metric_identity_hours", "site_metric_identity_coverage", "dimension_identity_days",
 		"page_leave_events", "visitor_first_seen", "ip_sketches", "daily_metrics", "hourly_metrics",
-		"dimension_daily", "ip_dimensions", "page_views", "sessions",
+		"dimension_daily", "ip_dimensions", "spider_daily", "spider_words", "spider_members", "spider_rollup_state", "page_views", "sessions",
 	}
 	for _, table := range tables {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE site_id=?", siteID); err != nil {
@@ -665,11 +667,8 @@ func pageTitle(path string) string {
 }
 
 func searchEngine(host string) string {
-	if strings.Contains(host, "baidu.com") {
-		return "百度"
-	}
-	if strings.Contains(host, "google.com") {
-		return "Google"
+	if rule := searchref.Lookup(host); rule != nil {
+		return rule.Name
 	}
 	return ""
 }

@@ -1,0 +1,12 @@
+[
+  {"name":"百度","hosts":["baidu.com","www.baidu.com","www1.baidu.com"],"paths":["/","/baidu","/s","/sf/vsearch"],"keys":["wd","word"]},
+  {"name":"百度","hosts":["m.baidu.com","wap.baidu.com"],"paths":["/","*/s","/baidu","/sf/vsearch"],"keys":["word","wd"]},
+  {"name":"百度","hosts":["image.baidu.com"],"paths":["/search/index","/search/flip"],"keys":["word"]},
+  {"name":"搜狗","hosts":["sogou.com","www.sogou.com"],"paths":["/","/web","/sogou"],"keys":["query","q"]},
+  {"name":"搜狗","hosts":["m.sogou.com","wap.sogou.com"],"paths":["/","/web","/web/searchlist.jsp","/web/sl"],"keys":["keyword","query","q"]},
+  {"name":"神马","hosts":["sm.cn","m.sm.cn","so.m.sm.cn","m.sp.sm.cn","yz.m.sm.cn"],"paths":["/","/s"],"keys":["q"]},
+  {"name":"夸克","hosts":["quark.sm.cn","quark.cn","www.quark.cn"],"paths":["/","/s"],"keys":["q"]},
+  {"name":"360搜索","hosts":["so.com","www.so.com","m.so.com","so.360.cn"],"paths":["/","/s","/index.php"],"keys":["q"]},
+  {"name":"Bing","hosts":["bing.com","www.bing.com","m.bing.com","cn.bing.com","global.bing.com"],"paths":["/","/search","/images/search","/videos/search","/news/search"],"keys":["q","Q"]},
+  {"name":"Google","hosts":["google.com","www.google.com","google.com.hk","www.google.com.hk","google.com.tw","www.google.com.tw"],"paths":["/","/search","/webhp"],"keys":["q"]}
+]

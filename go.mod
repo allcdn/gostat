@@ -9,6 +9,7 @@ require (
 	github.com/ipipdotnet/ipdb-go v1.3.3
 	github.com/redis/go-redis/v9 v9.17.3
 	golang.org/x/crypto v0.59.0
+	golang.org/x/text v0.44.0
 )
 
 require (

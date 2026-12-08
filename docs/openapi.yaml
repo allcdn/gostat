@@ -849,12 +849,16 @@ components:
         accuracy: {type: string, enum: [exact, estimated, unavailable]}
         reason:
           type: string
-          description: archived_ip 表示合并归档 IP sketch 的估算值。
-          enum: [incomplete_identity_coverage, legacy_hour, archived_ip, joint_dimension_unavailable, detail_coverage_unavailable]
+          description: archived_ip 为归档估算；incomplete_session_coverage 表示仅概况会话质量指标未核实。蜘蛛统计在时区重建或初次回填时为 spider_rollup_building；积压时以 spider_rollup_lag 标注已汇总部分；超出保存周期为 spider_retention。
+          enum: [incomplete_identity_coverage, incomplete_session_coverage, legacy_hour, archived_ip, joint_dimension_unavailable, detail_coverage_unavailable, spider_rollup_building, spider_rollup_lag, spider_retention]
       not:
         properties:
           state: {const: partial}
           accuracy: {const: exact}
+        not:
+          required: [reason]
+          properties:
+            reason: {enum: [spider_rollup_lag, spider_retention]}
     Unavailable:
       type: object
       description: |
@@ -886,7 +890,7 @@ components:
           - overview.top_resolution
       additionalProperties:
         type: string
-        enum: [joint_dimension_unavailable, detail_coverage_unavailable]
+        enum: [joint_dimension_unavailable, detail_coverage_unavailable, spider_rollup_building, spider_retention]
       examples:
         - rows: joint_dimension_unavailable
     Counts:
@@ -907,7 +911,7 @@ components:
         compare_uv: {$ref: '#/components/schemas/Count'}
         compare_ip: {$ref: '#/components/schemas/Count'}
         compare_visits: {$ref: '#/components/schemas/Count'}
-    Summary:
+    CardSummary:
       $ref: '#/components/schemas/ComparedCounts'
       required: [new_visitors, old_visitors, sessions, bounce_rate_available, bounce_rate, avg_duration]
       properties:
@@ -915,10 +919,15 @@ components:
         old_visitors: {$ref: '#/components/schemas/Count', description: 首次有效访问早于本周期且在周期内有访问的访客数。}
         sessions: {$ref: '#/components/schemas/Count'}
         bounce_rate_available: {type: boolean, description: 为 true 时可展示 bounce_rate。}
-        bounce_rate: {type: number, minimum: 0, maximum: 1}
-        avg_duration: {type: number, description: 单位为秒。}
+        bounce_rate: {type: [number, 'null'], minimum: 0, maximum: 1, description: 概况卡缺少可核验的会话数据时为 null。}
+        avg_duration: {type: [number, 'null'], description: 单位为秒；概况卡缺少可核验的会话数据时为 null。}
         compare_bounce_rate: {type: number}
         compare_avg_duration: {type: number}
+    Summary:
+      $ref: '#/components/schemas/CardSummary'
+      properties:
+        bounce_rate: {type: number}
+        avg_duration: {type: number}
     SeriesPoint:
       $ref: '#/components/schemas/ComparedCounts'
       required: [start, end]
@@ -1007,11 +1016,11 @@ components:
         - required: [top_sources, top_keywords, top_pages, top_landing, top_isp, top_language, top_resolution]
         - required: [rankings]
       properties:
-        today: {$ref: '#/components/schemas/Summary', description: 当地今日零点至当前时刻。}
-        yesterday: {$ref: '#/components/schemas/Summary', description: 完整的昨日。}
-        yesterday_at_now: {$ref: '#/components/schemas/Summary', description: 昨日零点至与今日当前时刻对应的本地钟点。}
+        today: {$ref: '#/components/schemas/CardSummary', description: 当地今日零点至当前时刻。}
+        yesterday: {$ref: '#/components/schemas/CardSummary', description: 完整的昨日。}
+        yesterday_at_now: {$ref: '#/components/schemas/CardSummary', description: 昨日零点至与今日当前时刻对应的本地钟点。}
         yesterday_at_now_end: {$ref: '#/components/schemas/Instant', description: 昨日同期的实际排他截止时间，反映夏令时调整。}
-        forecast: {$ref: '#/components/schemas/Summary', description: 按今日已过时长推算的全天值。}
+        forecast: {$ref: '#/components/schemas/CardSummary', description: 按今日已过时长推算的全天值。}
         new_visitors: {$ref: '#/components/schemas/Count'}
         old_visitors: {$ref: '#/components/schemas/Count'}
         top_sources: {$ref: '#/components/schemas/Rows'}

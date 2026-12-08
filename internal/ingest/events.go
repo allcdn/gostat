@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"gostat/internal/domain"
+	"gostat/internal/searchref"
 )
 
 type Processor struct {
@@ -103,7 +104,10 @@ func (p Processor) Normalize(ev domain.Event, site domain.Site) (domain.Event, e
 		return ev, err
 	}
 	ev.URL, ev.Path, ev.Host = normalized, pathURL, host
-	ev.Referrer = cleanReferrer(ev.Referrer)
+	source := classifySource(ev.Referrer, ev.Host)
+	ev.Referrer, ev.SourcePath = source.page, source.page
+	ev.SourceType, ev.SourceDomain = source.kind, source.domain
+	ev.SearchEngine, ev.SearchKeyword = source.engine, source.term
 	if len(ev.Path) > 2048 || len(ev.Host) > 255 || len(ev.Referrer) > 2048 {
 		return ev, fmt.Errorf("normalized URL exceeds limits")
 	}
@@ -119,13 +123,6 @@ func (p Processor) Normalize(ev domain.Event, site domain.Site) (domain.Event, e
 	} else {
 		ev.IPHash = fingerprint(p.HMACSecret, site.ID, ev.IP)
 	}
-	sourceType, sourceDomain, sourcePath := classifySource(ev.Referrer, ev.Host)
-	if sourcePath != "" {
-		sourcePath = stripURLQuery(sourcePath)
-	}
-	ev.SourceType, ev.SourceDomain, ev.SourcePath = sourceType, sourceDomain, sourcePath
-	ev.SearchEngine, ev.SearchKeyword = searchDetails(ev.Referrer)
-	ev.SearchKeyword = truncateRunes(ev.SearchKeyword, 255)
 	ev.Device, ev.OS, ev.Browser = agent.Device, agent.OS, agent.Browser
 	if ev.IsRobot {
 		ev.Browser = agent.Robot
@@ -246,30 +243,6 @@ func absolutePathURL(path, scheme, host string) (string, error) {
 	}).String(), nil
 }
 
-func cleanReferrer(raw string) string {
-	if raw == "" {
-		return ""
-	}
-	u, err := url.Parse(raw)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || len(u.Hostname()) > 255 {
-		return ""
-	}
-	u.User = nil
-	u.Fragment = ""
-	u.RawQuery = redactQuery(u.RawQuery)
-	return u.String()
-}
-
-func stripURLQuery(raw string) string {
-	parsed, err := url.Parse(raw)
-	if err != nil {
-		return raw
-	}
-	parsed.RawQuery = ""
-	parsed.Fragment = ""
-	return parsed.String()
-}
-
 func redactQuery(raw string) string {
 	if raw == "" {
 		return ""
@@ -289,31 +262,31 @@ func redactQuery(raw string) string {
 	return safe.Encode()
 }
 
-func classifySource(referrer, host string) (string, string, string) {
-	if referrer == "" {
-		return "direct", "", ""
+type referrerSource struct {
+	kind, domain, page, engine, term string
+}
+
+func classifySource(raw, host string) referrerSource {
+	source := referrerSource{kind: "direct"}
+	if raw == "" {
+		return source
 	}
-	u, err := url.Parse(referrer)
-	if err != nil || u.Hostname() == "" {
-		return "unknown", "", ""
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || len(u.Hostname()) > 255 {
+		return source
 	}
-	domain := strings.ToLower(u.Hostname())
-	if domain == strings.ToLower(host) {
-		return "internal", domain, u.String()
+	source.domain = strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if strings.EqualFold(source.domain, strings.TrimSuffix(host, ".")) {
+		source.kind = "internal"
+	} else if rule := searchref.Lookup(source.domain); rule != nil {
+		source.kind, source.engine, source.term = "search", rule.Name, rule.Keyword(u)
+	} else {
+		source.kind = "external"
 	}
-	search := map[string]string{
-		"baidu.com":  "百度",
-		"google.com": "Google",
-		"bing.com":   "Bing",
-		"sogou.com":  "搜狗",
-		"so.com":     "360搜索",
-	}
-	for suffix := range search {
-		if domain == suffix || strings.HasSuffix(domain, "."+suffix) {
-			return "search", domain, u.String()
-		}
-	}
-	return "external", domain, u.String()
+	// 词单独入队，来路只保留完整页面地址，不存原始查询串或跳转标识。
+	u.User, u.RawQuery, u.ForceQuery, u.Fragment, u.RawFragment = nil, "", false, "", ""
+	source.page = u.String()
+	return source
 }
 
 func classifyUserAgent(ua string) userAgentClassification {
@@ -486,45 +459,6 @@ func containsAny(value string, terms ...string) bool {
 		}
 	}
 	return false
-}
-
-func searchDetails(referrer string) (string, string) {
-	if referrer == "" {
-		return "", ""
-	}
-	u, err := url.Parse(referrer)
-	if err != nil {
-		return "", ""
-	}
-	host := strings.ToLower(u.Hostname())
-	engine := ""
-	queryKeys := []string{"q", "wd", "word", "query"}
-	switch {
-	case host == "baidu.com" || strings.HasSuffix(host, ".baidu.com"):
-		engine = "百度"
-		queryKeys = []string{"wd"}
-	case host == "google.com" || strings.HasSuffix(host, ".google.com"):
-		engine = "Google"
-		queryKeys = []string{"q"}
-	case host == "bing.com" || strings.HasSuffix(host, ".bing.com"):
-		engine = "Bing"
-		queryKeys = []string{"q"}
-	case host == "sogou.com" || strings.HasSuffix(host, ".sogou.com"):
-		engine = "搜狗"
-		queryKeys = []string{"query", "q"}
-	case host == "so.com" || strings.HasSuffix(host, ".so.com"):
-		engine = "360搜索"
-		queryKeys = []string{"q"}
-	default:
-		return "", ""
-	}
-	values := u.Query()
-	for _, key := range queryKeys {
-		if keyword := strings.TrimSpace(values.Get(key)); keyword != "" {
-			return engine, truncateRunes(keyword, 255)
-		}
-	}
-	return engine, ""
 }
 
 func truncateRunes(value string, limit int) string {

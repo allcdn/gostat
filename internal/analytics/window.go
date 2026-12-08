@@ -101,6 +101,10 @@ func (s *Store) hourlyCohorts(ctx context.Context, r resolvedFilter, hours Range
 }
 
 func (s *Store) partialSummary(ctx context.Context, siteID int64, start, end time.Time, filters []dimensionFilter, classify bool) (Summary, error) {
+	return s.partialSummaryWithSessions(ctx, siteID, start, end, filters, classify, nil)
+}
+
+func (s *Store) partialSummaryWithSessions(ctx context.Context, siteID int64, start, end time.Time, filters []dimensionFilter, classify bool, card *cardSessionTotals) (Summary, error) {
 	if len(filters) != 0 {
 		return Summary{}, ErrInvalidFilter
 	}
@@ -144,22 +148,12 @@ func (s *Store) partialSummary(ctx context.Context, siteID int64, start, end tim
 			FROM page_views p CROSS JOIN (SELECT 'v' AS kind UNION ALL SELECT 'i') k
 			WHERE p.site_id=? AND p.event_time>=? AND p.event_time<? AND p.is_robot=0 AND (k.kind='v' OR p.ip_hash<>'')`)
 		args = append(args, siteID, from, until)
-		var visits, rawPV, hourPV, rawVisits, hourVisits, erasedIP int64
-		hour := edge.Start.UTC().Truncate(time.Hour)
-		err = s.reader().QueryRowContext(ctx, `SELECT
-			COALESCE(SUM(s.started_at>=? AND s.started_at<?),0),COUNT(*),
-			(SELECT COUNT(*) FROM page_views WHERE site_id=? AND event_time>=? AND event_time<? AND is_robot=0),
-			COALESCE((SELECT pv FROM hourly_metrics WHERE site_id=? AND bucket_hour=?),0),
-			COALESCE((SELECT visits FROM hourly_metrics WHERE site_id=? AND bucket_hour=?),0),
-			EXISTS(SELECT 1 FROM page_views WHERE site_id=? AND ip_hash='' AND event_time>=? AND event_time<? AND is_robot=0)
-			FROM sessions s WHERE s.site_id=? AND s.started_at>=? AND s.started_at<? AND s.is_robot=0`,
-			from, until, siteID, hour, hour.Add(time.Hour), siteID, hour, siteID, hour,
-			siteID, from, until, siteID, hour, hour.Add(time.Hour)).Scan(&visits, &rawVisits, &rawPV, &hourPV, &hourVisits, &erasedIP)
+		visits, covered, err := s.windowEdge(ctx, siteID, edge, true, card)
 		if err != nil {
 			return Summary{}, err
 		}
 		out.Visits += visits
-		edgesCovered = edgesCovered && rawPV == hourPV && rawVisits == hourVisits && erasedIP == 0
+		edgesCovered = edgesCovered && covered
 	}
 	var uv, ip, actualV, actualI, edgePV int64
 	if len(terms) > 0 {
@@ -218,18 +212,45 @@ func (s *Store) dayHoursCovered(ctx context.Context, siteID int64, day time.Time
 }
 
 func (s *Store) cardSummary(ctx context.Context, siteID int64, start, end time.Time) (Summary, error) {
-	out, err := s.periodSummary(ctx, siteID, start, end, nil, true)
-	if err != nil || !end.After(start) {
-		return out, err
+	if !end.After(start) {
+		return emptySummary(start), nil
 	}
-	var sessions, bounces, closed, duration int64
-	err = s.reader().QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(page_views=1),0),COUNT(ended_at),
-		COALESCE(SUM(IF(ended_at IS NULL,0,duration_ms)),0) FROM sessions
-		WHERE site_id=? AND started_at>=? AND started_at<? AND is_robot=0`, siteID, sqlTimeBound(start), sqlTimeBound(end)).
-		Scan(&sessions, &bounces, &closed, &duration)
-	if sessions > 0 {
-		out.BounceRate, out.AvgDuration = bounceRate(bounces, sessions), averageDuration(duration, closed)
-		out.BounceRateAvailable = sessions == out.Visits
+	// 日表按站点民用日期索引，即使调用方传入的是同一截止时刻的 UTC 表示。
+	end = end.In(start.Location())
+	s, release, err := s.readSnapshot(ctx)
+	if err != nil {
+		return Summary{}, err
 	}
-	return out, err
+	defer release()
+	hours, edges := fullHours(start, end)
+	var out Summary
+	var card cardSessionTotals
+	if dateAt(start, start.Location()).Equal(start) && dateAt(end, start.Location()).Equal(end) {
+		out, err = s.periodSummary(ctx, siteID, start, end, nil, true)
+		if err != nil {
+			return Summary{}, err
+		}
+		for _, edge := range edges {
+			if _, _, err := s.windowEdge(ctx, siteID, edge, false, &card); err != nil {
+				return Summary{}, err
+			}
+		}
+	} else {
+		out, err = s.partialSummaryWithSessions(ctx, siteID, start, end, nil, true, &card)
+		if err != nil {
+			return Summary{}, err
+		}
+	}
+	if err := s.addCardHours(ctx, siteID, hours, start, end, &card); err != nil {
+		return Summary{}, err
+	}
+	if card.incomplete || card.sessions != out.Visits || (card.sessions == 0 && out.Coverage.Accuracy != "exact") {
+		out.BounceRateAvailable = false
+		out.BounceRate, out.AvgDuration = 0, 0
+		out.Coverage.State, out.Coverage.Accuracy, out.Coverage.Reason = "partial", "estimated", incompleteCardSessions
+	} else {
+		out.BounceRateAvailable = card.sessions > 0
+		out.BounceRate, out.AvgDuration = bounceRate(card.bounces, card.sessions), averageDuration(card.duration, card.closed)
+	}
+	return out, nil
 }

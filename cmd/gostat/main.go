@@ -24,6 +24,7 @@ import (
 	"gostat/internal/repository/mariadb"
 	redisrepo "gostat/internal/repository/redis"
 	"gostat/internal/retention"
+	"gostat/internal/spiderstats"
 	"gostat/internal/worker"
 )
 
@@ -117,6 +118,12 @@ func run(production bool) error {
 		geoUpdater.Run(rootCtx)
 	}()
 	workerCount := cfg.Workers
+	wg.Add(1)
+	go func() { defer wg.Done(); spiderstats.Run(rootCtx, store.DB()) }()
+	wg.Add(1)
+	go func() { defer wg.Done(); store.RunOverviewSessionBackfill(rootCtx) }()
+	wg.Add(1)
+	go func() { defer wg.Done(); mariadb.RunSiteMetricCoverage(rootCtx, store.DB()) }()
 	for i := 0; i < workerCount; i++ {
 		wg.Add(1)
 		go func(id int) {

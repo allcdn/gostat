@@ -16,6 +16,7 @@ import (
 	"gostat/internal/domain"
 	"gostat/internal/repository/mariadb"
 	"gostat/internal/retention"
+	"gostat/internal/spiderstats"
 )
 
 type savedRetention struct {
@@ -124,6 +125,61 @@ func TestRetentionSettingsJob(t *testing.T) {
 			t.Fatalf("read job %q: HTTP %d, want %d", tc.id, w.Code, tc.code)
 		}
 	}
+}
+
+func TestSpiderSummaryRetention(t *testing.T) {
+	store, _ := bootstrapTestStore(t)
+	handler, session := reportTestSession(t, store)
+	ctx := t.Context()
+	site, err := store.SiteForUser(ctx, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loc, err := time.LoadLocation(site.Timezone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().In(loc)
+	for _, age := range []int{40, 10, 0} {
+		key := fmt.Sprintf("retention-bot-%d", age)
+		if err := store.ApplyPageView(ctx, mariadb.IngestEvent{SiteID: site.ID, AnalyticsEpoch: site.AnalyticsEpoch,
+			Timezone: site.Timezone, Time: now.AddDate(0, 0, -age).UTC(), EventID: key, PageViewID: key, SessionKey: key, VisitorKey: key,
+			Path: "/" + key, Browser: "bot", IsRobot: true, IPAddress: fmt.Sprintf("192.0.2.%d", age+1), IPVersion: 4}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := spiderstats.Step(ctx, store.DB(), site.ID); err != nil {
+		t.Fatal(err)
+	}
+	check := func(wantDays, wantPages, wantIPs int) {
+		t.Helper()
+		var days, pages, ips, pageWords, ipWords int
+		err := store.DB().QueryRowContext(ctx, `SELECT
+			(SELECT COUNT(*) FROM spider_daily WHERE site_id=1),
+			(SELECT COUNT(*) FROM spider_members WHERE site_id=1 AND kind=0),
+			(SELECT COUNT(*) FROM spider_members WHERE site_id=1 AND kind=1),
+			(SELECT COUNT(*) FROM spider_words WHERE site_id=1 AND kind=0),
+			(SELECT COUNT(*) FROM spider_words WHERE site_id=1 AND kind=1)`).Scan(&days, &pages, &ips, &pageWords, &ipWords)
+		if err != nil || days != wantDays || pages != wantPages || ips != wantIPs || pageWords != wantPages || ipWords != wantIPs {
+			t.Fatalf("actual days/members/words: %d %d %d %d %d: %v", days, pages, ips, pageWords, ipWords, err)
+		}
+	}
+	check(3, 3, 2)
+	if _, err := store.DB().ExecContext(ctx, `UPDATE app_settings SET setting_value=CASE setting_key WHEN 'ip_fact_retention_days' THEN '5' ELSE '20' END
+		WHERE setting_key IN ('aggregate_retention_days','ip_fact_retention_days')`); err != nil {
+		t.Fatal(err)
+	}
+	day := now.AddDate(0, 0, -40).Format(time.DateOnly)
+	resp := adminRequest(handler, http.MethodGet, "/api/admin/v2/report/spider?site_id=1&start="+day+"&end="+day, session, "", false)
+	var body struct{ Unavailable map[string]string }
+	if resp.Code != http.StatusOK || json.Unmarshal(resp.Body.Bytes(), &body) != nil || body.Unavailable["spider"] != "spider_retention" {
+		t.Fatalf("expired interval before physical cleanup: %d %s", resp.Code, resp.Body.String())
+	}
+	check(3, 3, 2)
+	if err := (retention.Service{DB: store.DB()}).Cleanup(ctx); err != nil {
+		t.Fatal(err)
+	}
+	check(2, 2, 1)
 }
 
 func TestRetentionSettingsValidationAndRefresh(t *testing.T) {

@@ -752,7 +752,11 @@ async function readReport(request, report, url) {
       state.reportRequest = null;
       state.reportPending = false;
       content.removeAttribute("aria-busy");
-      if (report === "realtime" && state.payload) startRealtime();
+      if (report === "realtime" && state.payload) startReportRefresh("realtime");
+      if (report === "spider") {
+        if (state.payload?.unavailable?.spider === "spider_rollup_building" || state.payload?.coverage?.reason === "spider_rollup_lag") startReportRefresh("spider");
+        else stopRealtime();
+      }
     }
   }
 }
@@ -961,11 +965,12 @@ function renderReportPage(payload, route) {
   const source = ["source", "engine", "external", "internal", "keyword", "recent_search", "source_rise"].includes(route.report);
   const visitorFilter = supportsVisitorDates(route.report);
   const sortable = route.report === "source_rise" || (!source && visitorFilter);
+  const spiderStatusInTable = missing.rows === missing.spider && ["spider_rollup_building", "spider_retention"].includes(missing.rows);
   return `<div class="report-page">
     ${reportHeader(route.label, reportDescription(route) || `${rangeLabel()} · ${visitorLabel()}`)}
     ${filterBar(visitorFilter)}
       ${route.report === "ip" ? ipReportFilter() : ""}
-      ${route.report === "spider" ? spiderSummaryStrip(payload.spider || {}, missing.spider) : summaryStrip(summary, { source, sortable: sortable || route.report === "landing" })}
+      ${route.report === "spider" ? (spiderStatusInTable ? "" : spiderSummaryStrip(payload.spider || {}, missing.spider)) : summaryStrip(summary, { source, sortable: sortable || route.report === "landing" })}
       ${route.report === "spider" ? "" : periodCountNote(summary.coverage || payload.coverage, payload.rows)}
       ${reportScopeNote(route, source)}
     <section class="panel report-list-panel">
@@ -3651,11 +3656,11 @@ function updateSiteTotals(totals) {
   }
 }
 
-function startRealtime() {
+function startReportRefresh(route) {
   stopRealtime();
   state.realtimeTimer = window.setInterval(() => {
-    if (!document.hidden && state.route === "realtime" && !state.reportPending) loadReport();
-  }, 30000);
+    if (!document.hidden && state.route === route && !state.reportPending) loadReport();
+  }, route === "spider" ? 5000 : 30000);
 }
 
 function stopRealtime() {
@@ -3784,6 +3789,8 @@ function rangeLabel() {
 
 function unavailableNote(reason, label = "当前筛选") {
   if (!reason) return "";
+  if (reason === "spider_rollup_building") return '<p class="metric-data-note" role="status">正在汇总已记录的蜘蛛访问，完成后自动显示。</p>';
+  if (reason === "spider_retention") return '<p class="metric-data-note" role="status">所选日期已超出蜘蛛统计的保存周期。</p>';
   const detail = reason === "detail_coverage_unavailable" ? "该时段的明细覆盖不足" :
     reason === "joint_dimension_unavailable" ? "所选周期缺少该筛选组合的统计，可缩短日期范围或减少筛选条件" : "该时段缺少所需统计";
   return `<p class="metric-data-note" role="status">${escapeHtml(label)}的数据不可用。${detail}。</p>`;

@@ -13,6 +13,7 @@ import (
 	"gostat/internal/domain"
 	"gostat/internal/repository/mariadb"
 	"gostat/internal/retention"
+	"gostat/internal/spiderstats"
 )
 
 func TestSiteDataClearAndHardDelete(t *testing.T) {
@@ -35,6 +36,14 @@ func TestSiteDataClearAndHardDelete(t *testing.T) {
 		}
 	}
 
+	if err := store.ApplyPageView(ctx, mariadb.IngestEvent{SiteID: 1, AnalyticsEpoch: site.AnalyticsEpoch, Time: time.Now().UTC(),
+		EventID: "clear-robot", PageViewID: "clear-robot", SessionKey: "robot", VisitorKey: "robot", IsRobot: true,
+		Path: "/robot", Browser: "bot", IPAddress: "192.0.2.12", IPVersion: 4}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := spiderstats.Step(ctx, store.DB(), 1); err != nil {
+		t.Fatal(err)
+	}
 	bad := adminRequest(handler, http.MethodPost, "/api/admin/sites/1/clear-data", session, `{"confirmation":"wrong"}`, true)
 	if bad.Code != http.StatusBadRequest {
 		t.Fatalf("wrong confirmation status=%d body=%s", bad.Code, bad.Body.String())
@@ -60,9 +69,9 @@ func TestSiteDataClearAndHardDelete(t *testing.T) {
 
 	// 在独占测试库中让首次进度写入失败，随后重试同一个清空任务。
 	tables := []string{
-		"metric_identity_days", "metric_identity_hours", "dimension_identity_days", "page_leave_events",
+		"metric_identity_days", "metric_identity_hours", "site_metric_identity_coverage", "dimension_identity_days", "page_leave_events",
 		"visitor_first_seen", "ip_sketches", "daily_metrics", "hourly_metrics", "dimension_daily",
-		"ip_dimensions", "page_views", "sessions",
+		"ip_dimensions", "page_views", "sessions", "spider_daily", "spider_members", "spider_words", "spider_rollup_state",
 	}
 	countRows := func(table string) int64 {
 		t.Helper()

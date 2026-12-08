@@ -670,3 +670,14 @@ func TestFullPageURLAlwaysHasProtocolAndHost(t *testing.T) {
 		t.Fatalf("stripURLQuery = %q", got)
 	}
 }
+
+func TestRecordedSearchEngineLabel(t *testing.T) {
+	for host, want := range map[string]string{
+		"images.google.com": "Google", "QUARK.SM.CN": "夸克", "m.sm.cn": "神马",
+		"www.baidu.com.example.test": "www.baidu.com.example.test",
+	} {
+		if got := analyticsSearchEngine(host); got != want {
+			t.Errorf("analyticsSearchEngine(%q) = %q, want %q", host, got, want)
+		}
+	}
+}

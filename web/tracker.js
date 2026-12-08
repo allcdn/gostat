@@ -109,22 +109,80 @@
     } catch (_) {}
   }
 
+  // 搜索规则（自动生成）
+  var searchRules = [
+    {"hosts":["baidu.com","www.baidu.com","www1.baidu.com"],"paths":["/","/baidu","/s","/sf/vsearch"],"keys":["wd","word"]},
+    {"hosts":["m.baidu.com","wap.baidu.com"],"paths":["/","*/s","/baidu","/sf/vsearch"],"keys":["word","wd"]},
+    {"hosts":["image.baidu.com"],"paths":["/search/index","/search/flip"],"keys":["word"]},
+    {"hosts":["sogou.com","www.sogou.com"],"paths":["/","/web","/sogou"],"keys":["query","q"]},
+    {"hosts":["m.sogou.com","wap.sogou.com"],"paths":["/","/web","/web/searchlist.jsp","/web/sl"],"keys":["keyword","query","q"]},
+    {"hosts":["sm.cn","m.sm.cn","so.m.sm.cn","m.sp.sm.cn","yz.m.sm.cn"],"paths":["/","/s"],"keys":["q"]},
+    {"hosts":["quark.sm.cn","quark.cn","www.quark.cn"],"paths":["/","/s"],"keys":["q"]},
+    {"hosts":["so.com","www.so.com","m.so.com","so.360.cn"],"paths":["/","/s","/index.php"],"keys":["q"]},
+    {"hosts":["bing.com","www.bing.com","m.bing.com","cn.bing.com","global.bing.com"],"paths":["/","/search","/images/search","/videos/search","/news/search"],"keys":["q","Q"]},
+    {"hosts":["google.com","www.google.com","google.com.hk","www.google.com.hk","google.com.tw","www.google.com.tw"],"paths":["/","/search","/webhp"],"keys":["q"]}
+  ];
+  // 搜索规则结束
+
+  function legacySearchTerm(url, key, index) {
+    var declarations = url.searchParams.getAll("ie");
+    if (declarations.length !== 1 || typeof TextDecoder !== "function") return "";
+    var label = declarations[0].trim().toLowerCase();
+    if (["gbk", "gb2312", "gb18030"].indexOf(label) < 0) return "";
+    // URLSearchParams 已将非法 UTF-8 替换为 U+FFFD，只取命中参数对应的原始字节。
+    var parts = url.search.slice(1).split("&");
+    for (var i = 0; i < parts.length; i++) {
+      var sep = parts[i].indexOf("=");
+      var name = sep < 0 ? parts[i] : parts[i].slice(0, sep);
+      try { if (decodeURIComponent(name.replace(/\+/g, " ")) !== key) continue; } catch (_) { continue; }
+      if (index-- !== 0) continue;
+      var raw = parts[i].slice(sep + 1).replace(/\+/g, " ");
+      if (/%(?![0-9a-f]{2})/i.test(raw)) return "";
+      try { return decodeURIComponent(raw); } catch (_) {}
+      var bytes = raw.replace(/%([0-9a-f]{2})/gi, function (_, hex) { return String.fromCharCode(parseInt(hex, 16)); });
+      try {
+        return new TextDecoder(label, {fatal: true}).decode(Uint8Array.from(bytes, function (c) { return c.charCodeAt(0); }));
+      } catch (_) { return ""; }
+    }
+    return "";
+  }
+
+  function searchParam(url) {
+    var host = url.hostname.toLowerCase().replace(/\.$/, "");
+    var path = url.pathname.toLowerCase().replace(/\/+$/, "") || "/";
+    for (var i = 0; i < searchRules.length; i++) {
+      var rule = searchRules[i];
+      if (rule.hosts.indexOf(host) === -1) continue;
+      if (!rule.paths.some(function (p) { return path === p || (p[0] === "*" && path.endsWith(p.slice(1))); })) return;
+      for (var k = 0; k < rule.keys.length; k++) {
+        var values = url.searchParams.getAll(rule.keys[k]);
+        for (var v = 0; v < values.length; v++) {
+          var term = values[v];
+          if (!term.trim()) continue;
+          if (term.indexOf("\ufffd") !== -1) term = legacySearchTerm(url, rule.keys[k], v);
+          // 只还原额外编码过一次的 UTF-8，随后再检查隐私和字符上限。
+          if (/%[c-f][0-9a-f]/i.test(term)) {
+            try { term = decodeURIComponent(term); } catch (_) { return; }
+          }
+          if (/[\x00-\x1f\x7f-\x9f@\ufffd]|[0-9]{7,}|\b[0-9]{3}(?:[- .]|\) ?)[0-9]{3,4}[- .][0-9]{4}\b|%[0-9a-f]{2}|https?:\/\/|(?:^|[^a-z0-9_])(?:password|passwd|token|access_token|refresh_token|api[_-]?key|secret|session|email|phone)=/i.test(term)) return;
+          term = term.trim();
+          if (Array.from(term).length <= 255 && term) return [rule.keys[k], term];
+          return;
+        }
+      }
+      return;
+    }
+  }
+
   function cleanReferrer(raw) {
     if (!raw) return "";
     try {
       var url = new URL(raw);
       if (!/^https?:$/.test(url.protocol)) return "";
       var clean = new URL(url.origin + url.pathname);
-      var host = url.hostname.toLowerCase();
-      var keys = /(^|\.)baidu\.com$/.test(host) ? ["wd"] :
-        /(^|\.)sogou\.com$/.test(host) ? ["query", "q"] :
-        /(^|\.)(google\.com|bing\.com|so\.com)$/.test(host) ? ["q"] : [];
-      for (var i = 0; i < keys.length; i++) {
-        var term = url.searchParams.get(keys[i]);
-        if (term && term.length <= 255 && !/[@\r\n]|\d{7,}/.test(term)) {
-          clean.searchParams.set(keys[i], term);
-          break;
-        }
+      if (url.search && url.hostname.toLowerCase().replace(/\.$/, "") !== location.hostname.toLowerCase().replace(/\.$/, "")) {
+        var param = searchParam(url);
+        if (param) clean.searchParams.set(param[0], param[1]);
       }
       return clean.href;
     } catch (_) { return ""; }

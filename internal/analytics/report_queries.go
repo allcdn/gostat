@@ -4,12 +4,16 @@ import (
 	"context"
 	"database/sql"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net/netip"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+
+	"gostat/internal/searchref"
+	"gostat/internal/spiderstats"
 )
 
 type summaryKey struct {
@@ -1759,45 +1763,45 @@ func (s *Store) SpiderReport(ctx context.Context, filter Filter) (Report, error)
 		report.Coverage.Accuracy, report.Coverage.Reason = "unavailable", errJointDimension.Error()
 		return report, nil
 	}
-	cutoff, err := s.ipAddressCutoff(ctx, filter.SiteID)
+	view, release, err := s.readSnapshot(ctx)
 	if err != nil {
 		return Report{}, err
 	}
-	query := `SELECT browser IS NULL,COALESCE(NULLIF(browser,''),'其他蜘蛛/爬虫'),types,crawls,pages,ips,first_at,last_at
-		FROM (SELECT browser,COUNT(DISTINCT browser) types,COUNT(*) crawls,COUNT(DISTINCT path) pages,
-			COUNT(DISTINCT CASE WHEN event_time>=? THEN NULLIF(ip_address,'') END) ips,
-			MIN(event_time) first_at,MAX(event_time) last_at
-		FROM page_views WHERE site_id=? AND event_time>=? AND event_time<? AND is_robot=1
-		GROUP BY browser WITH ROLLUP) grouped
-		ORDER BY browser IS NULL DESC,crawls DESC,browser ASC LIMIT 101`
-	rows, err := s.reader().QueryContext(ctx, query, cutoff, filter.SiteID, resolved.StartAt.UTC(), resolved.EndAt.UTC())
+	defer release()
+	total, rows, err := spiderstats.Read(ctx, view.readTx, filter.SiteID, resolved.StartAt, resolved.EndAt, time.Now())
+	if errors.Is(err, spiderstats.ErrBuilding) {
+		report.markUnavailable("spider_rollup_building", "rows", "spider")
+		report.Coverage.Accuracy, report.Coverage.Reason = "unavailable", "spider_rollup_building"
+		return report, nil
+	}
 	if err != nil {
 		return Report{}, fmt.Errorf("load spider report: %w", err)
 	}
-	defer rows.Close()
-	report.Spider = &SpiderSummary{}
+	report.Coverage.State, report.Coverage.Accuracy = "complete", "exact"
+	if !total.RetainedFrom.IsZero() {
+		report.Coverage.Start, report.Coverage.State, report.Coverage.Reason = total.RetainedFrom, "partial", "spider_retention"
+		if !total.RetainedFrom.Before(resolved.EndAt) {
+			report.Coverage.Accuracy = "unavailable"
+			report.markUnavailable("spider_retention", "rows", "spider")
+			return report, nil
+		}
+		report.Warnings = append(report.Warnings, "按当前保存周期，仅展示 "+total.RetainedFrom.Format(time.DateOnly)+" 起的抓取记录。")
+	}
+	report.Spider = &SpiderSummary{CrawlerTypes: int64(len(rows)), CrawlCount: total.Crawls, CrawlPages: total.Pages, CrawlerIPs: total.IPs}
+	if !total.LastComplete.IsZero() {
+		report.Coverage.State, report.Coverage.Reason = "partial", "spider_rollup_lag"
+		report.Warnings = append(report.Warnings, "新抓取记录正在汇总。上次完成汇总："+total.LastComplete.In(resolved.Loc).Format("2006-01-02 15:04:05 MST")+"。")
+	}
 	totalCrawls := int64(0)
-	for rows.Next() {
-		var row ReportRow
-		var total bool
-		var types int64
-		var first, last sql.NullTime
-		if err := rows.Scan(&total, &row.Label, &types, &row.CrawlCount, &row.CrawlPages, &row.CrawlerIPs, &first, &last); err != nil {
-			return Report{}, err
+	for _, v := range rows[:min(len(rows), 100)] {
+		name := v.Name
+		if name == "" {
+			name = "其他蜘蛛/爬虫"
 		}
-		if total {
-			*report.Spider = SpiderSummary{CrawlerTypes: types, CrawlCount: row.CrawlCount, CrawlPages: row.CrawlPages, CrawlerIPs: row.CrawlerIPs}
-			continue
-		}
-		row.Key = row.Label
-		row.Dimension = "spider"
-		row.StartedAt = first.Time.UTC().Format(time.RFC3339Nano)
-		row.EndedAt = last.Time.UTC().Format(time.RFC3339Nano)
+		row := ReportRow{Key: name, Label: name, Dimension: "spider", CrawlCount: v.Crawls, CrawlPages: v.Pages, CrawlerIPs: v.IPs,
+			StartedAt: v.First.UTC().Format(time.RFC3339Nano), EndedAt: v.Last.UTC().Format(time.RFC3339Nano)}
 		totalCrawls += row.CrawlCount
 		report.Rows = append(report.Rows, row)
-	}
-	if err := rows.Err(); err != nil {
-		return Report{}, err
 	}
 	for i := range report.Rows {
 		report.Rows[i].Share = share(report.Rows[i].CrawlCount, totalCrawls)
@@ -2185,20 +2189,14 @@ func (s *Store) sourceRiseReport(ctx context.Context, filter Filter) (Report, er
 
 func analyticsSearchEngine(domain string) string {
 	domain = strings.ToLower(strings.TrimSpace(domain))
-	switch {
-	case domain == "baidu.com" || strings.HasSuffix(domain, ".baidu.com"):
-		return "百度"
-	case domain == "google.com" || strings.HasSuffix(domain, ".google.com"):
-		return "Google"
-	case domain == "bing.com" || strings.HasSuffix(domain, ".bing.com"):
-		return "Bing"
-	case domain == "sogou.com" || strings.HasSuffix(domain, ".sogou.com"):
-		return "搜狗"
-	case domain == "so.com" || strings.HasSuffix(domain, ".so.com"):
-		return "360搜索"
-	default:
-		return domain
+	// 这里只展示已归因为搜索的会话；旧版按父域归因，不能因收紧提词白名单改名。
+	for host := domain; host != ""; {
+		if rule := searchref.Lookup(host); rule != nil {
+			return rule.Name
+		}
+		_, host, _ = strings.Cut(host, ".")
 	}
+	return domain
 }
 
 // Pages 返回页面或域名维度。

@@ -107,7 +107,7 @@ func (s *Server) serveV2Report(w http.ResponseWriter, r *http.Request, kind stri
 		}
 		prepareReportResponse(&report, base)
 		raw, err := json.Marshal(report)
-		return reportcache.Value{At: report.UpdatedAt, Data: raw}, len(report.Unavailable) == 0, err
+		return reportcache.Value{At: report.UpdatedAt, Data: raw}, len(report.Unavailable) == 0 && report.Coverage.Reason != "spider_rollup_lag", err
 	}
 	var value reportcache.Value
 	status := reportcache.Bypass

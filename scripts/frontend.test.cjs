@@ -1006,6 +1006,10 @@ test("a save completed during page restore invalidates the earlier config read w
 
 const trackerScript = readFileSync(resolve(__dirname, "../web/tracker.js"), "utf8");
 
+test("embedded tracker search rules match the collector registry", () => {
+  assert.equal(require("./sync-search-rules.cjs")(trackerScript), trackerScript, "go generate ./internal/searchref");
+});
+
 test("password changes validate UTF-8 bytes at both boundaries", async () => {
   const evaluate = frontEnd();
   evaluate(`
@@ -1086,7 +1090,7 @@ function runTracker(options = {}) {
     requests.push({ transport: "fetch", endpoint, ...init });
     return Promise.resolve();
   };
-  runInContext(trackerScript, createContext({ document, window, location, navigator, localStorage: storage, sessionStorage: storage, fetch, URL, Date: options.Date || Date }));
+  runInContext(trackerScript, createContext({ document, window, location, navigator, localStorage: storage, sessionStorage: storage, fetch, URL, TextDecoder, Date: options.Date || Date }));
   return { requests, storageCalls, events, window, document, storage: stored };
 }
 
@@ -1170,6 +1174,29 @@ test("tracker strips page secrets and keeps only allowlisted search terms", () =
     assert.doesNotMatch(requests[0].body, /private|page-secret|fragment/);
   }
   assert.equal(runTracker({ url, policy: "no-referrer" }).requests[0].transport, "beacon");
+});
+
+test("tracker and collector use the same mobile search referrer contract", () => {
+  const cases = JSON.parse(readFileSync(resolve(__dirname, "../internal/ingest/testdata/search_referrers.json"), "utf8"));
+  for (const {url, key, term} of cases) {
+    const { requests, events } = runTracker({referrer: url, url: "https://site.example.test/landing?q=not-the-term"});
+    events.pagehide();
+    assert.equal(requests.length, 2, url);
+    let want = "";
+    if (url) {
+      const ref = new URL(url);
+      ref.hash = ref.search = "";
+      if (key) ref.searchParams.set(key, term);
+      want = ref.href;
+    }
+    for (const request of requests) assert.equal(JSON.parse(request.body).referrer, want, url);
+  }
+  for (const length of [255, 256]) {
+    const term = "𠮷".repeat(length);
+    const referrer = "https://m.baidu.com/s?word=" + encodeURIComponent(term);
+    const { requests } = runTracker({referrer});
+    assert.equal(JSON.parse(requests[0].body).referrer, length === 255 ? referrer : "https://m.baidu.com/s");
+  }
 });
 
 test("tracker replaces corrupt stored identities and bounds page titles", () => {
@@ -1636,6 +1663,12 @@ test("spider metrics distinguish a missing filter combination from zero crawls",
   const unavailable = evaluate('state.route = "spider"; renderReportPage({spider: {crawl_count: 0}, unavailable: {spider: "joint_dimension_unavailable", rows: "joint_dimension_unavailable"}}, ROUTES.spider)');
   assert.match(unavailable, /蜘蛛统计的数据不可用/);
   assert.doesNotMatch(unavailable, /spider-summary-strip/);
+  const pending = evaluate('renderReportPage({unavailable: {spider: "spider_rollup_building", rows: "spider_rollup_building"}}, ROUTES.spider)');
+  assert.equal(pending.match(/正在汇总已记录的蜘蛛访问/g)?.length, 1);
+  assert.doesNotMatch(pending, /spider-summary-strip|当前周期没有蜘蛛/);
+  evaluate('window.setInterval = (callback, ms) => { globalThis.tick = callback; globalThis.interval = ms; return 1; }; window.clearInterval = () => {}; globalThis.rounds = 0; loadReport = () => rounds++; startReportRefresh("spider"); tick(); state.route = "sites"; tick();');
+  assert.equal(evaluate("rounds"), 1);
+  assert.equal(evaluate("interval"), 5000);
   assert.match(evaluate('spiderSummaryStrip({crawl_count: 0})'), /抓取次数<\/span><strong>0<\/strong>/);
 });
 

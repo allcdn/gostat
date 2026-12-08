@@ -135,6 +135,18 @@ func (p cleanupPass) cleanupSite(ctx context.Context, siteID int64, today time.T
 	addSQL("page_views", settings.DetailRetentionDays, `DELETE FROM page_views WHERE site_id=? AND event_time<? AND has_ip_fact=0 LIMIT 5000`, false)
 	addSQL("sessions", settings.DetailRetentionDays, `DELETE FROM sessions WHERE site_id=? AND last_seen_at<? LIMIT 5000`, false)
 	aggregate := settings.AggregateRetentionDays
+	spiderDays := settings.DetailRetentionDays
+	if aggregate > 0 {
+		spiderDays = min(spiderDays, aggregate)
+	}
+	addSQL("spider_daily", spiderDays, "DELETE FROM spider_daily WHERE site_id=? AND bucket_date<? LIMIT 5000", true)
+	for _, v := range []struct {
+		kind string
+		days int
+	}{{"0", spiderDays}, {"1", min(spiderDays, ipDays)}} {
+		addSQL("spider_words_"+v.kind, v.days, "DELETE FROM spider_words WHERE site_id=? AND kind="+v.kind+" AND bucket_date<? LIMIT 5000", true)
+		addSQL("spider_members_"+v.kind, v.days, "DELETE FROM spider_members WHERE site_id=? AND kind="+v.kind+" AND last_day<? LIMIT 5000", true)
+	}
 	for _, table := range []string{"daily_metrics", "dimension_daily", "ip_sketches"} {
 		addSQL(table, aggregate, "DELETE FROM "+table+" WHERE site_id=? AND bucket_date<? LIMIT 5000", true)
 	}

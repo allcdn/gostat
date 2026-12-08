@@ -89,6 +89,30 @@ test("大网站列表先显示首批数字，所有批次完成后才显示汇�
   }
 });
 
+test("蜘蛛首次汇总和积压自动刷新，追平后停止轮询", async (t) => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const report = { spider: { crawler_types: 1, crawl_count: 42, crawl_pages: 7, crawler_ips: 2 }, rows: [] };
+  let requests = 0;
+  await openDashboard(page, "/analysis/spider/spider", (route, path) => {
+    if (path === "/api/admin/bootstrap") return route.fulfill({ json: { sites: [{ id: 1, timezone: "UTC", name: "示例", domain: "site.test" }], user: {username: "admin"} } });
+    if (path !== "/api/admin/v2/report/spider") return route.fulfill({ status: 404 });
+    requests++;
+    if (requests === 1) return route.fulfill({ json: { unavailable: { rows: "spider_rollup_building", spider: "spider_rollup_building" } } });
+    if (requests === 2) return route.fulfill({ json: { ...report, coverage: { reason: "spider_rollup_lag" }, warnings: ["新抓取记录正在汇总。"] } });
+    return route.fulfill({ json: { ...report, spider: { ...report.spider, crawl_count: 57 } } });
+  });
+  await page.getByText("正在汇总已记录的蜘蛛访问，完成后自动显示。", {exact: true}).waitFor();
+  assert.equal(await page.locator(".spider-summary-strip").count(), 0);
+  const summary = page.locator(".spider-summary-strip");
+  await summary.getByText("42", {exact: true}).waitFor({timeout: 12000});
+  await page.getByText("新抓取记录正在汇总。", {exact: true}).waitFor();
+  await summary.getByText("57", {exact: true}).waitFor({timeout: 12000});
+  assert.equal(await page.evaluate(() => state.realtimeTimer), null);
+  assert.equal(requests, 3);
+});
+
 for (const theme of ["light", "dark"]) {
   test(`${theme}: 筛选、分页和图表提示的文字清晰可读`, async (t) => {
     const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });

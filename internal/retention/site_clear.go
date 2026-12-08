@@ -16,7 +16,12 @@ const siteClearBatchSize = 5000
 
 var siteClearTables = []string{
 	"metric_identity_days",
+	"spider_daily",
+	"spider_words",
+	"spider_members",
+	"spider_rollup_state",
 	"metric_identity_hours",
+	"site_metric_identity_coverage",
 	"dimension_identity_days",
 	"page_leave_events",
 	"visitor_first_seen",

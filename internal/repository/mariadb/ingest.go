@@ -156,8 +156,7 @@ func updateDaily(ctx context.Context, tx *sql.Tx, e IngestEvent, day string, pag
 		VALUES(?,?,1,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE pv=pv+1,uv=uv+VALUES(uv),ip=ip+VALUES(ip),visits=visits+VALUES(visits),new_visitors=new_visitors+VALUES(new_visitors),old_visitors=old_visitors+VALUES(old_visitors),updated_at=GREATEST(updated_at,VALUES(updated_at))`, e.SiteID, day, daily.uv, daily.ip, visitIncrement, newIncrement, oldIncrement, e.Time); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO hourly_metrics(site_id,bucket_hour,pv,uv,ip,visits,updated_at)
-		VALUES(?,?,1,?,?,?,?) ON DUPLICATE KEY UPDATE pv=pv+1,uv=uv+VALUES(uv),ip=ip+VALUES(ip),visits=visits+VALUES(visits),updated_at=GREATEST(updated_at,VALUES(updated_at))`, e.SiteID, hour, hourly.uv, hourly.ip, visitIncrement, e.Time); err != nil {
+	if err := updateOverviewHour(ctx, tx, e, hour, hourly, visitIncrement); err != nil {
 		return err
 	}
 	dimensions := map[string]string{
@@ -425,6 +424,9 @@ func (s *Store) ApplySessionPageLeave(ctx context.Context, siteID int64, analyti
 			depth = 0
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE daily_metrics SET total_duration_ms=total_duration_ms+?,sessions_closed=sessions_closed+?,pv_depth_total=pv_depth_total+? WHERE site_id=? AND bucket_date=?`, durationMS, closed, depth, siteID, started.In(loc).Format(time.DateOnly)); err != nil {
+			return err
+		}
+		if err := updateOverviewLeave(ctx, tx, siteID, sessionID, started, closed, durationMS); err != nil {
 			return err
 		}
 	}

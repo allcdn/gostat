@@ -11,7 +11,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/redis/go-redis/v9"
+
+	"gostat/internal/domain"
+	"gostat/internal/ingest"
 	"gostat/internal/repository/mariadb"
+	"gostat/internal/worker"
 )
 
 func TestSourceAnalysisRecentSearchRiseAndInternalPath(t *testing.T) {
@@ -50,6 +55,9 @@ func TestSourceAnalysisRecentSearchRiseAndInternalPath(t *testing.T) {
 			"DELETE FROM metric_identity_days WHERE site_id=?",
 			"DELETE FROM metric_identity_hours WHERE site_id=?",
 			"DELETE FROM dimension_identity_days WHERE site_id=?",
+			"DELETE FROM daily_metrics WHERE site_id=?",
+			"DELETE FROM hourly_metrics WHERE site_id=?",
+			"DELETE FROM ip_dimensions WHERE site_id=?",
 			"DELETE FROM visitor_first_seen WHERE site_id=?",
 			"DELETE FROM page_views WHERE site_id=?",
 			"DELETE FROM sessions WHERE site_id=?",
@@ -354,6 +362,51 @@ func TestSourceAnalysisRecentSearchRiseAndInternalPath(t *testing.T) {
 		r, err := store.V2Report(ctx, ReportSourceRise, page)
 		if err != nil || len(r.Rows) != 0 || r.TotalRows == nil || *r.TotalRows < MaxPageSize+1 {
 			t.Errorf("empty page: rows=%d total=%v err=%v", len(r.Rows), r.TotalRows, err)
+		}
+	})
+	t.Run("mobile terms from collector to reports", func(t *testing.T) {
+		at := now.AddDate(0, 0, 2)
+		consumer := worker.Consumer{Store: repo}
+		for i, hit := range []struct{ referrer, session, ua string }{
+			{"https://m.baidu.com/s?word=%E5%A4%A9%E6%B0%94", "a", "Android Mobile"},
+			{"https://m.baidu.com/", "b", "Android Mobile"},
+			{"https://quark.sm.cn/s?q=maps", "c", "Android Mobile"},
+			{"https://m.sogou.com/web/searchList.jsp?keyword=robot", "d", "Baiduspider/2.0"},
+			{"https://source.invalid/landing?q=next", "c", "Android Mobile"},
+		} {
+			id := fmt.Sprintf("mobile-%d", i)
+			ev, err := (ingest.Processor{}).Normalize(domain.Event{
+				EventID: id, PageViewID: id, EventName: "page_view", SessionID: "mobile-" + hit.session,
+				VisitorID: "visitor-" + hit.session, URL: "https://source.invalid/landing", UserAgent: hit.ua,
+				IP: "192.0.2.21", Referrer: hit.referrer,
+			}, domain.Site{ID: siteID, Timezone: loc.String()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ev.ReceivedAt = at.Add(time.Duration(i) * time.Minute)
+			if err := consumer.Handle(ctx, redis.XMessage{Values: ev.IngestMessage()}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		f := Filter{SiteID: siteID, Timezone: loc.String(), Start: at.Format(time.DateOnly), End: at.Format(time.DateOnly),
+			Now: at.Add(time.Hour), Metric: "visits", PageSize: 20}
+		for kind, want := range map[string]map[string]int64{
+			ReportEngine: {"百度": 2, "夸克": 1}, ReportKeyword: {"天气": 1, "maps": 1},
+		} {
+			r, err := store.V2Report(ctx, kind, f)
+			if err != nil || len(r.Rows) != len(want) {
+				t.Fatalf("%s rows=%+v err=%v", kind, r.Rows, err)
+			}
+			for _, row := range r.Rows {
+				if n, ok := want[row.Label]; !ok || row.Visits != n || row.UV != n || row.IP != 1 {
+					t.Errorf("%s row=%+v", kind, row)
+				}
+			}
+		}
+		r, err := store.V2Report(ctx, ReportRecentSearch, f)
+		if err != nil || len(r.Rows) != 2 || r.Rows[0].SearchEngine != "夸克" || r.Rows[0].Keyword != "maps" ||
+			r.Rows[0].Referrer != "https://quark.sm.cn/s" || r.Rows[1].SearchEngine != "百度" || r.Rows[1].Keyword != "天气" {
+			t.Fatalf("recent searches=%+v err=%v", r.Rows, err)
 		}
 	})
 }

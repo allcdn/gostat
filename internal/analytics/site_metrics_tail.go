@@ -3,12 +3,15 @@ package analytics
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"strings"
 	"time"
+
+	"github.com/go-sql-driver/mysql"
 )
 
 // 仅当日汇总覆盖的页面、会话和窗口完全相符时复用日去重数。
-// 整小时按主键核对身份行数，边界小时只核对实际明细；乱序写入不依赖首条插入的页面。
+// 小时身份行数在同一读取快照中核对，边界小时仍按实际页面和会话核对。
 func (s *Store) siteMetricsDailyToday(ctx context.Context, ids []int64, start, end time.Time, applied sql.NullTime) (map[int64]SiteCounts, error) {
 	out := make(map[int64]SiteCounts, len(ids))
 	if !applied.Valid || !start.Equal(start.UTC().Truncate(time.Hour)) || start.Hour() != 0 || start.Format(dateLayout) != end.Format(dateLayout) {
@@ -16,6 +19,10 @@ func (s *Store) siteMetricsDailyToday(ctx context.Context, ids []int64, start, e
 	}
 	day, tail := start.Format(dateLayout), end.UTC().Truncate(time.Hour)
 	bound, next := sqlTimeBound(end), start.AddDate(0, 0, 1).UTC()
+	coverage, err := s.siteMetricIdentityCoverage(ctx, ids, day)
+	if err != nil {
+		return nil, err
+	}
 	const query = `SELECT d.site_id,d.pv,d.uv,d.ip,d.visits FROM daily_metrics d JOIN sites s ON s.id=d.site_id
 		JOIN (SELECT COALESCE(SUM(IF(h.bucket_hour<?,h.pv,0)),0) pv,COALESCE(SUM(IF(h.bucket_hour<?,h.visits,0)),0) visits,
 			COALESCE(MAX(h.uv),0) uv,COALESCE(MAX(h.ip),0) ip,COALESCE(SUM(h.uv+h.ip),0) members
@@ -32,14 +39,20 @@ func (s *Store) siteMetricsDailyToday(ctx context.Context, ids []int64, start, e
 			AND NOT EXISTS(SELECT 1 FROM page_views WHERE site_id=? AND ip_hash='' AND is_robot=0 AND event_time>=? AND event_time<?)
 			AND d.pv=h.pv+(SELECT COUNT(*) FROM page_views WHERE site_id=? AND is_robot=0 AND event_time>=? AND event_time<?)
 			AND d.visits=h.visits+(SELECT COUNT(*) FROM sessions WHERE site_id=? AND is_robot=0 AND started_at>=? AND started_at<?)
-			AND h.members=(SELECT COUNT(*) FROM metric_identity_hours FORCE INDEX (PRIMARY) WHERE site_id=? AND bucket_date=?)`
+			AND h.members=`
 	var parts []string
 	var args []any
 	for _, id := range ids {
-		parts = append(parts, query)
 		args = append(args, tail, tail, id, start.UTC(), next, id, day, start.UTC(), bound,
 			!start.Before(applied.Time), applied.Time, start.AddDate(0, 0, -2).UTC(), start.UTC(), start.UTC(),
-			id, bound, next, id, tail, bound, id, tail, bound, id, tail, bound, id, day)
+			id, bound, next, id, tail, bound, id, tail, bound, id, tail, bound)
+		if members, ok := coverage[id]; ok {
+			parts = append(parts, query+"?")
+			args = append(args, members)
+		} else {
+			parts = append(parts, query+`(SELECT COUNT(*) FROM metric_identity_hours FORCE INDEX (PRIMARY) WHERE site_id=? AND bucket_date=?)`)
+			args = append(args, id, day)
+		}
 	}
 	rows, err := s.reader().QueryContext(ctx, strings.Join(parts, " UNION ALL "), args...)
 	if err != nil {
@@ -55,6 +68,30 @@ func (s *Store) siteMetricsDailyToday(ctx context.Context, ids []int64, start, e
 		out[id] = v
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) siteMetricIdentityCoverage(ctx context.Context, ids []int64, day string) (map[int64]int64, error) {
+	marks, args := siteMetricParams(ids)
+	rows, err := s.reader().QueryContext(ctx, `SELECT site_id,members FROM site_metric_identity_coverage
+		WHERE site_id IN (`+marks+`) AND bucket_date=? AND complete=1`, append(args, day)...)
+	if err != nil {
+		// 026 前的只读样本没有覆盖表，仍可从原始身份事实精确核对。
+		var dbErr *mysql.MySQLError
+		if errors.As(err, &dbErr) && dbErr.Number == 1146 {
+			return nil, nil
+		}
+		return nil, err
+	}
+	defer rows.Close()
+	coverage := make(map[int64]int64, len(ids))
+	for rows.Next() {
+		var id, members int64
+		if err := rows.Scan(&id, &members); err != nil {
+			return nil, err
+		}
+		coverage[id] = members
+	}
+	return coverage, rows.Err()
 }
 
 // 单个本地日期用等值条件，主键才能继续按小时定位，避开截止点之后的身份。
