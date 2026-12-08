@@ -88,7 +88,10 @@ func (s *Store) sourceRiseRangeQuery(ctx context.Context, r resolvedFilter, filt
 		return "", nil, err
 	}
 	multi := r.StartAt.AddDate(0, 0, 1).Before(r.EndAt)
-	query, args := rankQuery(r, dimensions, nil, "", "", 0, 0, multi && applied.Valid)
+	query, args, err := s.buildRankQuery(ctx, r, dimensions, nil, "", "", 0, 0, multi && applied.Valid)
+	if err != nil {
+		return "", nil, err
+	}
 	exact := applied.Valid && !r.StartAt.Before(applied.Time)
 	query = `SELECT q.dimension,q.dimension_key,q.label,q.pv,q.uv,q.ip,q.visits,
 		(? AND (? OR q.reconciled)) accurate FROM (` + query + `) q`

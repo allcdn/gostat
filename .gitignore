@@ -1,4 +1,5 @@
 .env
+.ai-memory/
 **/gostat.env
 data/*.ipdb
 runtime-config.json

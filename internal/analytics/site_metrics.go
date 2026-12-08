@@ -158,79 +158,28 @@ func siteMetricParams(ids []int64) (string, []any) {
 }
 
 func (s *Store) siteMetricsToday(ctx context.Context, ids []int64, start, end time.Time, applied sql.NullTime) (map[int64]SiteCounts, error) {
-	out, err := s.siteMetricsDailyToday(ctx, ids, start, end, applied)
-	if err != nil || len(out) == len(ids) || !end.After(start) {
+	if !end.After(start) {
+		return nil, nil
+	}
+	active, err := s.sitesWithWindowData(ctx, ids, start, end, applied.Valid)
+	if err != nil || len(active) == 0 {
+		return nil, err
+	}
+	out, err := s.siteMetricsDailyToday(ctx, active, start, end, applied)
+	if err != nil || len(out) == len(active) {
 		return out, err
 	}
 	var missing []int64
-	for _, id := range ids {
+	for _, id := range active {
 		if _, ok := out[id]; !ok {
 			missing = append(missing, id)
 		}
 	}
 	parts, err := s.siteMetricsPartial(ctx, missing, start, end, applied.Valid)
-	for id, counts := range parts {
-		out[id] = counts
+	for id, part := range parts {
+		out[id] = part
 	}
 	return out, err
-}
-
-// 采集在同一事务更新日、小时、身份及明细。完整小时只校验小计和身份索引的存在性，
-// 首尾不足一小时用概况卡实际可见的明细核对。日汇总命中时无需重读、去重整天的身份。
-func (s *Store) siteMetricsDailyToday(ctx context.Context, ids []int64, start, end time.Time, applied sql.NullTime) (map[int64]SiteCounts, error) {
-	out := make(map[int64]SiteCounts, len(ids))
-	if !applied.Valid || !end.After(start) || start.Hour() != 0 || start.Format(dateLayout) != end.Format(dateLayout) {
-		return out, nil
-	}
-	marks, idArgs := siteMetricParams(ids)
-	var parts []string
-	var args []any
-	window := func(column string, from, until time.Time) string {
-		args = append(args, idArgs...)
-		args = append(args, sqlTimeBound(from), sqlTimeBound(until))
-		return " WHERE site_id IN (" + marks + ") AND " + column + ">=? AND " + column + "<?"
-	}
-	hours, edges := fullHours(start, end)
-	day := start.Format(dateLayout)
-	if hours.Start.Before(hours.End) {
-		args = append(args, day, day)
-		parts = append(parts, `SELECT h.site_id,h.pv,h.visits,h.uv lo_uv,h.uv hi_uv,h.ip lo_ip,h.ip hi_ip,
-			(h.pv>0 AND (h.uv=0 OR h.ip=0 OR
-			NOT EXISTS(SELECT 1 FROM metric_identity_hours i WHERE i.site_id=h.site_id AND i.bucket_date=? AND i.bucket_hour=h.bucket_hour AND i.kind='v') OR
-			NOT EXISTS(SELECT 1 FROM metric_identity_hours i WHERE i.site_id=h.site_id AND i.bucket_date=? AND i.bucket_hour=h.bucket_hour AND i.kind='i'))) gap
-			FROM hourly_metrics h`+window("bucket_hour", hours.Start, hours.End))
-	}
-	for _, edge := range edges {
-		parts = append(parts, `SELECT site_id,COUNT(*) pv,0 visits,0 lo_uv,COUNT(*) hi_uv,0 lo_ip,COUNT(*) hi_ip,MAX(ip_hash='') gap
-			FROM page_views`+window("event_time", edge.Start, edge.End)+" AND is_robot=0 GROUP BY site_id",
-			`SELECT site_id,0 pv,COUNT(*) visits,0 lo_uv,0 hi_uv,0 lo_ip,0 hi_ip,0 gap
-			FROM sessions`+window("started_at", edge.Start, edge.End)+" AND is_robot=0 GROUP BY site_id")
-	}
-	// 两天覆盖新旧时区的本地日期差；刚改过配置的站点保守回退。毫秒相同也走精确的排他边界。
-	args = append(args, day, start.UTC(), end.UTC().Truncate(time.Millisecond), !start.Before(applied.Time), applied.Time, start.AddDate(0, 0, -2).UTC(), sqlTimeBound(end), start.AddDate(0, 0, 1).UTC())
-	// 演示数据可能存在截止点之后的明细；按候选站点索引查到第一条即可排除，不汇总所有未来事件。
-	rows, err := s.reader().QueryContext(ctx, `SELECT d.site_id,d.pv,d.uv,d.ip,d.visits FROM (
-		SELECT site_id,SUM(pv) pv,SUM(visits) visits,MAX(lo_uv) lo_uv,SUM(hi_uv) hi_uv,MAX(lo_ip) lo_ip,SUM(hi_ip) hi_ip,MAX(gap) gap
-		FROM (`+strings.Join(parts, " UNION ALL ")+`) pieces GROUP BY site_id
-	) w JOIN daily_metrics d ON d.site_id=w.site_id AND d.bucket_date=? JOIN sites s ON s.id=d.site_id
-	WHERE d.updated_at>=? AND d.updated_at<? AND (? OR s.created_at>=?) AND (s.created_at=s.updated_at OR s.updated_at<?)
-		AND w.gap=0 AND w.pv=d.pv AND w.visits=d.visits AND d.uv BETWEEN w.lo_uv AND w.hi_uv AND d.ip BETWEEN w.lo_ip AND w.hi_ip
-		AND d.uv=d.new_visitors+d.old_visitors AND (d.pv=0 OR (d.uv>0 AND d.ip>0))
-		AND NOT EXISTS(SELECT 1 FROM page_views p WHERE p.site_id=d.site_id AND p.is_robot=0 AND p.event_time>=? AND p.event_time<?)
-		AND NOT EXISTS(SELECT 1 FROM ip_sketches a WHERE a.site_id=d.site_id AND a.bucket_date=d.bucket_date)`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id int64
-		var v SiteCounts
-		if err := rows.Scan(&id, &v.PV, &v.UV, &v.IP, &v.Visits); err != nil {
-			return nil, err
-		}
-		out[id] = v
-	}
-	return out, rows.Err()
 }
 
 // 与概况卡共用小时边界。完整小时读取聚合，两个边界只读实际窗口，身份跨小时和边界统一去重。
@@ -252,9 +201,9 @@ func (s *Store) siteMetricsPartial(ctx context.Context, ids []int64, start, end 
 		counts = append(counts, `SELECT site_id,SUM(pv),MAX(uv),MAX(ip),SUM(visits) FROM hourly_metrics`+
 			scope("bucket_hour>=? AND bucket_hour<?", hours.Start, hours.End)+" GROUP BY site_id")
 		if identities {
-			from, until := localDayBounds(start, end.In(start.Location()))
+			condition, bounds := siteMetricHourScope(start, end, hours)
 			members = append(members, `SELECT site_id,IF(kind='v',identity_key,NULL) visitor,IF(kind='i',identity_key,NULL) ip_key,0 edge_pv
-				FROM metric_identity_hours`+scope("bucket_date>=? AND bucket_date<? AND bucket_hour>=? AND bucket_hour<?", from, until, hours.Start, hours.End))
+				FROM metric_identity_hours`+scope(condition, bounds...))
 		}
 	}
 	for _, edge := range edges {
@@ -290,80 +239,118 @@ func (s *Store) siteMetricsPartial(ctx context.Context, ids []int64, start, end 
 	return out, rows.Err()
 }
 
-// 完整自然日优先读取日聚合。迁移前的计数和已归档的日期需要与保留的身份事实核对。
+// 日汇总可能在保留清理后重建，概况卡仍取日计数与现存日身份数中的较大值。
 func (s *Store) siteMetricsYesterday(ctx context.Context, ids []int64, day, end time.Time, applied sql.NullTime) (map[int64]SiteCounts, error) {
+	if !end.After(day) {
+		return nil, nil
+	}
 	// 部分时区在午夜跳时，AddDate 得到的同一墙钟时刻可能落在前一天的非午夜。
 	if !dateAt(day, day.Location()).Equal(day) || !dateAt(end, end.Location()).Equal(end) {
 		return s.siteMetricsPartial(ctx, ids, day, end, applied.Valid)
 	}
+	civil := civilDate(day, time.UTC)
+	if !civil.AddDate(0, 0, 1).Equal(civilDate(end, time.UTC)) {
+		// 跳过整个日期时，沿用概况卡的跨日去重与草图合并。
+		out := make(map[int64]SiteCounts, len(ids))
+		for _, id := range ids {
+			v, err := s.periodSummary(ctx, id, day, end, nil, true)
+			if err != nil {
+				return nil, err
+			}
+			out[id] = SiteCounts{PV: v.PV, UV: v.UV, IP: v.IP, Visits: v.Visits}
+		}
+		return out, nil
+	}
 	marks, args := siteMetricParams(ids)
-	rows, err := s.reader().QueryContext(ctx, `SELECT d.site_id,d.pv,d.uv,d.ip,d.visits,a.sketch,
-		(d.uv<>d.new_visitors+d.old_visitors OR d.pv>0 AND (d.uv=0 OR d.ip=0)) FROM daily_metrics d
+	members := "0,0"
+	if applied.Valid {
+		members = `IF(d.verify,(SELECT COUNT(*) FROM metric_identity_days v WHERE v.site_id=d.site_id AND v.bucket_date=d.bucket_date AND v.kind='v'),0),
+			IF(d.verify,(SELECT COUNT(*) FROM metric_identity_days i WHERE i.site_id=d.site_id AND i.bucket_date=d.bucket_date AND i.kind='i'),0)`
+	}
+	// 正常写入同时新增日身份和计数。日汇总删除后重建才可能少计仍保留的身份；
+	// 清理批次与审计同事务提交，小时总量还可识别只剩部分日汇总的旧数据。
+	aligned := day.Equal(day.UTC().Truncate(time.Hour)) && end.Equal(end.UTC().Truncate(time.Hour))
+	params := []any{!aligned || day.Before(applied.Time), civil, civil, day.UTC(), end.UTC(), domain.IPArchiveAlgorithm}
+	rows, err := s.reader().QueryContext(ctx, `SELECT d.site_id,d.pv,d.uv,d.ip,d.visits,d.archived,`+members+` FROM (
+		SELECT d.site_id,d.bucket_date,d.pv,d.uv,d.ip,d.visits,a.site_id IS NOT NULL archived,
+			(? OR a.site_id IS NOT NULL OR d.uv<>d.new_visitors+d.old_visitors OR d.pv=0 OR d.uv=0 OR d.ip=0
+			 OR EXISTS(SELECT 1 FROM retention_runs r WHERE r.site_id=d.site_id AND r.category='daily_metrics'
+				AND r.started_at>=? AND r.cutoff>? AND r.deleted_rows>0)
+			 OR d.pv<>(SELECT COALESCE(SUM(h.pv),0) FROM hourly_metrics h WHERE h.site_id=d.site_id AND h.bucket_hour>=? AND h.bucket_hour<?)) verify
+		FROM daily_metrics d
 		LEFT JOIN ip_sketches a ON a.site_id=d.site_id AND a.bucket_date=d.bucket_date AND a.algorithm=? AND a.precision_bits=14 AND a.secret_version=1
-		WHERE d.site_id IN (`+marks+`) AND d.bucket_date=?`, append(append([]any{domain.IPArchiveAlgorithm}, args...), day.Format(dateLayout))...)
+		WHERE d.site_id IN (`+marks+`) AND d.bucket_date=?) d`, append(append(params, args...), day.Format(dateLayout))...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := make(map[int64]SiteCounts, len(ids))
-	archives := make(map[int64][]byte)
-	var check []int64
+	archives := make(map[int64]bool)
+	var classify []int64
 	for rows.Next() {
-		var id int64
+		var id, uv, ip int64
 		var v SiteCounts
-		var sketch []byte
-		var incomplete bool
-		if err := rows.Scan(&id, &v.PV, &v.UV, &v.IP, &v.Visits, &sketch, &incomplete); err != nil {
+		var archived bool
+		if err := rows.Scan(&id, &v.PV, &v.UV, &v.IP, &v.Visits, &archived, &uv, &ip); err != nil {
 			return nil, err
 		}
-		out[id] = v
-		if applied.Valid && (day.Before(applied.Time) || sketch != nil || incomplete) {
-			check = append(check, id)
-			if sketch != nil {
-				archives[id] = sketch
+		if archived && applied.Valid {
+			archives[id] = true
+			if !day.Before(applied.Time) && uv+ip > 0 && v.UV == uv && v.IP == ip {
+				classify = append(classify, id)
 			}
-		}
-	}
-	if err := rows.Err(); err != nil || len(check) == 0 {
-		return out, err
-	}
-	marks, args = siteMetricParams(check)
-	known, join := "0", ""
-	if len(archives) > 0 && !day.Before(applied.Time) {
-		// 概况卡在每日身份数相符且所有访客可分类时标记精确，此时连损坏的草图也不应解码。
-		known = "COUNT(f.visitor_key)"
-		join = ` LEFT JOIN visitor_first_seen f FORCE INDEX (PRIMARY) ON d.kind='v' AND f.site_id=d.site_id
-			AND f.visitor_key=CONVERT(d.identity_key USING utf8mb4) COLLATE utf8mb4_unicode_ci AND f.first_valid_at<?`
-		args = append([]any{end.UTC()}, args...)
-	}
-	facts, err := s.reader().QueryContext(ctx, `SELECT d.site_id,SUM(d.kind='v'),SUM(d.kind='i'),`+known+
-		" FROM metric_identity_days d"+join+" WHERE d.site_id IN ("+marks+") AND d.bucket_date=? GROUP BY d.site_id", append(args, day.Format(dateLayout))...)
-	if err != nil {
-		return nil, err
-	}
-	defer facts.Close()
-	for facts.Next() {
-		var id, uv, ip, classified int64
-		if err := facts.Scan(&id, &uv, &ip, &classified); err != nil {
-			return nil, err
-		}
-		v := out[id]
-		if !day.Before(applied.Time) && v.UV == uv && v.IP == ip && classified == uv {
-			delete(archives, id)
 		}
 		v.UV, v.IP = max(v.UV, uv), max(v.IP, ip)
 		out[id] = v
 	}
-	if err := facts.Err(); err != nil || len(archives) == 0 {
+	if err := rows.Err(); err != nil || len(archives) == 0 {
 		return out, err
+	}
+	// 只有归档日的身份数与日汇总相符时，访客分类才决定是否使用草图。
+	// 从站点主键出发，遇到第一个无法分类的访客即停止。
+	if len(classify) > 0 {
+		marks, args = siteMetricParams(classify)
+		exact, err := s.reader().QueryContext(ctx, `SELECT s.id FROM sites s WHERE s.id IN (`+marks+`) AND NOT EXISTS(
+			SELECT 1 FROM metric_identity_days d LEFT JOIN visitor_first_seen f FORCE INDEX (PRIMARY)
+				ON f.site_id=d.site_id AND f.visitor_key=CONVERT(d.identity_key USING utf8mb4) COLLATE utf8mb4_unicode_ci AND f.first_valid_at<?
+			WHERE d.site_id=s.id AND d.bucket_date=? AND d.kind='v' AND f.visitor_key IS NULL)`, append(args, end.UTC(), day.Format(dateLayout))...)
+		if err != nil {
+			return nil, err
+		}
+		defer exact.Close()
+		for exact.Next() {
+			var id int64
+			if err := exact.Scan(&id); err != nil {
+				return nil, err
+			}
+			delete(archives, id)
+		}
+		if err := exact.Err(); err != nil || len(archives) == 0 {
+			return out, err
+		}
 	}
 	return out, s.mergeSiteDayArchives(ctx, day, archives, out)
 }
 
-func (s *Store) mergeSiteDayArchives(ctx context.Context, day time.Time, archives map[int64][]byte, out map[int64]SiteCounts) error {
+func (s *Store) mergeSiteDayArchives(ctx context.Context, day time.Time, archives map[int64]bool, out map[int64]SiteCounts) error {
 	ids := make([]int64, 0, len(archives))
+	for id := range archives {
+		ids = append(ids, id)
+	}
+	marks, args := siteMetricParams(ids)
+	storedRows, err := s.reader().QueryContext(ctx, `SELECT site_id,sketch FROM ip_sketches WHERE site_id IN (`+marks+`)
+		AND bucket_date=? AND algorithm=? AND precision_bits=14 AND secret_version=1`, append(args, day.Format(dateLayout), domain.IPArchiveAlgorithm)...)
+	if err != nil {
+		return err
+	}
+	defer storedRows.Close()
 	sketches := make(map[int64]*hll.Sketch, len(archives))
-	for id, blob := range archives {
+	for storedRows.Next() {
+		var id int64
+		var blob []byte
+		if err := storedRows.Scan(&id, &blob); err != nil {
+			return err
+		}
 		stored, merged := hll.New14(), hll.New14()
 		if err := stored.UnmarshalBinary(blob); err != nil {
 			return err
@@ -371,10 +358,11 @@ func (s *Store) mergeSiteDayArchives(ctx context.Context, day time.Time, archive
 		if err := merged.Merge(stored); err != nil {
 			return err
 		}
-		ids = append(ids, id)
 		sketches[id] = merged
 	}
-	marks, args := siteMetricParams(ids)
+	if err := storedRows.Err(); err != nil {
+		return err
+	}
 	rows, err := s.reader().QueryContext(ctx, `SELECT site_id,identity_key FROM metric_identity_days
 		WHERE site_id IN (`+marks+`) AND bucket_date=? AND kind='i'`, append(args, day.Format(dateLayout))...)
 	if err != nil {

@@ -180,6 +180,24 @@ func TestSourceAnalysisRecentSearchRiseAndInternalPath(t *testing.T) {
 			}
 		}
 	})
+	t.Run("many historical engine names do not truncate the selected day", func(t *testing.T) {
+		_, err := db.ExecContext(ctx, `INSERT INTO page_views
+			(site_id,event_id,page_view_id,session_id,visitor_key,event_time,path,host,source_type,search_engine,ip_hash,ip_version)
+			SELECT ?,CONCAT('past-event-',seq),CONCAT('past-view-',seq),0,'past',?,'/','source.invalid',
+				'search',CONCAT('A-historical-',seq),'past',4 FROM seq_1_to_65`, siteID, now.AddDate(0, 0, -1).UTC())
+		if err != nil {
+			t.Fatal(err)
+		}
+		results, err := store.V2Report(ctx, ReportEngine, filter)
+		if err != nil || len(results.Warnings) != 0 || len(results.Rows) != 2 {
+			t.Fatalf("rows=%+v warnings=%v err=%v", results.Rows, results.Warnings, err)
+		}
+		for _, row := range results.Rows {
+			if visits, ok := engineVisits[row.Label]; !ok || row.Visits != visits || row.Accuracy != "exact" {
+				t.Fatalf("engine outside window or visits lost: %+v", row)
+			}
+		}
+	})
 	t.Run("long ranges retain available engine aggregates", func(t *testing.T) {
 		longRange := filter
 		longRange.Start = "2026-10-01"

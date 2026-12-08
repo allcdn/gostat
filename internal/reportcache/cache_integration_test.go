@@ -3,8 +3,11 @@
 package reportcache
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -12,6 +15,124 @@ import (
 
 	"gostat/internal/domain"
 )
+
+func TestConcurrentLoadAndRefresh(t *testing.T) {
+	addr := os.Getenv("GOSTAT_TEST_REDIS_ADDR")
+	if addr == "" {
+		t.Skip("未指定隔离 Redis")
+	}
+	client := redis.NewClient(&redis.Options{Addr: addr, DB: 11, MaxRetries: -1, ContextTimeoutEnabled: true})
+	defer client.Close()
+	ctx := t.Context()
+	c := New(client, t.Name()+time.Now().String(), "trend")
+	k, _ := c.ReportKey(domain.Site{ID: 14}, 0, "today", "trend", []byte("period"))
+	defer c.Purge(context.Background(), 14)
+	var calls atomic.Int32
+	started, release := make(chan struct{}), make(chan struct{})
+	when := time.Now().UTC()
+	v := Value{At: when, Data: json.RawMessage(`{"pv":42}`)}
+	load := func(ctx context.Context) (Value, bool, error) {
+		if calls.Add(1) == 1 {
+			close(started)
+		}
+		select {
+		case <-release:
+			return v, true, nil
+		case <-ctx.Done():
+			return Value{}, false, ctx.Err()
+		}
+	}
+	const readers = 12
+	results := make(chan error, readers)
+	for range readers {
+		go func() {
+			value, _, err := c.Load(ctx, k, when, load)
+			if err == nil && (!value.At.Equal(when) || string(value.Data) != string(v.Data)) {
+				err = errors.New("合并查询丢失统计截止时刻或正文")
+			}
+			results <- err
+		}()
+	}
+	<-started
+	close(release)
+	for range readers {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("并发冷启动回源 %d 次", calls.Load())
+	}
+
+	v.At = time.Now().Add(-TTL * 3 / 4)
+	c.Write(ctx, c.Read(ctx, []Key{k}, when), map[Key]Value{k: v})
+	refreshing, finish := make(chan struct{}), make(chan struct{})
+	fresh := func(ctx context.Context) (Value, bool, error) {
+		close(refreshing)
+		select {
+		case <-finish:
+			return Value{At: time.Now(), Data: json.RawMessage(`{"pv":43}`)}, true, nil
+		case <-ctx.Done():
+			return Value{}, false, ctx.Err()
+		}
+	}
+	cached, status, err := c.Load(ctx, k, time.Now(), fresh)
+	if err != nil || status != Hit || !cached.At.Equal(v.At) {
+		t.Fatalf("提前刷新时未保留有效快照：%v，%s", err, status)
+	}
+	<-refreshing
+	next, leader := c.claim(fillKey{k, ""})
+	if leader {
+		t.Fatal("后台刷新仍在进行时被重复领取")
+	}
+	c.Purge(ctx, 14)
+	close(finish)
+	<-next.done
+	if len(c.Read(ctx, []Key{k}, time.Now()).Hits) != 0 {
+		t.Fatal("清空期间启动的刷新写回了数据")
+	}
+	failed := errors.New("数据库查询失败")
+	_, status, err = c.Load(ctx, k, time.Now(), func(context.Context) (Value, bool, error) {
+		return Value{}, false, failed
+	})
+	if !errors.Is(err, failed) || status != Bypass || len(c.Read(ctx, []Key{k}, time.Now()).Hits) != 0 {
+		t.Fatalf("错误被缓存或错误状态丢失：%v，%s", err, status)
+	}
+	lookup := c.Read(ctx, []Key{k}, time.Now())
+	id := fillKey{k, lookup.fences[k]}
+	first, leader := c.claim(id)
+	if !leader {
+		t.Fatal("前次回源未释放")
+	}
+	waiter, cancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer cancel()
+	_, _, err = c.Load(waiter, k, time.Now(), func(context.Context) (Value, bool, error) {
+		t.Fatal("已取消的等待者又发起了查询")
+		return Value{}, false, nil
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("等待者未按请求截止时间退出：%v", err)
+	}
+	var retries atomic.Int32
+	for range readers {
+		go func() {
+			_, _, err := c.Load(ctx, k, time.Now(), func(context.Context) (Value, bool, error) {
+				retries.Add(1)
+				return Value{At: time.Now(), Data: json.RawMessage(`{"pv":44}`)}, true, nil
+			})
+			results <- err
+		}()
+	}
+	c.finish(id, first, true)
+	for range readers {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := retries.Load(); got != 1 {
+		t.Fatalf("首请求取消后同时回源 %d 次", got)
+	}
+}
 
 func TestRedisSnapshotLifetimeAndPurgeFence(t *testing.T) {
 	addr := os.Getenv("GOSTAT_TEST_REDIS_ADDR")

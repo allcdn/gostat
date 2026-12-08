@@ -94,6 +94,17 @@ func TestFreshDatabaseMigration(t *testing.T) {
 		('event_definitions','event_facts','conversion_definitions','conversion_facts','click_facts','report_bookmarks')`).Scan(&redundantTables); err != nil || redundantTables != 0 {
 		t.Fatalf("redundant tables=%d err=%v", redundantTables, err)
 	}
+	for _, idx := range []struct{ table, name, columns string }{
+		{"page_views", "idx_page_report_window", "site_id,is_robot,event_time,ip_address,visitor_key"},
+		{"sessions", "idx_session_entry_window", "site_id,report_entry_kind,started_at,id,visitor_key"},
+	} {
+		var columns string
+		if err := db.QueryRowContext(ctx, `SELECT GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX)
+			FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND INDEX_NAME=?`,
+			idx.table, idx.name).Scan(&columns); err != nil || columns != idx.columns {
+			t.Fatalf("%s 索引列=%q，错误=%v", idx.name, columns, err)
+		}
+	}
 	var redundantIndexes int
 	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.STATISTICS
 		WHERE TABLE_SCHEMA=DATABASE() AND

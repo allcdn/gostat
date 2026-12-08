@@ -52,7 +52,7 @@ func (s *Store) resolveReport(ctx context.Context, f Filter, cards bool) (*Store
 	if err != nil {
 		return nil, r, nil, err
 	}
-	if len(filters) == 0 || (!cards && r.StartAt.AddDate(0, 0, 1).Before(r.EndAt)) {
+	if !cards && (len(filters) == 0 || r.StartAt.AddDate(0, 0, 1).Before(r.EndAt)) {
 		return s, r, func() {}, nil
 	}
 	view, release, err := s.readSnapshot(ctx)

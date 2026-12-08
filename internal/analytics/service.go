@@ -12,6 +12,7 @@ type Store struct {
 	db      *sql.DB
 	readTx  *sql.Tx
 	urlBase string
+	cutover *sql.NullTime
 }
 
 type queryReader interface {
@@ -27,6 +28,9 @@ func (s *Store) reader() queryReader {
 }
 
 func (s *Store) readSnapshot(ctx context.Context) (*Store, func(), error) {
+	if s.readTx != nil {
+		return s, func() {}, nil
+	}
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
 	if err != nil {
 		return nil, nil, err

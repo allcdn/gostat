@@ -60,10 +60,14 @@ func TestVisitorLoyaltyAndActivityBuckets(t *testing.T) {
 	for _, visitor := range visitors {
 		for day := 0; day < visitor.days; day++ {
 			started := now.AddDate(0, 0, -day).Add(time.Duration(day) * time.Minute)
+			spelling := visitor.key
+			if visitor.key == "two" && day == 1 {
+				spelling = "TWO"
+			}
 			_, err := db.ExecContext(ctx, `INSERT INTO sessions
 				(site_id,session_key,visitor_key,started_at,last_seen_at,entry_path,ip_hash,ip_version,source_type,is_robot)
 				VALUES(?,?,?,?,?,'/',?,4,'direct',0)`,
-				siteID, fmt.Sprintf("%s-session-%d", visitor.key, day), visitor.key,
+				siteID, fmt.Sprintf("%s-session-%d", visitor.key, day), spelling,
 				started.UTC(), started.UTC(), visitor.ip)
 			if err != nil {
 				t.Fatal(err)
@@ -78,6 +82,11 @@ func TestVisitorLoyaltyAndActivityBuckets(t *testing.T) {
 		_, _ = db.ExecContext(ctx, `INSERT INTO visitor_first_seen(site_id,visitor_key,first_valid_at,first_bucket)
 			VALUES(?,?,?,?)`, siteID, visitor.key, now.AddDate(0, 0, -10).UTC(), "2026-11-26")
 	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO sessions
+		(site_id,session_key,visitor_key,started_at,last_seen_at,entry_path,ip_hash,ip_version,source_type,is_robot,entry_source_type,entry_search_keyword)
+		VALUES(?,'legacy-robot','two',?,?,'/','',4,'search',1,'search','example')`, siteID, now.UTC(), now.UTC()); err != nil {
+		t.Fatal(err)
+	}
 	store := NewWithBaseURL(db, "https://bucket.invalid")
 	filter := Filter{
 		SiteID: siteID, Timezone: loc.String(), Start: "2026-12-06", End: "2026-12-06",
@@ -90,7 +99,7 @@ func TestVisitorLoyaltyAndActivityBuckets(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(loyalty.Rows) != 4 || loyalty.Rows[0].Label != "1 次" ||
-		loyalty.Rows[1].Label != "2 次" || loyalty.Rows[3].Label != "11 次及以上" {
+		loyalty.Rows[1].Label != "2 次" || loyalty.Rows[1].Visits != 2 || loyalty.Rows[3].Label != "11 次及以上" {
 		t.Fatalf("loyalty buckets = %+v", loyalty.Rows)
 	}
 	activityFilter := filter

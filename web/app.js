@@ -182,11 +182,36 @@ const SITE_METRICS_BATCH_SIZE = 50;
 const SITE_METRICS_CONCURRENCY = 2;
 const SITE_TOTAL_METRICS = ["pv", "uv", "ip", "visits"];
 const siteDailyMetrics = new WeakMap();
-let siteMetricsController;
+let initializing, siteMetricsController;
 let settingsRead, settingsConfigRead, exportRequest;
 const metricNumber = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 0 });
+const dateFields = { year: "numeric", month: "2-digit", day: "2-digit" };
+const clockFields = { hour: "2-digit", minute: "2-digit", hourCycle: "h23" };
+const siteDayFormat = siteDateFormatter("en-CA", dateFields);
+const siteClockFormat = siteDateFormatter("zh-CN", clockFields);
+const siteShortDateFormat = siteDateFormatter("zh-CN", { month: "2-digit", day: "2-digit" });
+const siteHourFormat = siteDateFormatter("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", hourCycle: "h23" });
+const siteDateTimeFormat = siteDateFormatter("zh-CN", { month: "2-digit", day: "2-digit", ...clockFields });
+const siteFullDateTimeFormat = siteDateFormatter("en-CA", { ...dateFields, ...clockFields, second: "2-digit" });
+const siteOffsetFormat = siteDateFormatter("en", { timeZoneName: "longOffset" });
 
-async function init() {
+function siteDateFormatter(locale, options) {
+  let zone, formatter;
+  return (timeZone = state.site?.timezone || "Asia/Shanghai") => {
+    if (zone !== timeZone) {
+      formatter = new Intl.DateTimeFormat(locale, { ...options, timeZone });
+      zone = timeZone;
+    }
+    return formatter;
+  };
+}
+
+function init() {
+  if (!initializing) initializing = initializeWorkspace().finally(() => { initializing = null; });
+  return initializing;
+}
+
+async function initializeWorkspace() {
   try {
     const bootstrap = await api("/api/admin/bootstrap");
     state.sites = Array.isArray(bootstrap.sites) ? bootstrap.sites : [];
@@ -388,8 +413,7 @@ async function route(options = {}) {
     return;
   }
   if (state.route === "sites") {
-    renderSitesView();
-    loadSiteMetrics();
+    readSiteMetrics(state.sites);
     return;
   }
   if (ROUTES[state.route].type === "export") {
@@ -406,14 +430,13 @@ function hydrateFromURL() {
     const site = state.sites.find((item) => String(item.id) === savedSite);
     if (site) state.site = site;
   }
-  setPreset("today", false);
   const start = params.get("start") || "";
   const end = params.get("end") || "";
   if (validRange(start, end)) {
     state.range = { start, end };
     const preset = params.get("preset");
     state.preset = ["today", "yesterday", "7d", "30d"].includes(preset) ? preset : "custom";
-  }
+  } else setPreset("today", false);
   const visitor = params.get("visitor") || "all";
   state.visitor = ["all", "new", "old"].includes(visitor) ? visitor : "all";
   const compare = params.has("compare") ? params.get("compare") : "";
@@ -485,7 +508,7 @@ function navigate(key, options = {}) {
 }
 
 function setPreset(preset, refresh = true) {
-  const today = siteLocalDate(state.site?.timezone);
+  const today = localDateKey(new Date());
   const end = today;
   let start = today;
   if (preset === "yesterday") start = shiftDate(today, -1);
@@ -826,7 +849,7 @@ function renderSitesView() {
         <div class="site-list-foot"><span id="site-metrics-status" role="status"></span><button class="text-button" type="button" data-action="retry-site-metrics" hidden>重试</button></div>
       </section>
     </div>`;
-  filterSites();
+  if (state.siteSearch.trim()) filterSites();
 }
 
 function filterSites() {
@@ -839,13 +862,33 @@ function filterSites() {
   document.getElementById("site-search-count").textContent = query ? `匹配 ${number(visible)} / ${number(rows.length)} 个网站` : `${number(rows.length)} 个网站`;
 }
 
+function siteSearchText(site) {
+  return `${site.name} ${site.domain}`.toLowerCase();
+}
+
 function siteRow(site) {
-  return `<tr data-site-row="${escapeAttr(site.id)}" data-site-search="${escapeAttr(`${site.name} ${site.domain}`.toLowerCase())}">
+  return `<tr data-site-row="${escapeAttr(site.id)}" data-site-search="${escapeAttr(siteSearchText(site))}">
     <td><button class="site-name-button" data-action="open-report" data-site-id="${escapeAttr(site.id)}" title="${escapeAttr(`${site.name} · ${site.domain}`)}"><b>${escapeHtml(site.name)}</b><span>${escapeHtml(site.domain)}</span></button></td>
     <td class="site-metric" data-metric="pv" data-label="今日 PV">—</td><td class="site-metric" data-metric="ip" data-label="今日 IP">—</td><td class="site-metric" data-metric="uv" data-label="今日 UV">—</td>
     <td class="site-metric muted" data-metric="yesterday_pv" data-label="昨日 PV">—</td><td class="site-metric muted" data-metric="yesterday_ip" data-label="昨日 IP">—</td><td class="site-metric muted" data-metric="yesterday_uv" data-label="昨日 UV">—</td>
     <td><div class="row-actions"><button data-action="open-report" data-site-id="${escapeAttr(site.id)}">查看报表</button><button data-action="open-code" data-site-id="${escapeAttr(site.id)}">获取代码</button><button data-action="open-config" data-site-id="${escapeAttr(site.id)}">网站设置</button><button data-action="delete-site" data-site-id="${escapeAttr(site.id)}">删除</button></div></td>
   </tr>`;
+}
+
+function renderSelectedMetric(payload) {
+  for (const button of document.querySelectorAll("[data-summary-metric]")) {
+    const selected = button.dataset.summaryMetric === state.metric;
+    button.classList.toggle("active", selected);
+    button.setAttribute("aria-pressed", String(selected));
+  }
+  if (state.route === "overview") {
+    document.querySelector(".overview-grid .chart-card").outerHTML = overviewTrendCard(payload);
+  } else {
+    document.querySelector(".trend-panel").outerHTML = trendChartPanel(payload);
+    if (hasTrendComparison(payload) && !payload.unavailable?.rows && payload.rows?.length) {
+      document.querySelector(".trend-details-panel").outerHTML = trendDetailPanel(payload);
+    }
+  }
 }
 
 function renderReport(payload, refreshing = false) {
@@ -881,7 +924,6 @@ function renderOverview(payload) {
   const forecast = overview.yesterday_at_now_end ? { ...card("forecast"), bounce_rate: null, avg_duration: null } : {};
   const yesterdayAtNow = overview.yesterday_at_now_end ? card("yesterday_at_now") : {};
   const comparisonTime = formatDateTime(overview.yesterday_at_now_end);
-  const series = payload.series || [];
   const rank = (key, title, dimension, metric, chart) => rankingCard(title, overview.rankings?.[key] || overview[key] || [], dimension, metric, chart, missing[`overview.${key}`]);
   return `<div class="report-page">
     ${reportHeader("网站概况", "查看今日流量、趋势变化与主要来源")}
@@ -896,7 +938,7 @@ function renderOverview(payload) {
       <p class="traffic-note">${comparisonTime ? `昨日同期截至 ${escapeHtml(comparisonTime)}。预计今日按今日已过时段推算。` : "暂无昨日同期数据。"}</p>
     </section>
     <div class="report-grid overview-grid">
-      ${chartCard("流量趋势", series, true, false, missing.series)}
+      ${overviewTrendCard(payload)}
       ${rank("top_keywords", "搜索词 Top 10", "search_keyword", "visits")}
       ${rank("top_sources", "来路域名 Top 10", "source_domain", "visits")}
       ${rank("top_pages", "热门页面 Top 10", "page")}
@@ -1026,7 +1068,8 @@ function renderTrendPage(payload, route) {
     ${periodCountNote(summary.coverage || payload.coverage)}
     ${summary.compare_coverage && summary.compare_coverage.accuracy !== "exact" ? periodCountNote(summary.compare_coverage, null, "对比周期") : ""}
     <p class="report-scope-note">趋势中的 PV、UV、IP 和访问次数使用各自独立去重口径；切换指标不会改变原始统计范围。</p>
-    ${trendPanel(payload)}
+    ${trendChartPanel(payload)}
+    ${trendDetailPanel(payload)}
   </div>`;
 }
 
@@ -1092,21 +1135,25 @@ function granularityControl() {
   return `<label class="trend-control"><span>时间粒度</span><select data-granularity-control="true" aria-label="时间粒度"${visitorScoped ? " disabled" : ""}>${options.map(([value, label]) => `<option value="${value}"${selected === value ? " selected" : ""}>${label}</option>`).join("")}</select></label>`;
 }
 
-function trendPanel(payload) {
+function hasTrendComparison(payload) {
+  return Boolean(state.compare) && !payload.unavailable?.["series.compare"];
+}
+
+function trendChartPanel(payload) {
   const summary = payload.summary || {};
-  const series = payload.series || [];
-  const rows = payload.rows || [];
   const missing = payload.unavailable || {};
-  const compare = Boolean(state.compare) && !missing["series.compare"];
   return `<section class="panel trend-panel">${panelHeading("流量趋势", state.compare ? compareLabel(state.compare) : rangeLabel())}
     <div class="panel-body">
-      ${missing.series ? unavailableNote(missing.series) : renderTrend(series, state.metric, compare)}
+      ${missing.series ? unavailableNote(missing.series) : renderTrend(payload.series || [], state.metric, hasTrendComparison(payload))}
       ${missing.summary || missing["summary.compare"] ? "" : trendComparisonSummary(summary, state.metric)}
     </div>
-  </section>
-  <section class="panel">
+  </section>`;
+}
+
+function trendDetailPanel(payload) {
+  return `<section class="panel trend-details-panel">
     ${panelHeading("趋势明细", `${rangeLabel()} · 时间粒度：${granularityLabel(trendGranularity())}`)}
-    ${missing.rows ? unavailableNote(missing.rows) : trendDetailTable(rows, series, compare)}
+    ${payload.unavailable?.rows ? unavailableNote(payload.unavailable.rows) : trendDetailTable(payload.rows || [], payload.series || [], hasTrendComparison(payload))}
   </section>`;
 }
 
@@ -1199,7 +1246,7 @@ function renderRealtimeChart(series, realtimeWindow) {
 function realtimeBucketLabel(value) {
   const date = new Date(value);
   if (Number.isNaN(date.valueOf())) return "";
-  return new Intl.DateTimeFormat("zh-CN", { timeZone: state.site?.timezone || "Asia/Shanghai", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(date);
+  return localClockLabel(date);
 }
 
 function chartHoverIndicator(top, bottom) {
@@ -1233,19 +1280,13 @@ function trendTooltipBucketLabel(start, end) {
 }
 
 function localDateKey(date) {
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: state.site?.timezone || "Asia/Shanghai",
-    year: "numeric", month: "2-digit", day: "2-digit",
-  }).formatToParts(date);
+  const parts = siteDayFormat().formatToParts(date);
   const value = Object.fromEntries(parts.map((part) => [part.type, part.value]));
   return `${value.year}-${value.month}-${value.day}`;
 }
 
 function localClockLabel(date) {
-  return new Intl.DateTimeFormat("zh-CN", {
-    timeZone: state.site?.timezone || "Asia/Shanghai",
-    hour: "2-digit", minute: "2-digit", hourCycle: "h23",
-  }).format(date);
+  return siteClockFormat().format(date);
 }
 
 function comparisonOffsetDays(compare = state.compare) {
@@ -1495,8 +1536,9 @@ function summaryCell(label, value, metric = "") {
   return `<button class="summary-cell${active ? " active" : ""}" type="button" data-summary-metric="${metric}" aria-pressed="${active}" title="${action}">${body}</button>`;
 }
 
-function chartCard(title, series, large = false, showComparison = false, reason) {
-  return `<section class="panel chart-card ${large ? "wide" : ""}">${panelHeading(title, `${metricLabel(state.metric)} · ${rangeLabel()} · 可切换指标`)}<div class="panel-body">${reason ? unavailableNote(reason) : renderTrend(series, state.metric, showComparison)}</div></section>`;
+function overviewTrendCard(payload) {
+  const reason = payload.unavailable?.series;
+  return `<section class="panel chart-card wide">${panelHeading("流量趋势", `${metricLabel(state.metric)} · ${rangeLabel()} · 可切换指标`)}<div class="panel-body">${reason ? unavailableNote(reason) : renderTrend(payload.series || [], state.metric)}</div></section>`;
 }
 
 function rankingCard(title, rows, dimension, metric = "pv", chart = false, reason) {
@@ -1773,10 +1815,11 @@ function comparisonRate(current, previous) {
 
 function trendDetailTable(rows, series, showComparison = state.compare !== "") {
   if (!rows.length) return `<div class="table-empty-state"><strong>当前周期没有趋势数据</strong><span>调整日期范围或时间粒度后再试。</span></div>`;
-  const rowLabel = (row, index) => {
+  const multiDayHours = state.range.start !== state.range.end && trendGranularity() === "hour";
+  const labels = rows.map((row, index) => {
     const point = series[index];
-    return point && trendGranularity() === "hour" && state.range.start !== state.range.end ? trendBucketLabel(point.start, point.end) : row.label;
-  };
+    return escapeHtml(multiDayHours && point ? trendBucketLabel(point.start, point.end) : row.label);
+  });
   const change = (row, index, tag) => {
     if (!showComparison) return "";
     const current = Number(row[state.metric] || 0);
@@ -1784,9 +1827,9 @@ function trendDetailTable(rows, series, showComparison = state.compare !== "") {
     return `<${tag} class="${current > previous ? "metric-up" : current < previous ? "metric-down" : ""}">${comparisonRate(current, previous)}</${tag}>`;
   };
   return `<div class="trend-detail-desktop table-scroll"><table class="data-table trend-detail-table"><thead><tr><th>时间</th><th>独立 IP</th><th>访客数（UV）</th><th>浏览量（PV）</th><th>访问次数</th>${showComparison ? `<th>${escapeHtml(metricLabel(state.metric))}变化</th>` : ""}</tr></thead><tbody>
-    ${rows.map((row, index) => `<tr><td class="label-cell">${escapeHtml(rowLabel(row, index))}</td><td>${number(row.ip)}</td><td>${number(row.uv)}</td><td>${number(row.pv)}</td><td>${number(row.visits)}</td>${change(row, index, "td")}</tr>`).join("")}
+    ${rows.map((row, index) => `<tr><td class="label-cell">${labels[index]}</td><td>${number(row.ip)}</td><td>${number(row.uv)}</td><td>${number(row.pv)}</td><td>${number(row.visits)}</td>${change(row, index, "td")}</tr>`).join("")}
   </tbody></table></div>
-  <div class="trend-detail-mobile">${rows.map((row, index) => `<article class="trend-mobile-row"><header><strong>${escapeHtml(rowLabel(row, index))}</strong>${change(row, index, "span")}</header><div><span>独立 IP<b>${number(row.ip)}</b></span><span>访客数（UV）<b>${number(row.uv)}</b></span><span>浏览量（PV）<b>${number(row.pv)}</b></span><span>访问次数<b>${number(row.visits)}</b></span></div></article>`).join("")}</div>`;
+  <div class="trend-detail-mobile">${rows.map((row, index) => `<article class="trend-mobile-row"><header><strong>${labels[index]}</strong>${change(row, index, "span")}</header><div><span>独立 IP<b>${number(row.ip)}</b></span><span>访客数（UV）<b>${number(row.uv)}</b></span><span>浏览量（PV）<b>${number(row.pv)}</b></span><span>访问次数<b>${number(row.visits)}</b></span></div></article>`).join("")}</div>`;
 }
 
 function settingsPageShell(isGlobal, body) {
@@ -2415,11 +2458,9 @@ function handleWorkspaceClick(event) {
     const metric = chartMetric?.dataset.chartMetric || summaryMetric?.dataset.summaryMetric;
     if (!["ip", "uv", "pv", "visits"].includes(metric) || metric === state.metric) return;
     state.metric = metric;
-    syncReportURL();
     if (state.payload) {
-      const status = document.querySelector(".report-refresh-status");
-      renderReport(state.payload || {});
-      if (status) document.querySelector(".report-refresh-status").replaceWith(status);
+      syncReportURL();
+      renderSelectedMetric(state.payload);
       document.querySelector(`[${chartMetric ? "data-chart-metric" : "data-summary-metric"}="${metric}"]`)?.focus({ preventScroll: true });
     } else loadReport();
     return;
@@ -2428,7 +2469,6 @@ function handleWorkspaceClick(event) {
   if (realtimeWindow) {
     if (state.realtimeWindow === Number(realtimeWindow.dataset.realtimeWindow)) return;
     state.realtimeWindow = Number(realtimeWindow.dataset.realtimeWindow);
-    syncReportURL();
     loadReport();
     return;
   }
@@ -2443,7 +2483,6 @@ function handleWorkspaceClick(event) {
   if (event.target.id === "ip-report-clear") {
     state.realtimeFilters.ip = "";
     state.page = 1;
-    syncReportURL();
     loadReport();
     return;
   }
@@ -2453,7 +2492,6 @@ function handleWorkspaceClick(event) {
     if (["ip", "uv", "pv", "visits"].includes(metric)) {
       state.metric = metric;
       state.page = 1;
-      syncReportURL();
       loadReport();
     }
     return;
@@ -3040,7 +3078,6 @@ function handleWorkspaceSubmit(event) {
     const value = document.getElementById("ip-report-address").value.trim();
     state.realtimeFilters.ip = value;
     state.page = 1;
-    syncReportURL();
     loadReport();
     return;
   }
@@ -3498,18 +3535,23 @@ function writeSiteMetricRow(row, entry, updatedAt) {
   else siteDailyMetrics.delete(row);
 }
 
-function* siteMetricBatches(rows) {
+function* siteMetricBatches(sites) {
   // 保留未发出行的表格顺序，搜索变化时可重新优先取匹配行。
-  const pending = new Set(rows);
+  const pending = new Set(sites);
   while (pending.size > SITE_METRICS_FIRST_BATCH_SIZE) {
     const search = state.siteSearch;
-    const visible = [], hidden = [];
-    for (const row of pending) (row.hidden ? hidden : visible).push(row);
-    const ordered = visible.concat(hidden);
-    let size = visible.length ? Math.min(visible.length, SITE_METRICS_FIRST_BATCH_SIZE) : SITE_METRICS_BATCH_SIZE;
+    const query = search.trim().toLowerCase();
+    let ordered = [...pending];
+    let size = SITE_METRICS_FIRST_BATCH_SIZE;
+    if (query) {
+      const visible = [], hidden = [];
+      for (const site of ordered) (siteSearchText(site).includes(query) ? visible : hidden).push(site);
+      ordered = visible.concat(hidden);
+      size = visible.length ? Math.min(visible.length, SITE_METRICS_FIRST_BATCH_SIZE) : SITE_METRICS_BATCH_SIZE;
+    }
     for (let next = 0; next < ordered.length && search === state.siteSearch;) {
       const batch = ordered.slice(next, next + size);
-      for (const row of batch) pending.delete(row);
+      for (const site of batch) pending.delete(site);
       next += batch.length;
       size = SITE_METRICS_BATCH_SIZE;
       yield batch;
@@ -3518,51 +3560,75 @@ function* siteMetricBatches(rows) {
   if (pending.size) yield [...pending];
 }
 
-async function loadSiteMetrics(invalidateSiteID) {
+function siteMetricsView() {
   const status = document.getElementById("site-metrics-status");
   const retry = document.querySelector('[data-action="retry-site-metrics"]');
-  if (!status || !retry || (retry.disabled && invalidateSiteID == null)) return;
-  const rows = [...document.querySelectorAll("[data-site-row]")];
+  const rows = new Map(Array.from(document.querySelectorAll("[data-site-row]"), row => [row.dataset.siteRow, row]));
+  return {status, retry, rows};
+}
+
+function loadSiteMetrics(invalidateSiteID) {
+  const view = siteMetricsView();
+  if (!view.status || !view.retry || (view.retry.disabled && invalidateSiteID == null)) return;
   if (invalidateSiteID != null) {
-    const row = rows.find(row => row.dataset.siteRow === String(invalidateSiteID));
+    const row = view.rows.get(String(invalidateSiteID));
     if (row) writeSiteMetricRow(row, null);
     updateSiteTotals({});
   }
-  const batches = siteMetricBatches(rows.filter(row => !siteDailyMetrics.has(row)));
+  const pending = state.sites.filter(site => {
+    const row = view.rows.get(String(site.id));
+    return row && !siteDailyMetrics.has(row);
+  });
+  return readSiteMetrics(pending, view);
+}
+
+async function readSiteMetrics(sites, view) {
+  const batches = siteMetricBatches(sites);
   siteMetricsController?.abort();
   const controller = new AbortController();
   siteMetricsController = controller;
-  const active = () => status.isConnected && !controller.signal.aborted;
-  retry.disabled = true;
-  retry.hidden = true;
-  status.textContent = "正在加载今日流量";
+  const active = () => !controller.signal.aborted && (!view || view.status.isConnected);
   const read = async () => {
     for (const batch of batches) {
       if (!active()) return;
       try {
-        const query = new URLSearchParams({ site_ids: batch.map(row => row.dataset.siteRow).join(",") });
+        const query = new URLSearchParams({ site_ids: batch.map(site => site.id).join(",") });
         const payload = await api(`/api/admin/v2/site-metrics?${query}`, { signal: controller.signal });
         if (!active()) return;
         const entries = new Map(payload.sites.map(entry => [String(entry.site_id), entry]));
         const instant = payload.updated_at;
         const updatedAt = typeof instant === "string" && /T\d{2}:\d{2}.*(?:Z|[+-]\d{2}:\d{2})$/i.test(instant)
           ? Date.parse(instant) : NaN;
-        for (const row of batch) writeSiteMetricRow(row, entries.get(row.dataset.siteRow), updatedAt);
+        for (const site of batch) {
+          const id = String(site.id);
+          writeSiteMetricRow(view.rows.get(id), entries.get(id), updatedAt);
+        }
       } catch (error) {
         if (error.auth) controller.abort();
       }
     }
   };
-  await Promise.all(Array.from({ length: SITE_METRICS_CONCURRENCY }, read));
+  // 首批只依赖已授权的站点列表，可以和建表并行；响应在当前同步渲染完成后才会写入。
+  const loading = Promise.all(Array.from({ length: SITE_METRICS_CONCURRENCY }, read));
+  if (!view) {
+    renderSitesView();
+    view = siteMetricsView();
+  }
+  const {status, retry, rows} = view;
+  retry.disabled = true;
+  retry.hidden = true;
+  status.textContent = "正在加载今日流量";
+  await loading;
   if (siteMetricsController === controller) siteMetricsController = null;
   if (!active()) return;
-  const failed = rows.reduce((count, row) => count + Number(!siteDailyMetrics.has(row)), 0);
+  let failed = 0;
+  for (const row of rows.values()) if (!siteDailyMetrics.has(row)) failed++;
   const totals = {};
   let cutoffLabel = "";
   if (!failed) {
     let earliest = Infinity;
     for (const key of SITE_TOTAL_METRICS) totals[key] = 0;
-    for (const row of rows) {
+    for (const row of rows.values()) {
       const { today, updatedAt } = siteDailyMetrics.get(row);
       for (const key of SITE_TOTAL_METRICS) totals[key] += today[key];
       // 任一行缺少有效时间时，NaN 会让全站截止时间保持为空。
@@ -3583,17 +3649,6 @@ function updateSiteTotals(totals) {
     const target = document.getElementById(`site-total-${metric}`);
     if (target) target.textContent = number(totals[metric]);
   }
-}
-
-function siteLocalDate(timeZone) {
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: timeZone || "Asia/Shanghai",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).formatToParts(new Date());
-  const value = Object.fromEntries(parts.map((part) => [part.type, part.value]));
-  return `${value.year}-${value.month}-${value.day}`;
 }
 
 function startRealtime() {
@@ -3752,7 +3807,7 @@ function bucketLabel(value) {
   if (!value) return "";
   const date = new Date(value);
   if (Number.isNaN(date.valueOf())) return String(value);
-  return new Intl.DateTimeFormat("zh-CN", { timeZone: state.site?.timezone || "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", hourCycle: "h23" }).format(date);
+  return siteHourFormat().format(date);
 }
 
 function trendBucketLabel(start, end) {
@@ -3761,7 +3816,7 @@ function trendBucketLabel(start, end) {
   if (Number.isNaN(startDate.valueOf())) return String(start || "");
   const timeZone = state.site?.timezone || "Asia/Shanghai";
   if (!Number.isNaN(endDate.valueOf()) && endDate - startDate >= 20 * 60 * 60 * 1000) {
-    return new Intl.DateTimeFormat("zh-CN", { timeZone, month: "2-digit", day: "2-digit" }).format(startDate);
+    return siteShortDateFormat(timeZone).format(startDate);
   }
   const label = bucketLabel(start);
   if (endDate - startDate === 60 * 60 * 1000 && hasAdjacentTimezoneOffset(startDate, timeZone)) {
@@ -3776,8 +3831,7 @@ function hasAdjacentTimezoneOffset(date, timeZone) {
 }
 
 function timezoneOffsetLabel(date, timeZone) {
-  return new Intl.DateTimeFormat("en", { timeZone, timeZoneName: "longOffset" })
-    .formatToParts(date)
+  return siteOffsetFormat(timeZone).formatToParts(date)
     .find((part) => part.type === "timeZoneName")?.value || "GMT";
 }
 
@@ -3801,21 +3855,14 @@ function formatDateTime(value) {
   if (!value) return "";
   const date = new Date(value);
   if (Number.isNaN(date.valueOf())) return "";
-  return new Intl.DateTimeFormat("zh-CN", {
-    timeZone: state.site?.timezone || "Asia/Shanghai",
-    month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
-  }).format(date);
+  return siteDateTimeFormat().format(date);
 }
 
 function formatFullDateTime(value) {
   if (!value) return "";
   const date = new Date(value);
   if (Number.isNaN(date.valueOf())) return "";
-  const parts = new Intl.DateTimeFormat("en-CA", {
-    timeZone: state.site?.timezone || "Asia/Shanghai",
-    year: "numeric", month: "2-digit", day: "2-digit",
-    hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23",
-  }).formatToParts(date);
+  const parts = siteFullDateTimeFormat().formatToParts(date);
   const valueByType = Object.fromEntries(parts.map((part) => [part.type, part.value]));
   return `${valueByType.year}-${valueByType.month}-${valueByType.day} ${valueByType.hour}:${valueByType.minute}:${valueByType.second}`;
 }
@@ -3846,7 +3893,7 @@ async function apiResponse(url, options = {}) {
   }
   let response;
   try {
-    response = await fetch(url, { ...options, headers, credentials: "same-origin" });
+    response = await fetch(url, { ...options, headers, credentials: "same-origin", cache: "no-store" });
   } catch (error) {
     if (options.signal?.aborted) throw error;
     throw new Error("无法连接统计服务");

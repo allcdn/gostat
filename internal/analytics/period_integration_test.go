@@ -194,7 +194,7 @@ func TestReportIdentityPeriods(t *testing.T) {
 		f := filter
 		f.SiteID, f.End, f.PageSize = site(), f.Start, 1
 		exec(`INSERT INTO page_views(site_id,event_id,page_view_id,session_id,visitor_key,event_time,path,host,source_type,ip_hash,ip_address,ip_version,country,region,isp,is_robot)
-			SELECT ?,seq,seq,0,IF(seq=2,'other','reader'),?,'/','test.invalid','direct','hash',
+			SELECT ?,seq,seq,0,CASE seq WHEN 2 THEN 'other' WHEN 4 THEN 'READER' ELSE 'reader' END,?,'/','test.invalid','direct','hash',
 				IF(seq<=2,'192.0.2.1','192.0.2.2'),4,IF(seq=2,'B','A'),'page-region','page-isp',seq=5 FROM seq_1_to_5`, f.SiteID, day.UTC())
 		exec(`INSERT INTO ip_dimensions(site_id,ip_address,country,region,isp,updated_at)
 			VALUES(?,'192.0.2.2','dimension-country','','dimension-isp',?)`, f.SiteID, day.UTC())
@@ -247,6 +247,87 @@ func TestReportIdentityPeriods(t *testing.T) {
 		check(t, r.Summary, 4, 2, 2, 4)
 		if len(r.Series) != 1 || r.Series[0].UV != 2 || r.Series[0].PV != 4 {
 			t.Fatal(r.Series)
+		}
+	})
+	t.Run("multi-day ranks retain missing members and order before pagination", func(t *testing.T) {
+		id := site()
+		r := resolvedFilter{Filter: Filter{SiteID: id}, StartAt: day, EndAt: day.AddDate(0, 0, 2), Loc: loc}
+		dims := []string{"device", "page"}
+		for _, dim := range dims {
+			for _, fact := range []struct {
+				date          time.Time
+				key           string
+				pv            int
+				visitors, ips []string
+			}{
+				{day, "a", 3, []string{"shared", "two"}, []string{"shared", "east"}},
+				{next, "a", 3, []string{"SHARED", "two"}, []string{"east", "west"}},
+				{day, "b", 2, []string{"one", "two"}, []string{"shared"}},
+				{next, "b", 2, []string{"three", "four"}, []string{"shared"}},
+			} {
+				date := fact.date.Format(dateLayout)
+				exec(`INSERT INTO dimension_daily(site_id,bucket_date,dimension,dimension_key,label,pv,uv,ip,visits,updated_at)
+					VALUES(?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP())`, id, date, dim, fact.key, fact.key, fact.pv, len(fact.visitors), len(fact.ips), fact.pv)
+				for _, members := range []struct {
+					kind string
+					keys []string
+				}{{"v", fact.visitors}, {"i", fact.ips}} {
+					for _, key := range members.keys {
+						exec(`INSERT INTO dimension_identity_days(site_id,bucket_date,dimension,dimension_hash,kind,identity_key)
+							VALUES(?,?,?,UNHEX(SHA2(?,256)),?,?)`, id, date, dim, fact.key, members.kind, key)
+					}
+				}
+			}
+			// 旧键只有日汇总，UV 和 IP 都应参与排名。
+			exec(`INSERT INTO dimension_daily(site_id,bucket_date,dimension,dimension_key,label,pv,uv,ip,visits,updated_at)
+				VALUES(?,?,?,'c','c',5,3,2,5,UTC_TIMESTAMP())`, id, day.Format(dateLayout), dim)
+		}
+		type ranked struct {
+			key, accuracy      string
+			pv, uv, ip, visits int64
+		}
+		first := ranked{"a", "exact", 6, 2, 3, 6}
+		second := ranked{"b", "exact", 4, 4, 1, 4}
+		legacy := ranked{"c", "estimated", 5, 3, 2, 5}
+		assertRow := func(dimensions []string, sort, direction string, page int, device string, want ...ranked) {
+			t.Helper()
+			f := Filter{SiteID: id, Sort: sort, Order: direction, PageSize: 1, Page: page, Device: device}
+			rows, _, err := store.dimensionRows(ctx, ReportEnvironment, f, r, Summary{}, dimensions, "pv")
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []ranked
+			for _, row := range rows {
+				got = append(got, ranked{row.Label, row.Accuracy, row.PV, row.UV, row.IP, row.Visits})
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("%v %s %s page=%d filter=%q: got %+v, want %+v", dimensions, sort, direction, page, device, got, want)
+			}
+		}
+		for _, dim := range dims {
+			assertRow([]string{dim}, "pv", "desc", 2, "", legacy)
+			assertRow([]string{dim}, "uv", "desc", 1, "", second)
+			assertRow([]string{dim}, "uv", "desc", 2, "", legacy)
+			assertRow([]string{dim}, "ip", "desc", 1, "", first)
+			assertRow([]string{dim}, "ip", "asc", 2, "", legacy)
+		}
+		assertRow([]string{"device"}, "ip", "desc", 1, "b", second)
+		assertRow([]string{"device"}, "ip", "desc", 2, "b")
+		assertRow(dims, "uv", "desc", 2, "", second)
+		// 只删一类成员中的一天；已知去重数降至日最大值，整行应转为估算。
+		exec(`DELETE FROM dimension_identity_days WHERE site_id=? AND bucket_date=? AND dimension_hash=UNHEX(SHA2('a',256)) AND kind='i'`,
+			id, next.Format(dateLayout))
+		partial := ranked{"a", "estimated", 6, 2, 2, 6}
+		for _, dim := range dims {
+			assertRow([]string{dim}, "ip", "desc", 1, "", partial)
+			assertRow([]string{dim}, "uv", "asc", 1, "", partial)
+			// 超过探测上限后切换为大榜查询，仍需在分页前纳入旧键和缺失的成员。
+			exec(`INSERT INTO dimension_daily(site_id,bucket_date,dimension,dimension_key,label,pv,uv,ip,visits,updated_at)
+				SELECT ?,?,?,CONCAT('other-',seq),'other',1,1,1,1,UTC_TIMESTAMP() FROM seq_1_to_520`,
+				id, day.Format(dateLayout), dim)
+			assertRow([]string{dim}, "uv", "desc", 1, "", second)
+			assertRow([]string{dim}, "uv", "desc", 2, "", legacy)
+			assertRow([]string{dim}, "ip", "desc", 1, "", partial)
 		}
 	})
 	t.Run("source classification labels are Chinese", func(t *testing.T) {
@@ -868,9 +949,9 @@ func checkIdentityPlans(t *testing.T, ctx context.Context, db *sql.DB) {
 		t.Fatal(err)
 	}
 	defer conn.Close()
-	exec := func(query string) {
+	exec := func(query string, args ...any) {
 		t.Helper()
-		if _, err := conn.ExecContext(ctx, query); err != nil {
+		if _, err := conn.ExecContext(ctx, query, args...); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -883,11 +964,13 @@ func checkIdentityPlans(t *testing.T, ctx context.Context, db *sql.DB) {
 	}
 	exec(`INSERT INTO plan_metric_identity_days SELECT s.seq,DATE_ADD('2026-01-01',INTERVAL d.seq-1 DAY),
 		IF(n.seq%2=1,'v','i'),LPAD(HEX(n.seq),64,'0'),n.seq FROM seq_1_to_4 s CROSS JOIN seq_1_to_90 d CROSS JOIN seq_1_to_64 n`)
-	exec(`INSERT INTO plan_dimension_identity_days SELECT site_id,bucket_date,'device',
-		UNHEX(SHA2(CONCAT('device-',(first_page_id DIV 2)%16),256)),kind,identity_key,first_page_id FROM plan_metric_identity_days`)
-	exec(`INSERT INTO plan_dimension_daily(site_id,bucket_date,dimension,dimension_key,label,pv,uv,ip,visits,updated_at)
-		SELECT site_id,bucket_date,'device',CONCAT('device-',(first_page_id DIV 2)%16),'device',4,2,2,2,bucket_date FROM plan_metric_identity_days
-		GROUP BY site_id,bucket_date,(first_page_id DIV 2)%16`)
+	for _, dim := range []string{"device", "page"} {
+		exec(`INSERT INTO plan_dimension_identity_days SELECT site_id,bucket_date,?,
+			UNHEX(SHA2(CONCAT('device-',(first_page_id DIV 2)%16),256)),kind,identity_key,first_page_id FROM plan_metric_identity_days`, dim)
+		exec(`INSERT INTO plan_dimension_daily(site_id,bucket_date,dimension,dimension_key,label,pv,uv,ip,visits,updated_at)
+			SELECT site_id,bucket_date,?,CONCAT('device-',(first_page_id DIV 2)%16),'device',4,2,2,2,bucket_date FROM plan_metric_identity_days
+			GROUP BY site_id,bucket_date,(first_page_id DIV 2)%16`, dim)
+	}
 	exec(`INSERT INTO plan_visitor_first_seen(site_id,visitor_key,first_valid_at,first_bucket)
 		SELECT site_id,identity_key,MIN(bucket_date),MIN(bucket_date) FROM plan_metric_identity_days WHERE kind='v' GROUP BY site_id,identity_key`)
 	rewrite := strings.NewReplacer(replacements...)
@@ -928,8 +1011,11 @@ func checkIdentityPlans(t *testing.T, ctx context.Context, db *sql.DB) {
 			if table == "f" && (plan["key"].String != "PRIMARY" || plan["type"].String != "eq_ref") {
 				t.Errorf("%s: first-seen lookup requires one visitor primary key", name)
 			}
-			if (name == "filtered" && table == "d" || name == "rank pv" && table == "i") && strings.Count(plan["ref"].String, ",") < 3 {
+			if (name == "filtered" && table == "d" || (name == "rank page pv" || name == "rank small") && table == "i") && strings.Count(plan["ref"].String, ",") < 3 {
 				t.Errorf("%s: expected site, date, dimension and hash lookup", name)
+			}
+			if strings.HasPrefix(name, "rank device") && table == "i" && (plan["key"].String != "idx_dimension_identity_lookup" || plan["type"].String != "range") {
+				t.Errorf("%s: expected a range scan on the dimension lookup index", name)
 			}
 		}
 		if err := rows.Err(); err != nil {
@@ -949,8 +1035,12 @@ func checkIdentityPlans(t *testing.T, ctx context.Context, db *sql.DB) {
 		query, args := periodIdentityQuery(2, start, end, 0, tc.filters, true)
 		explain(tc.name, query, args)
 	}
-	for _, sort := range []string{"pv", "uv"} {
-		query, args := rankQuery(r, []string{"device"}, nil, sort, sort+" DESC,dimension,dimension_key", 10, 0, true)
-		explain("rank "+sort, query, args)
+	for _, dim := range []string{"device", "page"} {
+		for _, sort := range []string{"pv", "uv", "ip"} {
+			query, args := rankQuery(r, []string{dim}, nil, sort, sort+" DESC,dimension,dimension_key", 10, 2, true, false)
+			explain("rank "+dim+" "+sort, query, args)
+		}
 	}
+	query, args := rankQuery(r, []string{"page"}, nil, "ip", "ip DESC,dimension,dimension_key", 10, 2, true, true)
+	explain("rank small", query, args)
 }

@@ -2,7 +2,6 @@ package analytics
 
 import (
 	"context"
-	"database/sql"
 	"time"
 
 	hll "github.com/axiomhq/hyperloglog"
@@ -12,13 +11,13 @@ import (
 
 // 该快照可避免过期批次在两次读取之间转移身份记录。站点级草图无法回答带筛选条件的维度查询。
 func (s *Store) mergeArchivedIPs(ctx context.Context, siteID int64, start, end time.Time, width int, slots map[int]int, buckets []periodBucket) error {
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	view, release, err := s.readSnapshot(ctx)
 	if err != nil {
 		return err
 	}
-	defer tx.Rollback()
+	defer release()
 	from, until := start.Format(dateLayout), end.Format(dateLayout)
-	rows, err := tx.QueryContext(ctx, `SELECT bucket_date,sketch FROM ip_sketches
+	rows, err := view.reader().QueryContext(ctx, `SELECT bucket_date,sketch FROM ip_sketches
 		WHERE site_id=? AND bucket_date>=? AND bucket_date<? AND algorithm=? AND precision_bits=14 AND secret_version=1
 		ORDER BY bucket_date`, siteID, from, until, domain.IPArchiveAlgorithm)
 	if err != nil {
@@ -57,7 +56,7 @@ func (s *Store) mergeArchivedIPs(ctx context.Context, siteID int64, start, end t
 		slot = "(DATEDIFF(bucket_date,?) DIV ?)"
 		args = append(args, from, width)
 	}
-	live, err := tx.QueryContext(ctx, "SELECT DISTINCT "+slot+`,BINARY identity_key
+	live, err := view.reader().QueryContext(ctx, "SELECT DISTINCT "+slot+`,BINARY identity_key
 		FROM metric_identity_days FORCE INDEX (idx_identity_day_expiry)
 		WHERE site_id=? AND kind='i' AND bucket_date>=? AND bucket_date<?`, append(args, siteID, from, until)...)
 	if err != nil {
@@ -82,5 +81,5 @@ func (s *Store) mergeArchivedIPs(ctx context.Context, siteID int64, start, end t
 		b.IP = max(b.IP, int64(sketch.Estimate()))
 		b.Coverage.Accuracy, b.Coverage.Reason = "estimated", "archived_ip"
 	}
-	return tx.Commit()
+	return nil
 }

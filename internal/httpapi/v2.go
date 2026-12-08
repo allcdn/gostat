@@ -99,21 +99,32 @@ func (s *Server) serveV2Report(w http.ResponseWriter, r *http.Request, kind stri
 	}
 	base := s.publicBaseURL(r)
 	key, cacheable := s.reportSnapshotKey(site, version, reportType, filter, base)
-	var found reportcache.Lookup
-	if cacheable {
-		found = s.ReportCache.Read(r.Context(), []reportcache.Key{key}, filter.Now)
-		if hit, ok := found.Hits[key]; ok {
-			w.Header().Set("X-Gostat-Cache", reportcache.Hit)
-			writeJSON(w, http.StatusOK, hit.Data)
-			return
-		}
-	}
 	store := analytics.NewWithBaseURL(s.Store.DB(), base)
-	report, err := store.V2Report(r.Context(), reportType, filter)
+	load := func(ctx context.Context) (reportcache.Value, bool, error) {
+		report, err := store.V2Report(ctx, reportType, filter)
+		if err != nil {
+			return reportcache.Value{}, false, err
+		}
+		prepareReportResponse(&report, base)
+		raw, err := json.Marshal(report)
+		return reportcache.Value{At: report.UpdatedAt, Data: raw}, len(report.Unavailable) == 0, err
+	}
+	var value reportcache.Value
+	status := reportcache.Bypass
+	if cacheable {
+		value, status, err = s.ReportCache.Load(r.Context(), key, filter.Now, load)
+	} else {
+		value, _, err = load(r.Context())
+	}
 	if err != nil {
 		reportError(w, r, reportType, err)
 		return
 	}
+	w.Header().Set("X-Gostat-Cache", status)
+	writeReportJSON(w, r, value.Data)
+}
+
+func prepareReportResponse(report *analytics.Report, base string) {
 	if report.Type == analytics.ReportVisits {
 		for i := range report.Rows {
 			report.Rows[i].IPDisplay = ""
@@ -128,16 +139,6 @@ func (s *Server) serveV2Report(w http.ResponseWriter, r *http.Request, kind stri
 		report.Columns = columns
 	}
 	report.URLBase = base
-	w.Header().Set("X-Gostat-Cache", reportcache.Bypass)
-	if found.Available() && len(report.Unavailable) == 0 {
-		if raw, err := json.Marshal(report); err == nil {
-			s.ReportCache.Write(r.Context(), found, map[reportcache.Key]reportcache.Value{key: {At: report.UpdatedAt, Data: raw}})
-			w.Header().Set("X-Gostat-Cache", reportcache.Miss)
-			writeJSON(w, http.StatusOK, json.RawMessage(raw))
-			return
-		}
-	}
-	writeJSON(w, http.StatusOK, report)
 }
 
 func reportError(w http.ResponseWriter, r *http.Request, report string, err error) {

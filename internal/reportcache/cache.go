@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -31,6 +32,9 @@ type Cache struct {
 	client  *redis.Client
 	prefix  string
 	reports map[string]bool
+	mu      sync.Mutex
+	fills   map[fillKey]*fill
+	refresh chan struct{}
 }
 
 func New(client *redis.Client, namespace string, reports ...string) *Cache {
@@ -39,7 +43,8 @@ func New(client *redis.Client, namespace string, reports ...string) *Cache {
 	for _, name := range reports {
 		allowed[name] = true
 	}
-	return &Cache{client: client, prefix: fmt.Sprintf("reports:v1:%x:", sum[:8]), reports: allowed}
+	return &Cache{client: client, prefix: fmt.Sprintf("reports:v1:%x:", sum[:8]), reports: allowed,
+		fills: make(map[fillKey]*fill), refresh: make(chan struct{}, 2)}
 }
 
 type Key struct {
@@ -97,7 +102,7 @@ func (l Lookup) Available() bool { return len(l.fences) != 0 }
 
 // 每个 MGET 只访问同一站点的两个键，多个站点用一趟流水线读取。
 func (c *Cache) Read(ctx context.Context, keys []Key, now time.Time) Lookup {
-	if c == nil || len(keys) == 0 {
+	if c == nil || c.client == nil || len(keys) == 0 {
 		return Lookup{}
 	}
 	ctx, cancel := context.WithTimeout(ctx, ioBudget)
@@ -133,7 +138,7 @@ const save = `if (redis.call('GET', KEYS[2]) or '') ~= ARGV[1] then return 0 end
 return redis.call('SET', KEYS[1], ARGV[2], 'PX', ARGV[3])`
 
 func (c *Cache) Write(ctx context.Context, found Lookup, values map[Key]Value) {
-	if c == nil || len(found.fences) == 0 || len(values) == 0 {
+	if c == nil || c.client == nil || len(found.fences) == 0 || len(values) == 0 {
 		return
 	}
 	ctx, cancel := context.WithTimeout(ctx, ioBudget)
@@ -156,7 +161,7 @@ func (c *Cache) Write(ctx context.Context, found Lookup, values map[Key]Value) {
 
 // 先改变写入凭据再删除快照，使清空前已开始的慢查询无法在清空后写回旧快照。
 func (c *Cache) Purge(ctx context.Context, siteID int64) {
-	if c == nil {
+	if c == nil || c.client == nil {
 		return
 	}
 	prefix := c.prefixFor(siteID)

@@ -443,7 +443,10 @@ func (s *Store) dimensionRows(
 		return nil, Summary{}, err
 	}
 	multi := applied.Valid && resolved.StartAt.AddDate(0, 0, 1).Before(resolved.EndAt)
-	query, args := rankQuery(resolved, dimensions, filters, column, order, limit, offset, multi)
+	query, args, err := s.buildRankQuery(ctx, resolved, dimensions, filters, column, order, limit, offset, multi)
+	if err != nil {
+		return nil, Summary{}, err
+	}
 	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, Summary{}, fmt.Errorf("load %s dimensions: %w", reportType, err)
@@ -471,7 +474,30 @@ func (s *Store) dimensionRows(
 	return out, total, nil
 }
 
-func rankQuery(r resolvedFilter, dimensions []string, filters []dimensionFilter, column, order string, limit, offset int, multi bool) (string, []any) {
+func (s *Store) buildRankQuery(ctx context.Context, r resolvedFilter, dimensions []string, filters []dimensionFilter, column, order string, limit, offset int, multi bool) (string, []any, error) {
+	var small bool
+	if multi && len(dimensions) == 1 && len(filters) == 0 && (limit == 0 || column == "uv" || column == "ip") {
+		// 只探测日汇总，读到上限即采用大榜算法。并发写入即使改变分组数，也只影响计划选择。
+		const maxRows, maxKeys = 512, 16
+		err := s.reader().QueryRowContext(ctx, requestedDates+`
+			SELECT COUNT(*)<=? AND COUNT(DISTINCT dimension_key)<=? FROM (
+				SELECT d.dimension_key FROM dates STRAIGHT_JOIN dimension_daily d
+					ON d.site_id=? AND d.bucket_date=dates.dt AND d.dimension=? LIMIT ?) sample`,
+			r.StartAt.Format(dateLayout), r.EndAt.Format(dateLayout), maxRows, maxKeys, r.SiteID, dimensions[0], maxRows+1).Scan(&small)
+		if err != nil {
+			return "", nil, fmt.Errorf("plan dimension ranking: %w", err)
+		}
+	}
+	query, args := rankQuery(r, dimensions, filters, column, order, limit, offset, multi, small)
+	return query, args, nil
+}
+
+const rankMemberCounts = ` CROSS JOIN JSON_TABLE((SELECT JSON_ARRAY(COUNT(DISTINCT i.identity_key),COUNT(*))
+	FROM dates STRAIGHT_JOIN dimension_identity_days i FORCE INDEX (idx_dimension_identity_lookup) ON i.site_id=? AND i.bucket_date=dates.dt
+		AND i.dimension=a.fact_dimension AND i.dimension_hash=a.dimension_hash AND i.kind=?
+	), '$' COLUMNS (identities BIGINT PATH '$[0]',member_days BIGINT PATH '$[1]')) `
+
+func rankQuery(r resolvedFilter, dimensions []string, filters []dimensionFilter, column, order string, limit, offset int, multi, small bool) (string, []any) {
 	from, until := r.StartAt.Format(dateLayout), r.EndAt.Format(dateLayout)
 	marks := strings.TrimSuffix(strings.Repeat("?,", len(dimensions)), ",")
 	where := "d.site_id=? AND d.bucket_date>=? AND d.bucket_date<? AND d.dimension IN (" + marks + ")"
@@ -479,53 +505,105 @@ func rankQuery(r resolvedFilter, dimensions []string, filters []dimensionFilter,
 	for _, dim := range dimensions {
 		args = append(args, dim)
 	}
+	memberFilter := ""
 	for _, item := range filters {
 		where += " AND d.dimension_key=?"
+		memberFilter += " AND i.dimension_hash=UNHEX(SHA2(?,256))"
 		args = append(args, item.Value)
 	}
-	grouped := `SELECT d.dimension,d.dimension_key,MAX(d.label) label,SUM(d.pv) pv,SUM(d.visits) visits,
-		MAX(d.uv) max_uv,MAX(d.ip) max_ip,SUM(d.uv) visitor_days,SUM(d.ip) ip_days FROM dimension_daily d WHERE ` + where + " GROUP BY d.dimension,d.dimension_key"
-	query := "SELECT dimension,dimension_key,label,pv,max_uv AS uv,max_ip AS ip,visits,0 AS reconciled FROM (" + grouped + ") a"
-	prelimit := multi && limit > 0 && column != "uv" && column != "ip"
-	if multi {
-		prefix := "WITH "
-		var members string
-		if prelimit {
-			// 先选当前页，再按候选键和日期读取成员，避免在每条身份记录上排序长 URL 和标题。
-			grouped += " ORDER BY " + order + " LIMIT ? OFFSET ?"
-			prefix = requestedDates + ", "
-			members = `FROM dates STRAIGHT_JOIN candidates a STRAIGHT_JOIN dimension_identity_days i
-				ON i.site_id=? AND i.bucket_date=dates.dt AND i.dimension=CONVERT(a.dimension USING ascii)
-				AND i.dimension_hash=UNHEX(SHA2(a.dimension_key,256))`
-			args = append([]any{from, until}, args...)
-			args = append(args, limit, offset, r.SiteID)
-		} else {
-			// UV/IP 自身参与排序时，必须先对整个所选区间去重。
-			members = "FROM dimension_identity_days i WHERE i.site_id=? AND i.bucket_date>=? AND i.bucket_date<? AND i.dimension IN (" + marks + ")"
-			factArgs := append([]any(nil), args[:3+len(dimensions)]...)
-			if len(filters) > 0 {
-				members += " AND i.dimension_hash=UNHEX(SHA2(?,256))"
-				factArgs = append(factArgs, filters[0].Value)
-			}
-			args = append(args, factArgs...)
+	fields := `SELECT d.dimension,d.dimension_key,MAX(d.label) label,SUM(d.pv) pv,SUM(d.visits) visits,
+		MAX(d.uv) max_uv,MAX(d.ip) max_ip,SUM(d.uv) visitor_days,SUM(d.ip) ip_days`
+	source := "dimension_daily d"
+	singleKey := len(dimensions) == 1 && len(filters) > 0
+	if small || (multi && singleKey && limit > 0) {
+		source = "dates STRAIGHT_JOIN dimension_daily d ON d.bucket_date=dates.dt"
+	}
+	group := " FROM " + source + " WHERE " + where + " GROUP BY d.dimension,d.dimension_key"
+	if !multi {
+		query := "SELECT dimension,dimension_key,label,pv,max_uv AS uv,max_ip AS ip,visits,0 AS reconciled FROM (" + fields + group + ") a"
+		if limit > 0 {
+			query += " ORDER BY " + order + " LIMIT ? OFFSET ?"
+			args = append(args, limit, offset)
 		}
-		query = prefix + "candidates AS (" + grouped + `), by_kind AS (
-			SELECT i.dimension,i.dimension_hash,i.kind,COUNT(DISTINCT i.identity_key) identities,COUNT(*) member_days
-			` + members + ` GROUP BY i.dimension,i.dimension_hash,i.kind), memberships AS (
-			SELECT dimension,dimension_hash,SUM(IF(kind='v',identities,0)) uv,SUM(IF(kind='i',identities,0)) ip,
+		return query, args
+	}
+	daily := fields + `,CONVERT(d.dimension USING ascii) fact_dimension,UNHEX(SHA2(d.dimension_key,256)) dimension_hash` + group
+	if small {
+		query := requestedDates + ", daily AS (" + daily + `) SELECT a.dimension,a.dimension_key,a.label,a.pv,
+			GREATEST(a.max_uv,v.identities) uv,GREATEST(a.max_ip,p.identities) ip,a.visits,
+			(v.member_days=a.visitor_days AND p.member_days=a.ip_days) reconciled FROM daily a` + rankMemberCounts + "v" + rankMemberCounts + "p"
+		args = append([]any{from, until}, args...)
+		args = append(args, r.SiteID, "v", r.SiteID, "i")
+		if limit > 0 {
+			query += " ORDER BY " + order + " LIMIT ? OFFSET ?"
+			args = append(args, limit, offset)
+		}
+		return query, args
+	}
+	members := " FROM dimension_identity_days i FORCE INDEX (idx_dimension_identity_lookup) WHERE i.site_id=? AND i.bucket_date>=? AND i.bucket_date<? AND i.dimension IN (" + marks + ")" + memberFilter
+	pageKeys := singleKey || len(dimensions) > 1
+	if len(dimensions) == 1 {
+		switch dimensions[0] {
+		case "page", "host", "source_domain", "source_path", "search_keyword":
+			pageKeys = true
+		}
+	}
+	if limit > 0 && pageKeys {
+		// 页面等高基数维度和混合榜只核对当页成员。一次索引探测同时返回去重数和成员日数。
+		const counts = rankMemberCounts
+		prefix := requestedDates + ", daily AS (" + daily + ")"
+		pageArgs := append([]any{from, until}, args...)
+		candidates := "SELECT d.* FROM daily d"
+		scoreFirst := !singleKey && (column == "uv" || column == "ip")
+		if scoreFirst {
+			// 先给全部键计算排序指标。旧键以日最大值参与排名，另一类成员只在分页后核对。
+			kind := "v"
+			if column == "ip" {
+				kind = "i"
+			}
+			prefix += ", scores AS (SELECT i.dimension,i.dimension_hash,COUNT(DISTINCT i.identity_key) identities,COUNT(*) member_days" +
+				members + " AND i.kind=? GROUP BY i.dimension,i.dimension_hash ORDER BY NULL)"
+			pageArgs = append(pageArgs, args...)
+			pageArgs = append(pageArgs, kind)
+			candidates = "SELECT d.*,GREATEST(d.max_" + column + ",COALESCE(s.identities,0)) " + column + ",COALESCE(s.member_days,0) sort_days" +
+				" FROM daily d LEFT JOIN scores s ON s.dimension=d.fact_dimension AND s.dimension_hash=d.dimension_hash"
+		}
+		if !singleKey {
+			candidates += " ORDER BY " + order
+		}
+		pageArgs = append(pageArgs, limit, offset)
+		joins := ""
+		memberCounts := func(metric, kind string) (unique, days string) {
+			if scoreFirst && column == metric {
+				return "a." + metric, "a.sort_days"
+			}
+			alias := metric + "_members"
+			joins += counts + alias
+			pageArgs = append(pageArgs, r.SiteID, kind)
+			return "GREATEST(a.max_" + metric + "," + alias + ".identities)", alias + ".member_days"
+		}
+		uv, vDays := memberCounts("uv", "v")
+		ip, iDays := memberCounts("ip", "i")
+		query := prefix + ", candidates AS (" + candidates + " LIMIT ? OFFSET ?) " +
+			"SELECT a.dimension,a.dimension_key,a.label,a.pv," + uv + " uv," + ip + " ip,a.visits,(" +
+			vDays + "=a.visitor_days AND " + iDays + "=a.ip_days) reconciled FROM candidates a" + joins + " ORDER BY " + order
+		return query, pageArgs
+	}
+	// 对同一维度键和身份先合并跨日重复记录。保留成员出现的天数，用于与日汇总核对覆盖情况。
+	query := "WITH candidates AS (" + daily + `), identities AS (
+			SELECT i.dimension,i.dimension_hash,i.kind,COUNT(*) member_days` + members + `
+			GROUP BY i.dimension,i.dimension_hash,i.kind,i.identity_key ORDER BY NULL), memberships AS (
+			SELECT dimension,dimension_hash,SUM(kind='v') uv,SUM(kind='i') ip,
 				SUM(IF(kind='v',member_days,0)) visitor_days,SUM(IF(kind='i',member_days,0)) ip_days
-			FROM by_kind GROUP BY dimension,dimension_hash)
+			FROM identities GROUP BY dimension,dimension_hash ORDER BY NULL)
 			SELECT a.dimension,a.dimension_key,a.label,a.pv,GREATEST(a.max_uv,COALESCE(m.uv,0)) uv,
 			GREATEST(a.max_ip,COALESCE(m.ip,0)) ip,a.visits,
 			(COALESCE(m.visitor_days,0)=a.visitor_days AND COALESCE(m.ip_days,0)=a.ip_days) reconciled
-			FROM candidates a LEFT JOIN memberships m ON m.dimension=CONVERT(a.dimension USING ascii) AND m.dimension_hash=UNHEX(SHA2(a.dimension_key,256))`
-	}
+			FROM candidates a LEFT JOIN memberships m ON m.dimension=a.fact_dimension AND m.dimension_hash=a.dimension_hash`
+	args = append(args, args...)
 	if limit > 0 {
-		query += " ORDER BY " + order
-		if !prelimit {
-			query += " LIMIT ? OFFSET ?"
-			args = append(args, limit, offset)
-		}
+		query += " ORDER BY " + order + " LIMIT ? OFFSET ?"
+		args = append(args, limit, offset)
 	}
 	return query, args
 }
@@ -617,104 +695,6 @@ func (s *Store) reportSourceRows(ctx context.Context, filter Filter, resolved re
 		}
 	}
 	return rows, nil
-}
-
-const maxSearchDetailDays = 30
-
-func (s *Store) searchEngineRows(ctx context.Context, filter Filter, resolved resolvedFilter, report *Report) ([]ReportRow, error) {
-	// 核对与回退使用同一快照，避免清理和采集在两个查询之间改变覆盖范围。
-	view, release, err := s.readSnapshot(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer release()
-	s = view
-
-	var expectedPV int64
-	var incomplete bool
-	err = s.reader().QueryRowContext(ctx, `SELECT COALESCE(SUM(search_pv),0),COALESCE(MAX(search_pv>engine_pv),0)
-		FROM (
-			SELECT SUM(IF(dimension='source_type',pv,0)) search_pv,SUM(IF(dimension='search_engine',pv,0)) engine_pv
-			FROM dimension_daily
-			WHERE site_id=? AND bucket_date>=? AND bucket_date<?
-				AND (dimension='search_engine' OR (dimension='source_type' AND dimension_key='search'))
-			GROUP BY bucket_date
-		) coverage`, resolved.SiteID, resolved.StartAt.Format(dateLayout), resolved.EndAt.Format(dateLayout)).
-		Scan(&expectedPV, &incomplete)
-	if err != nil {
-		return nil, fmt.Errorf("load search engine aggregate coverage: %w", err)
-	}
-	if incomplete {
-		if resolved.EndAt.After(resolved.StartAt.AddDate(0, 0, maxSearchDetailDays)) {
-			report.Warnings = append(report.Warnings, "部分日期缺少搜索引擎汇总。本页仅展示已完成汇总的数据，可缩短至 30 天以内查询仍在保存期内的明细。")
-		} else {
-			rows, detailPV, err := s.rawSearchEngineRows(ctx, filter, resolved, report.Summary)
-			if err != nil {
-				return nil, err
-			}
-			if detailPV == expectedPV {
-				return rows, nil
-			}
-			report.Warnings = append(report.Warnings, "部分日期的搜索明细已缺失。本页仅展示已完成汇总的数据。")
-		}
-	}
-	rows, _, err := s.dimensionRows(ctx, ReportEngine, filter, resolved, report.Summary, []string{"search_engine"}, "visits")
-	for i := range rows {
-		rows[i].Key = rows[i].Label
-	}
-	return rows, err
-}
-
-const searchDetailWhere = ` WHERE p.site_id=? AND p.event_time>=? AND p.event_time<? AND p.is_robot=0
-	AND p.source_type='search' AND p.search_engine<>''`
-
-func (s *Store) rawSearchEngineRows(ctx context.Context, filter Filter, resolved resolvedFilter, total Summary) ([]ReportRow, int64, error) {
-	limit, offset, err := normalizePagination(filter)
-	if err != nil {
-		return nil, 0, err
-	}
-	column, direction, err := normalizeSort(filter, dimensionSortColumns, "visits")
-	if err != nil {
-		return nil, 0, err
-	}
-	query := `WITH engines AS (SELECT 'search_engine' dimension,p.search_engine dimension_key,p.search_engine label,
-		COUNT(*) pv,COUNT(DISTINCT p.visitor_key) uv,COUNT(DISTINCT NULLIF(p.ip_hash,'')) ip,
-		COUNT(IF(` + detailEntry + `,1,NULL)) visits,
-		COUNT(*)=COUNT(NULLIF(p.ip_hash,'')) AND COUNT(*)=COUNT(s.id) complete
-		FROM page_views p LEFT JOIN sessions s ON s.site_id=p.site_id AND s.id=p.session_id` + searchDetailWhere +
-		` GROUP BY p.search_engine), ranked AS (
-			SELECT engines.*,SUM(pv) OVER () detail_pv,
-				ROW_NUMBER() OVER (ORDER BY ` + column + " " + direction + `,dimension_key ASC) position FROM engines)
-		SELECT dimension,dimension_key,label,pv,uv,ip,visits,complete,detail_pv,position FROM ranked
-		WHERE position=1 OR (position>? AND position<=?) ORDER BY position`
-	rows, err := s.reader().QueryContext(ctx, query, resolved.SiteID, resolved.StartAt.UTC(), resolved.EndAt.UTC(), offset, offset+limit)
-	if err != nil {
-		return nil, 0, fmt.Errorf("load raw search engine rows: %w", err)
-	}
-	defer rows.Close()
-	out := make([]ReportRow, 0)
-	var detailPV int64
-	for rows.Next() {
-		var row ReportRow
-		var complete bool
-		var position int
-		if err := rows.Scan(&row.Dimension, &row.Key, &row.Label, &row.PV, &row.UV, &row.IP, &row.Visits, &complete, &detailPV, &position); err != nil {
-			return nil, 0, fmt.Errorf("scan raw search engine rows: %w", err)
-		}
-		if position <= offset {
-			continue
-		}
-		row.Accuracy = "estimated"
-		if complete {
-			row.Accuracy = "exact"
-		}
-		out = append(out, row)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, 0, err
-	}
-	s.applyRowShares(out, total, filter.Metric)
-	return out, detailPV, nil
 }
 
 func (s *Store) formatPathRows(rows []ReportRow) {
@@ -1710,12 +1690,16 @@ func (s *Store) IPReport(ctx context.Context, filter Filter) (Report, error) {
 		where += " AND p.ip_address LIKE ?"
 		args = append(args, "%"+escapeLike(ipFilter)+"%")
 	}
-	// 第一行携带越界页的总数。已有地址维度时用 NULL 跳过页面索引，只为缺少维度的地址查询历史地域。
+	// 覆盖索引先按字节折叠重复浏览，剩下的地址和访客按原字符排序规则去重。
+	// 只为缺少地址维度的当页记录回查历史地域。
 	rows, err := s.reader().QueryContext(ctx, `WITH hits AS (
-		SELECT p.ip_address,p.visitor_key,p.country,p.region,p.isp`+from+where+`), ranked AS (
-		SELECT ip_address,COUNT(DISTINCT visitor_key) uv,COUNT(*) pv,COUNT(*) OVER () total_rows,
-			ROW_NUMBER() OVER (ORDER BY COUNT(*) DESC,ip_address ASC) position
-		FROM hits GROUP BY ip_address)
+		SELECT p.ip_address,p.visitor_key,p.country,p.region,p.isp`+from+where+`), visitors AS (
+		SELECT MIN(ip_address) ip_address,MIN(visitor_key) visitor_key,COUNT(*) views
+		FROM hits GROUP BY BINARY ip_address,BINARY visitor_key ORDER BY NULL
+	), ranked AS (
+		SELECT ip_address,COUNT(DISTINCT visitor_key) uv,SUM(views) pv,COUNT(*) OVER () total_rows,
+			ROW_NUMBER() OVER (ORDER BY SUM(views) DESC,ip_address ASC) position
+		FROM visitors GROUP BY ip_address)
 		SELECT a.ip_address,COALESCE(d.country,MAX(h.country),''),COALESCE(d.region,MAX(h.region),''),
 			COALESCE(d.isp,MAX(h.isp),''),a.uv,a.pv,a.total_rows,a.position
 		FROM ranked a LEFT JOIN ip_dimensions d ON d.site_id=? AND d.ip_address=a.ip_address
@@ -1870,18 +1854,21 @@ func (s *Store) loyaltyReport(ctx context.Context, filter Filter) (Report, error
 	if err := s.fillSummary(ctx, &report, resolved); err != nil {
 		return Report{}, err
 	}
-	query := `SELECT bucket_order,COUNT(*) visitors,SUM(session_count) sessions
-		FROM (
-			SELECT s.visitor_key,COUNT(*) session_count,
-				CASE WHEN COUNT(*)=1 THEN 1 WHEN COUNT(*)=2 THEN 2 WHEN COUNT(*)<=5 THEN 3
-					WHEN COUNT(*)<=10 THEN 4 ELSE 5 END bucket_order
-			FROM sessions s
-			LEFT JOIN visitor_first_seen v ON v.site_id=s.site_id AND v.visitor_key=s.visitor_key
-			WHERE s.site_id=? AND s.started_at>=? AND s.started_at<? AND s.is_robot=0`
-	args := []any{resolved.SiteID, resolved.StartAt.UTC(), resolved.EndAt.UTC()}
+	// 0 和 1 是普通入口和带搜索词的真实访问。先按字节合并重复会话，再按原字符排序规则合并历史标识。
+	query := `WITH spellings AS (
+		SELECT MIN(s.visitor_key) visitor_key,COUNT(*) visits
+		FROM sessions s FORCE INDEX (idx_session_entry_window)
+		WHERE s.site_id=? AND s.report_entry_kind IN (0,1) AND s.started_at>=? AND s.started_at<?
+		GROUP BY BINARY s.visitor_key ORDER BY NULL
+	), visitors AS (
+		SELECT SUM(p.visits) session_count FROM spellings p
+		LEFT JOIN visitor_first_seen v ON v.site_id=? AND v.visitor_key=p.visitor_key WHERE 1=1`
+	args := []any{resolved.SiteID, resolved.StartAt.UTC(), resolved.EndAt.UTC(), resolved.SiteID}
 	query += visitorTypeWhere(filter, resolved, &args)
-	query += ` GROUP BY s.visitor_key
-		) visitors GROUP BY bucket_order ORDER BY bucket_order`
+	query += ` GROUP BY p.visitor_key ORDER BY NULL)
+		SELECT CASE WHEN session_count=1 THEN 1 WHEN session_count=2 THEN 2 WHEN session_count<=5 THEN 3
+			WHEN session_count<=10 THEN 4 ELSE 5 END bucket_order,COUNT(*),SUM(session_count)
+		FROM visitors GROUP BY bucket_order ORDER BY bucket_order`
 	rows, err := s.reader().QueryContext(ctx, query, args...)
 	if err != nil {
 		return Report{}, fmt.Errorf("load loyalty report: %w", err)
@@ -2077,8 +2064,7 @@ func (s *Store) recentSearchReport(ctx context.Context, filter Filter) (Report, 
 	}
 	from := ` FROM sessions s
 		LEFT JOIN visitor_first_seen v ON v.site_id=s.site_id AND v.visitor_key=s.visitor_key
-		WHERE s.site_id=? AND s.started_at>=? AND s.started_at<? AND s.is_robot=0
-			AND s.entry_source_type='search' AND s.entry_search_keyword<>''`
+		WHERE s.site_id=? AND s.report_entry_kind=1 AND s.started_at>=? AND s.started_at<?`
 	args := []any{resolved.SiteID, resolved.StartAt.UTC(), resolved.EndAt.UTC()}
 	for _, f := range filters {
 		switch f.Dimension {

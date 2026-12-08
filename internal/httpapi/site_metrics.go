@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -46,6 +47,11 @@ func (s *Server) v2SiteMetrics(w http.ResponseWriter, r *http.Request) {
 		reportError(w, r, "site-metrics", err)
 		return
 	}
+	raw, err := json.Marshal(snapshot)
+	if err != nil {
+		reportError(w, r, "site-metrics", err)
+		return
+	}
 	w.Header().Set("X-Gostat-Cache", snapshot.Cache)
-	writeJSON(w, http.StatusOK, snapshot)
+	writeReportJSON(w, r, raw)
 }

@@ -118,7 +118,7 @@ function siteListTest(count) {
     document.getElementById = key => elements[key] || totals[key];
     document.querySelector = () => retry;
     document.querySelectorAll = selector => selector === "[data-site-row]" ? rows : [];
-    state.sites = rows.map(row => ({id: Number(row.dataset.siteRow), timezone: "UTC"}));
+    state.sites = rows.map(row => ({id: Number(row.dataset.siteRow), name: row.dataset.siteSearch, domain: "", timezone: "UTC"}));
     const requests = [];
     const metrics = n => ({pv: n, uv: Math.max(0, n - 1), ip: Math.max(0, n - 2), visits: n + 1});
     const requestedIDs = path => {
@@ -153,6 +153,65 @@ function controlSiteMetricReplies(evaluate) {
     await new Promise(setImmediate);
   };
 }
+
+test("ordinary site list starts authorized metric batches before mounting rows", async () => {
+  for (const count of [0, 12, 65]) {
+    const evaluate = siteListTest(count);
+    evaluate(`
+      window.location.pathname = "/user/";
+      history = {state: null};
+      setSidebar = closeSiteMenu = updateChrome = updateSettingsLink = () => {};
+      const events = [], cacheModes = [];
+      const sites = state.sites;
+      state.sites = [];
+      state.site = null;
+      syncSiteLabels = () => {};
+      elements.content = {removeAttribute() {}, set innerHTML(_) { events.push("mount"); mountSiteList(); }};
+      fetch = async (path, options) => {
+        events.push(path.split("?")[0]);
+        cacheModes.push(options.cache);
+        const data = path === "/api/admin/bootstrap" ? {user: {username: "member"}, sites} :
+          {sites: requestedIDs(path).map(site_id => ({site_id, today: metrics(site_id)}))};
+        return {ok: true, status: 200, json: async () => data};
+      };
+    `);
+    await evaluate("init()");
+    await new Promise(setImmediate);
+    const events = Array.from(evaluate("events"));
+    assert.equal(events[0], "/api/admin/bootstrap");
+    assert.ok(evaluate('cacheModes.every(mode => mode === "no-store")'));
+    if (!count) {
+      assert.deepEqual(events, ["/api/admin/bootstrap", "mount"]);
+      continue;
+    }
+    assert.equal(events[1], "/api/admin/v2/site-metrics");
+    assert.deepEqual(requestedSiteBatches(evaluate).map(ids => ids.length), count === 12 ? [12] : [12, 50, 3]);
+    assert.equal(evaluate('totals["site-total-pv"].textContent'), (count * (count + 1) / 2).toLocaleString("en-US"));
+  }
+});
+
+test("rapid bootstrap retries share one initialization and a failed read can be retried", async () => {
+  const evaluate = frontEnd();
+  evaluate(`
+    const content = {}, action = {addEventListener(name, handler) { this.retry = handler; }};
+    document.getElementById = id => id === "content" ? content : action;
+    let routes = 0;
+    route = () => { routes++; };
+    updateSettingsLink = () => {};
+  `);
+  const calls = controlAPI(evaluate);
+  const initial = evaluate("init()");
+  calls[0].reject(Error("temporary failure"));
+  await initial;
+  assert.match(evaluate("content.innerHTML"), /temporary failure/);
+  const retry = evaluate("action.retry()");
+  assert.strictEqual(evaluate("action.retry()"), retry);
+  assert.deepEqual(calls.map(call => call.path), ["/api/admin/bootstrap", "/api/admin/bootstrap"]);
+  calls[1].resolve({user: {username: "member"}, sites: []});
+  await retry;
+  assert.equal(evaluate("routes"), 1);
+  assert.equal(evaluate("state.account.username"), "member");
+});
 
 test("site totals wait for all sites and retain successful rows on retry", async () => {
   const evaluate = siteListTest(2);
@@ -243,7 +302,10 @@ test("site list renders the first matching rows before slower batches and priori
   const evaluate = siteListTest(150);
   const reply = controlSiteMetricReplies(evaluate);
   evaluate(`
-    for (const row of rows.slice(120)) row.dataset.siteSearch += " match";
+    for (let i = 120; i < rows.length; i++) {
+      state.sites[i].name += " match";
+      rows[i].dataset.siteSearch = siteSearchText(state.sites[i]);
+    }
     elements["site-search"].value = "match";
     filterSites();
   `);
@@ -1686,6 +1748,34 @@ test("hourly trend labels distinguish the repeated local hour at DST end", () =>
   assert.match(second, /GMT-05:00/);
 });
 
+test("hourly trend rendering reuses date formats and switches to the selected site's time zone", () => {
+  const evaluate = frontEnd();
+  evaluate(`
+    let constructions = 0;
+    Intl.DateTimeFormat = new Proxy(Intl.DateTimeFormat, {construct(...args) {
+      constructions++;
+      return Reflect.construct(...args);
+    }});
+    state.route = "trend";
+    state.granularity = "hour";
+    const series = Array.from({length: 168}, (_, i) => {
+      const start = Date.parse("2026-11-01T04:00:00Z") + i * 3600000;
+      return {start: new Date(start).toISOString(), end: new Date(start + 3600000).toISOString(), ip: i};
+    });
+    const payload = {series, rows: series};
+  `);
+  const rendered = evaluate('state.site.timezone = "America/New_York"; renderTrendPage(payload, ROUTES.trend)');
+  assert.match(rendered, /GMT-04:00/);
+  assert.match(rendered, /GMT-05:00/);
+  const first = evaluate("constructions");
+  assert.ok(first > 0 && first < 10, String(first));
+  evaluate("renderTrendPage(payload, ROUTES.trend)");
+  assert.equal(evaluate("constructions"), first);
+  const switched = evaluate('state.site.timezone = "Asia/Shanghai"; renderTrendPage(payload, ROUTES.trend)');
+  assert.doesNotMatch(switched, /GMT-0[45]:00/);
+  assert.equal(evaluate("localClockLabel(new Date(series[0].start))"), "12:00");
+});
+
 test("trend chart tooltips align current and baseline dates in the site time zone", () => {
   const evaluate = frontEnd();
   const output = JSON.parse(evaluate(`
@@ -1725,6 +1815,34 @@ test("tapping trend data does not switch metrics or reload the chart", () => {
   evaluate("tap(true)");
   assert.equal(evaluate("reloads"), 1);
   assert.equal(evaluate("state.metric"), "pv");
+});
+
+test("switching the chart metric leaves rankings, filters and unchanged trend details mounted", () => {
+  const evaluate = frontEnd();
+  evaluate(`
+    const panels = {}, selected = {};
+    const summaries = ["ip", "uv", "pv", "visits"].map(key => ({dataset: {summaryMetric: key},
+      classList: {toggle() {}}, setAttribute(name, value) { selected[key] = value; }}));
+    document.querySelectorAll = selector => selector === "[data-summary-metric]" ? summaries : [];
+    document.querySelector = selector => selector.startsWith("[data-chart-metric=") ? {focus() {}} : {
+      set outerHTML(value) { panels[selector] = value; }
+    };
+    syncReportURL = () => {};
+    state.payload = {overview: {get rankings() { throw Error("unrelated rankings read"); }},
+      series: [{start: "2026-11-01T00:00:00Z", end: "2026-11-01T01:00:00Z", compare_pv: 10}],
+      rows: [{label: "当前时段", pv: 15}]};
+    const clickMetric = key => handleWorkspaceClick({target: {closest: selector =>
+      selector === "button[data-chart-metric]" ? {dataset: {chartMetric: key}} : null}});
+    state.route = "overview";
+    clickMetric("pv");
+  `);
+  assert.deepEqual(Object.keys(evaluate("panels")), [".overview-grid .chart-card"]);
+  assert.equal(evaluate("selected.pv"), "true");
+  assert.equal(evaluate("selected.ip"), "false");
+  evaluate('state.route = "trend"; clickMetric("uv")');
+  assert.deepEqual(Object.keys(evaluate("panels")), [".overview-grid .chart-card", ".trend-panel"]);
+  evaluate('state.compare = "previous"; clickMetric("pv")');
+  assert.match(evaluate('panels[".trend-details-panel"]'), /\+50\.00%/);
 });
 
 test("realtime, ranking, and visitor charts expose focusable hover data", () => {

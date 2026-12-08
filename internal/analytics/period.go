@@ -20,8 +20,15 @@ const firstSeenForIdentity = ` LEFT JOIN visitor_first_seen f FORCE INDEX (PRIMA
 	AND f.site_id=? AND f.visitor_key=CONVERT(a.identity_key USING utf8mb4) COLLATE utf8mb4_unicode_ci`
 
 func (s *Store) identityCutover(ctx context.Context) (sql.NullTime, error) {
+	if s.cutover != nil {
+		return *s.cutover, nil
+	}
 	var applied sql.NullTime
 	err := s.reader().QueryRowContext(ctx, `SELECT MAX(applied_at) FROM schema_migrations WHERE version=?`, identityMigration).Scan(&applied)
+	// 迁移边界在同一个只读快照中固定，概况的多张卡片共用这一次读取。
+	if err == nil && s.readTx != nil {
+		s.cutover = &applied
+	}
 	return applied, err
 }
 

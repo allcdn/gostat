@@ -113,6 +113,14 @@ func TestArchiveAndLiveIPOverlap(t *testing.T) {
 	if report.Summary.IP != 3 || report.Summary.PV != 4 || report.Coverage.Accuracy != "estimated" || report.Coverage.Reason != "archived_ip" || len(report.Series) != 1 || report.Series[0].IP != 3 {
 		t.Fatalf("unfiltered summary %+v series %+v coverage %+v", report.Summary, report.Series, report.Coverage)
 	}
+	// 在数据库连接池用尽时，概况的归档和卡片仍应在同一连接上完成。
+	db.SetMaxOpenConns(1)
+	oneConn, stop := context.WithTimeout(ctx, 5*time.Second)
+	overview, err := store.V2Overview(oneConn, f)
+	stop()
+	if err != nil || overview.Summary.IP != 3 || overview.Coverage.Reason != "archived_ip" {
+		t.Fatalf("单连接概况未正确合并归档：IP=%d，错误=%v", overview.Summary.IP, err)
+	}
 	f.Device = "mobile"
 	report, err = store.V2Report(ctx, ReportTrend, f)
 	if err != nil {
