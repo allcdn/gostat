@@ -20,7 +20,7 @@ function frontEnd() {
     setInterval() { return 1; },
     clearInterval() {},
   };
-  const context = createContext({ document, window, URL, URLSearchParams, TextEncoder });
+  const context = createContext({ document, window, URL, URLSearchParams, TextEncoder, AbortController });
   runInContext(readFileSync(resolve(__dirname, "../web/app.js"), "utf8"), context);
   const evaluate = (source) => runInContext(source, context);
   evaluate(`Object.assign(state, {
@@ -99,15 +99,23 @@ test("site list exposes cross-site daily totals and updated navigation icons", (
 function siteListTest(count) {
   const evaluate = frontEnd();
   evaluate(`
-    const status = {isConnected: true}, retry = {}, totals = {};
-    for (const key of ["pv", "uv", "ip", "visits"]) totals["site-total-" + key] = {};
-    const rows = Array.from({length: ${count}}, (_, index) => index + 1).map(id => ({
-      dataset: {siteRow: String(id)}, cells: ["pv", "yesterday_pv"].map(metric => ({dataset: {metric}})),
-      querySelectorAll() { return this.cells; }
-    }));
-    document.getElementById = key => key === "site-metrics-status" ? status : totals[key];
+    let status, retry, rows;
+    const totals = {}, elements = {"site-search": {value: ""}, "site-search-empty": {}, "site-search-count": {}};
+    function mountSiteList() {
+      if (status) status.isConnected = false;
+      status = elements["site-metrics-status"] = {isConnected: true};
+      retry = {};
+      for (const key of ["pv", "uv", "ip", "visits"]) totals["site-total-" + key] = {textContent: "—"};
+      rows = Array.from({length: ${count}}, (_, index) => index + 1).map(id => ({
+        dataset: {siteRow: String(id), siteSearch: "site-" + id},
+        cells: ["pv", "yesterday_pv"].map(metric => ({dataset: {metric}, textContent: "—"})),
+        querySelectorAll() { return this.cells; }
+      }));
+    }
+    mountSiteList();
+    document.getElementById = key => elements[key] || totals[key];
     document.querySelector = () => retry;
-    document.querySelectorAll = () => rows;
+    document.querySelectorAll = selector => selector === "[data-site-row]" ? rows : [];
     state.sites = rows.map(row => ({id: Number(row.dataset.siteRow), timezone: "UTC"}));
     const requests = [];
     const metrics = n => ({pv: n, uv: Math.max(0, n - 1), ip: Math.max(0, n - 2), visits: n + 1});
@@ -122,10 +130,33 @@ function siteListTest(count) {
   return evaluate;
 }
 
+function requestedSiteBatches(evaluate) {
+  return Array.from(evaluate("requests"), ids => ids.split(",").map(Number));
+}
+
+function controlSiteMetricReplies(evaluate) {
+  evaluate(`
+    const replies = [];
+    api = (path, {signal}) => {
+      const sites = requestedIDs(path).map(id => ({site_id: id, today: metrics(id), yesterday: metrics(0)}));
+      return new Promise((resolve, reject) => replies.push({
+        signal,
+        respond: (overrides = {}) => resolve({sites, ...overrides}),
+        reject
+      }));
+    };
+  `);
+  return async (index, overrides) => {
+    evaluate(`replies[${index}].respond`)(overrides);
+    await new Promise(setImmediate);
+  };
+}
+
 test("site totals wait for all sites and retain successful rows on retry", async () => {
   const evaluate = siteListTest(2);
   evaluate(`
     let failing = true;
+    rows[0].hidden = true;
     api = async path => {
       return {sites: requestedIDs(path).reverse().map(id => ({site_id: id,
         today: id === 2 && failing ? null : metrics(id * 10), yesterday: id === 1 ? null : metrics(0)}))};
@@ -140,53 +171,245 @@ test("site totals wait for all sites and retain successful rows on retry", async
   assert.deepEqual(Array.from(evaluate("requests")), ["1,2", "2"]);
   assert.equal(evaluate("rows[1].cells[1].textContent"), "0");
   assert.deepEqual(Array.from(evaluate("Object.values(totals).map(el => el.textContent)")), ["30", "28", "26", "32"]);
+  assert.equal(evaluate("status.textContent"), "");
   assert.equal(evaluate("retry.hidden"), true);
+});
+
+test("site metrics show the earliest displayed server cutoff across batches, invalidation and retry", async () => {
+  const evaluate = siteListTest(13);
+  const reply = controlSiteMetricReplies(evaluate);
+  const loading = evaluate("loadSiteMetrics()");
+  await reply(1, {updated_at: "2026-12-08T10:15:02+08:00"});
+  assert.equal(evaluate("status.textContent"), "正在加载今日流量");
+  await reply(0, {updated_at: "2026-12-08T02:15:22Z"});
+  await loading;
+  assert.equal(evaluate("status.textContent"), "统计截止时间 2026-12-08 02:15:02（UTC）");
+
+  const clearing = evaluate("loadSiteMetrics(13)");
+  assert.equal(evaluate("status.textContent"), "正在加载今日流量");
+  await reply(2, {sites: [], updated_at: "2026-12-08T02:15:01Z"});
+  await clearing;
+  assert.equal(evaluate("status.textContent"), "1 个网站的今日数据未能读取，暂不显示全部网站汇总。");
+
+  const retrying = evaluate("loadSiteMetrics()");
+  assert.equal(evaluate("status.textContent"), "正在加载今日流量");
+  assert.deepEqual(requestedSiteBatches(evaluate).slice(2), [[13], [13]]);
+  await reply(3, {updated_at: "2026-12-08T02:15:28Z"});
+  await retrying;
+  assert.equal(evaluate("status.textContent"), "统计截止时间 2026-12-08 02:15:22（UTC）");
+
+  const undated = evaluate("loadSiteMetrics(13)");
+  await reply(4, {updated_at: "2026-12-08"});
+  await undated;
+  assert.equal(evaluate("status.textContent"), "");
+});
+
+test("site totals omit the cutoff when one successful batch has no timestamp", async () => {
+  const evaluate = siteListTest(13);
+  const reply = controlSiteMetricReplies(evaluate);
+  const loading = evaluate("loadSiteMetrics()");
+  await reply(0);
+  assert.equal(evaluate("status.textContent"), "正在加载今日流量");
+  await reply(1, {updated_at: "2026-12-08T02:15:22Z"});
+  await loading;
+  assert.equal(evaluate("status.textContent"), "");
+  assert.equal(evaluate('totals["site-total-pv"].textContent'), "91");
+  assert.equal(evaluate("retry.hidden"), true);
+});
+
+test("an unfiltered list uses one request through 12 sites and displays those rows first on larger lists", async () => {
+  for (const count of [12, 13]) {
+    const evaluate = siteListTest(count);
+    const reply = controlSiteMetricReplies(evaluate);
+    const loading = evaluate("loadSiteMetrics()");
+    const initial = requestedSiteBatches(evaluate);
+    assert.deepEqual(initial[0], Array.from({length: 12}, (_, i) => i + 1));
+    assert.equal(initial.length, count === 12 ? 1 : 2);
+    await reply(0);
+    assert.equal(evaluate("rows[11].cells[0].textContent"), "12");
+    if (count === 13) {
+      assert.equal(evaluate("rows[12].cells[0].textContent"), "—");
+      assert.equal(evaluate('totals["site-total-pv"].textContent'), "—");
+      await reply(1);
+    }
+    await loading;
+    assert.equal(evaluate('totals["site-total-pv"].textContent'), String(count * (count + 1) / 2));
+  }
+});
+
+test("site list renders the first matching rows before slower batches and prioritizes a changed search", async () => {
+  const evaluate = siteListTest(150);
+  const reply = controlSiteMetricReplies(evaluate);
+  evaluate(`
+    for (const row of rows.slice(120)) row.dataset.siteSearch += " match";
+    elements["site-search"].value = "match";
+    filterSites();
+  `);
+  const loading = evaluate("loadSiteMetrics()");
+  const first = Array.from({length: 12}, (_, i) => 121 + i);
+  assert.equal(requestedSiteBatches(evaluate).length, 2);
+  assert.deepEqual(requestedSiteBatches(evaluate)[0], first);
+  await reply(0);
+  assert.deepEqual(Array.from(evaluate("rows.slice(120, 132).map(row => row.cells[0].textContent)")), first.map(String));
+  assert.equal(evaluate("rows[120].cells[1].textContent"), "0");
+  assert.equal(evaluate("rows[132].cells[0].textContent"), "—");
+  assert.deepEqual(Array.from(evaluate("Object.values(totals).map(el => el.textContent)")), ["—", "—", "—", "—"]);
+
+  evaluate('elements["site-search"].value = "site-110"; filterSites()');
+  await reply(2);
+  assert.deepEqual(requestedSiteBatches(evaluate)[3], [110]);
+  await reply(3);
+  assert.equal(evaluate("rows[109].cells[0].textContent"), "110");
+  for (let i = 4; i < evaluate("replies.length"); i++) await reply(i);
+  assert.equal(evaluate("rows[132].cells[0].textContent"), "—");
+  assert.equal(evaluate('totals["site-total-pv"].textContent'), "—");
+  await reply(1);
+  await loading;
+  assert.equal(evaluate('totals["site-total-pv"].textContent'), "11,325");
+  assert.deepEqual(requestedSiteBatches(evaluate).flat().sort((a, b) => a - b), Array.from({length: 150}, (_, i) => i + 1));
 });
 
 test("site list bounds batch size and concurrency and retries missing rows and failed batches", async () => {
   const evaluate = siteListTest(103);
   evaluate(`
     let failing = true, inFlight = 0, peak = 0;
+    let failedBatch;
     rows[4].hidden = true;
     api = async path => {
       const ids = requestedIDs(path);
       peak = Math.max(peak, ++inFlight);
       await Promise.resolve();
       inFlight--;
-      if (failing && ids[0] === 51) throw Error("offline");
+      if (failing && ids.includes(51)) {
+        failedBatch = ids;
+        throw Error("offline");
+      }
       return {sites: ids.filter(id => !failing || id !== 102).reverse().map(id => ({site_id: id,
         today: failing && id === 103 ? {pv: 103} : metrics(id === 1 ? 0 : id), yesterday: metrics(0)}))};
     };
   `);
   await evaluate("loadSiteMetrics()");
   assert.equal(evaluate("peak"), 2);
-  assert.deepEqual(Array.from(evaluate('requests.map(ids => ids.split(",").length)')), [50, 50, 3]);
+  const initial = requestedSiteBatches(evaluate);
+  const failedIDs = [...evaluate("failedBatch"), 102, 103].sort((a, b) => a - b);
+  assert.equal(Math.max(...initial.map(batch => batch.length)), 50);
+  assert.deepEqual(initial.flat().sort((a, b) => a - b), Array.from({length: 103}, (_, i) => i + 1));
   assert.equal(evaluate("rows[0].cells[0].textContent"), "0");
   assert.equal(evaluate("rows[101].cells[0].textContent"), "—");
-  assert.match(evaluate("status.textContent"), /^52 个网站/);
+  assert.equal(evaluate("rows[102].cells[0].textContent"), "103");
+  assert.match(evaluate("status.textContent"), new RegExp(`^${failedIDs.length} 个网站`));
   assert.equal(evaluate('totals["site-total-pv"].textContent'), "—");
   await evaluate("failing = false; loadSiteMetrics()");
-  assert.deepEqual(Array.from(evaluate("requests.slice(3)")), [Array.from({length: 50}, (_, i) => i + 51).join(","), "102,103"]);
+  const retries = requestedSiteBatches(evaluate).slice(initial.length);
+  assert.ok(retries.every(batch => batch.length <= 50));
+  assert.deepEqual(retries.flat().sort((a, b) => a - b), failedIDs);
   assert.equal(evaluate('totals["site-total-pv"].textContent'), "5,355");
   assert.equal(evaluate("retry.hidden"), true);
+});
+
+test("an expired site metrics request suppresses overlapping replies and stops later batches", async () => {
+  const evaluate = siteListTest(103);
+  const reply = controlSiteMetricReplies(evaluate);
+  const loading = evaluate("loadSiteMetrics()");
+  evaluate('replies[0].reject(Object.assign(Error("expired"), {auth: true}))');
+  await reply(1);
+  await loading;
+  assert.equal(evaluate("requests.length"), 2);
+  assert.ok(evaluate('rows.every(row => row.cells[0].textContent === "—")'));
+  assert.equal(evaluate('totals["site-total-pv"].textContent'), "—");
+  assert.equal(evaluate("retry.hidden"), true);
+});
+
+test("leaving the site list aborts outstanding requests and stops queued batches", async () => {
+  for (const exit of ["route", "logout"]) {
+    const evaluate = siteListTest(103);
+    const reply = controlSiteMetricReplies(evaluate);
+    const loading = evaluate("loadSiteMetrics()");
+    assert.equal(evaluate("replies.length"), 2);
+    if (exit === "route") {
+      await evaluate(`
+        state.initialized = true;
+        setSidebar = closeSiteMenu = updateChrome = loadReport = () => {};
+        window.location.pathname = "/analysis/overview/overview";
+        route({hydrate: false});
+      `);
+      assert.equal(evaluate("state.route"), "overview");
+    } else {
+      evaluate('elements.content = {}; renderSignedOutState("已退出登录", "")');
+    }
+    assert.ok(evaluate("replies.every(({signal}) => signal.aborted)"), exit);
+    await reply(0);
+    await reply(1);
+    await loading;
+    assert.equal(evaluate("requests.length"), 2);
+    assert.ok(evaluate('rows.every(row => row.cells[0].textContent === "—")'));
+    assert.equal(evaluate('totals["site-total-pv"].textContent'), "—");
+  }
+});
+
+test("restoring an initialized site list reloads interrupted and completed metrics", async () => {
+  const evaluate = siteListTest(2);
+  const reply = controlSiteMetricReplies(evaluate);
+  evaluate(`
+    state.initialized = true;
+    setSidebar = closeSiteMenu = updateChrome = () => {};
+    elements.content = {removeAttribute() {}, set innerHTML(_) { mountSiteList(); }};
+  `);
+  const interrupted = evaluate("loadSiteMetrics()");
+  evaluate.windowEvents.pagehide();
+  assert.equal(evaluate("replies[0].signal.aborted"), true);
+  evaluate('replies[0].reject(Error("aborted"))');
+  await interrupted;
+  await evaluate.windowEvents.pageshow({persisted: true});
+  assert.deepEqual(requestedSiteBatches(evaluate), [[1, 2], [1, 2]]);
+  await reply(1, {updated_at: "2026-12-08T02:15:22Z"});
+  assert.equal(evaluate('totals["site-total-pv"].textContent'), "3");
+  assert.equal(evaluate("status.textContent"), "统计截止时间 2026-12-08 02:15:22（UTC）");
+
+  evaluate.windowEvents.pagehide();
+  await evaluate.windowEvents.pageshow({persisted: true});
+  assert.deepEqual(requestedSiteBatches(evaluate), [[1, 2], [1, 2], [1, 2]]);
+  assert.equal(evaluate("status.textContent"), "正在加载今日流量");
+  assert.equal(evaluate('totals["site-total-pv"].textContent'), "—");
+  assert.equal(evaluate("rows[0].cells[0].textContent"), "—");
+  const sites = evaluate("state.sites.map(({id}) => ({site_id: id, today: metrics(id * 10)}))");
+  await reply(2, {sites, updated_at: "2026-12-08T02:16:00Z"});
+  assert.equal(evaluate('totals["site-total-pv"].textContent'), "30");
+  assert.equal(evaluate("status.textContent"), "统计截止时间 2026-12-08 02:16:00（UTC）");
+});
+
+test("restoring a signed-out sites page does not restart any requests", async () => {
+  const evaluate = siteListTest(2);
+  evaluate(`
+    state.initialized = true;
+    elements.content = {};
+    api = async path => { requests.push(path); throw Error("unexpected request"); };
+    renderSignedOutState("已退出登录", "");
+  `);
+  evaluate.windowEvents.pagehide();
+  await evaluate.windowEvents.pageshow({persisted: true});
+  assert.equal(evaluate("requests.length"), 0);
+  assert.match(evaluate("elements.content.innerHTML"), /已退出登录/);
 });
 
 test("clearing invalidates the saved site totals and ignores earlier batch replies", async () => {
   const evaluate = siteListTest(2);
   await evaluate(`api = async path => ({sites: requestedIDs(path).map(id => ({site_id: id, today: metrics(10)}))}); loadSiteMetrics()`);
   await evaluate(`
-    let finish;
-    api = path => new Promise(resolve => { requestedIDs(path); finish = resolve; });
+    let finish, earlierSignal;
+    api = (path, options) => new Promise(resolve => { requestedIDs(path); earlierSignal = options?.signal; finish = resolve; });
     const previous = loadSiteMetrics(1);
   `);
   assert.equal(evaluate('totals["site-total-pv"].textContent'), "—");
   assert.equal(evaluate("rows[0].cells[0].textContent"), "—");
   assert.equal(evaluate("rows[1].cells[0].textContent"), "10");
-  await evaluate(`api = async path => ({sites: requestedIDs(path).map(id => ({site_id: id, today: metrics(0)}))}); loadSiteMetrics(1)`);
-  await evaluate(`finish({sites: [{site_id: 1, today: metrics(99)}]}); previous`);
+  await evaluate(`api = async path => ({updated_at: "invalid", sites: requestedIDs(path).map(id => ({site_id: id, today: metrics(0)}))}); loadSiteMetrics(1)`);
+  assert.equal(evaluate("earlierSignal?.aborted"), true);
+  await evaluate(`finish({updated_at: "2026-12-08T02:15:00Z", sites: [{site_id: 1, today: metrics(99)}]}); previous`);
   assert.deepEqual(Array.from(evaluate("requests")), ["1,2", "1", "1"]);
   assert.equal(evaluate("rows[0].cells[0].textContent"), "0");
   assert.equal(evaluate('totals["site-total-pv"].textContent'), "10");
+  assert.equal(evaluate("status.textContent"), "");
 });
 
 test("site settings expose clear data and require the exact domain", async () => {

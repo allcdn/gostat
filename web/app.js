@@ -144,6 +144,7 @@ document.addEventListener("DOMContentLoaded", () => {
 window.addEventListener("popstate", route);
 window.addEventListener("pagehide", () => {
   state.settingsSuspended = true;
+  siteMetricsController?.abort();
   stopRealtime();
   stopRuntimeStatusPolling();
   window.clearTimeout?.(state.ipdbTimer);
@@ -151,6 +152,7 @@ window.addEventListener("pagehide", () => {
 });
 window.addEventListener("pageshow", (event) => {
   state.settingsSuspended = false;
+  if (event.persisted && state.initialized && state.route === "sites") return route({ hydrate: false });
   if (event.persisted && state.route === "realtime") loadReport();
   if (event.persisted && state.route === "settings") {
     startRuntimeStatusPolling();
@@ -161,11 +163,12 @@ window.addEventListener("pageshow", (event) => {
 
 const REPORT_PAGE_SIZE = 20;
 const MAX_REPORT_PAGE = 500;
+const SITE_METRICS_FIRST_BATCH_SIZE = 12;
 const SITE_METRICS_BATCH_SIZE = 50;
 const SITE_METRICS_CONCURRENCY = 2;
 const SITE_TOTAL_METRICS = ["pv", "uv", "ip", "visits"];
 const siteDailyMetrics = new WeakMap();
-let siteMetricsRequest = 0;
+let siteMetricsController;
 const metricNumber = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 0 });
 
 async function init() {
@@ -323,6 +326,10 @@ async function route(options = {}) {
   }
   const available = Object.hasOwn(ROUTES, key);
   const previousRoute = state.route;
+  if (key !== "sites" || !state.sites.length) {
+    siteMetricsController?.abort();
+    siteMetricsController = null;
+  }
   state.route = available ? key : "sites";
   state.metric = routeMetric(state.route, state.metric);
   if (state.route === "visits") {
@@ -2051,6 +2058,8 @@ function renderSignedOutState(title, message) {
   state.settingsSuspended = true;
   document.querySelectorAll("dialog[open]").forEach((dialog) => dialog.close());
   state.reportRequest?.abort();
+  siteMetricsController?.abort();
+  siteMetricsController = null;
   stopRealtime();
   stopRuntimeStatusPolling();
   window.clearTimeout?.(state.ipdbTimer);
@@ -3308,14 +3317,34 @@ function downloadFile(file, filename) {
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function writeSiteMetricRow(row, entry) {
+function writeSiteMetricRow(row, entry, updatedAt) {
   const today = entry?.today;
   for (const cell of row.querySelectorAll("[data-metric]")) {
     const key = cell.dataset.metric;
     cell.textContent = number(key.startsWith("yesterday_") ? entry?.yesterday?.[key.slice(10)] : today?.[key]);
   }
-  if (SITE_TOTAL_METRICS.every(key => Number.isFinite(today?.[key]))) siteDailyMetrics.set(row, today);
+  if (SITE_TOTAL_METRICS.every(key => Number.isFinite(today?.[key]))) siteDailyMetrics.set(row, { today, updatedAt });
   else siteDailyMetrics.delete(row);
+}
+
+function* siteMetricBatches(rows) {
+  // 保留未发出行的表格顺序，搜索变化时可重新优先取匹配行。
+  const pending = new Set(rows);
+  while (pending.size > SITE_METRICS_FIRST_BATCH_SIZE) {
+    const search = state.siteSearch;
+    const visible = [], hidden = [];
+    for (const row of pending) (row.hidden ? hidden : visible).push(row);
+    const ordered = visible.concat(hidden);
+    let size = visible.length ? Math.min(visible.length, SITE_METRICS_FIRST_BATCH_SIZE) : SITE_METRICS_BATCH_SIZE;
+    for (let next = 0; next < ordered.length && search === state.siteSearch;) {
+      const batch = ordered.slice(next, next + size);
+      for (const row of batch) pending.delete(row);
+      next += batch.length;
+      size = SITE_METRICS_BATCH_SIZE;
+      yield batch;
+    }
+  }
+  if (pending.size) yield [...pending];
 }
 
 async function loadSiteMetrics(invalidateSiteID) {
@@ -3328,38 +3357,52 @@ async function loadSiteMetrics(invalidateSiteID) {
     if (row) writeSiteMetricRow(row, null);
     updateSiteTotals({});
   }
-  const pending = rows.filter(row => !siteDailyMetrics.has(row));
-  const request = ++siteMetricsRequest;
-  let next = 0, signedOut = false;
-  const active = () => status.isConnected && request === siteMetricsRequest && !signedOut;
+  const batches = siteMetricBatches(rows.filter(row => !siteDailyMetrics.has(row)));
+  siteMetricsController?.abort();
+  const controller = new AbortController();
+  siteMetricsController = controller;
+  const active = () => status.isConnected && !controller.signal.aborted;
   retry.disabled = true;
   retry.hidden = true;
   status.textContent = "正在加载今日流量";
   const read = async () => {
-    while (active() && next < pending.length) {
-      const batch = pending.slice(next, next + SITE_METRICS_BATCH_SIZE);
-      next += batch.length;
+    for (const batch of batches) {
+      if (!active()) return;
       try {
         const query = new URLSearchParams({ site_ids: batch.map(row => row.dataset.siteRow).join(",") });
-        const payload = await api(`/api/admin/v2/site-metrics?${query}`);
+        const payload = await api(`/api/admin/v2/site-metrics?${query}`, { signal: controller.signal });
         if (!active()) return;
         const entries = new Map(payload.sites.map(entry => [String(entry.site_id), entry]));
-        for (const row of batch) writeSiteMetricRow(row, entries.get(row.dataset.siteRow));
+        const instant = payload.updated_at;
+        const updatedAt = typeof instant === "string" && /T\d{2}:\d{2}.*(?:Z|[+-]\d{2}:\d{2})$/i.test(instant)
+          ? Date.parse(instant) : NaN;
+        for (const row of batch) writeSiteMetricRow(row, entries.get(row.dataset.siteRow), updatedAt);
       } catch (error) {
-        if (error.auth) signedOut = true;
+        if (error.auth) controller.abort();
       }
     }
   };
-  const batches = Math.ceil(pending.length / SITE_METRICS_BATCH_SIZE);
-  await Promise.all(Array.from({ length: Math.min(batches, SITE_METRICS_CONCURRENCY) }, read));
+  await Promise.all(Array.from({ length: SITE_METRICS_CONCURRENCY }, read));
+  if (siteMetricsController === controller) siteMetricsController = null;
   if (!active()) return;
   const failed = rows.reduce((count, row) => count + Number(!siteDailyMetrics.has(row)), 0);
   const totals = {};
+  let cutoffLabel = "";
   if (!failed) {
-    for (const key of SITE_TOTAL_METRICS) totals[key] = rows.reduce((sum, row) => sum + siteDailyMetrics.get(row)[key], 0);
+    let earliest = Infinity;
+    for (const key of SITE_TOTAL_METRICS) totals[key] = 0;
+    for (const row of rows) {
+      const { today, updatedAt } = siteDailyMetrics.get(row);
+      for (const key of SITE_TOTAL_METRICS) totals[key] += today[key];
+      // 任一行缺少有效时间时，NaN 会让全站截止时间保持为空。
+      earliest = Math.min(earliest, updatedAt);
+    }
+    if (Number.isFinite(earliest)) {
+      cutoffLabel = `统计截止时间 ${formatFullDateTime(new Date(earliest))}（${state.site?.timezone || "Asia/Shanghai"}）`;
+    }
   }
   updateSiteTotals(totals);
-  status.textContent = failed ? `${number(failed)} 个网站的今日数据未能读取，暂不显示全部网站汇总。` : "";
+  status.textContent = failed ? `${number(failed)} 个网站的今日数据未能读取，暂不显示全部网站汇总。` : cutoffLabel;
   retry.hidden = !failed;
   retry.disabled = false;
 }

@@ -1,0 +1,146 @@
+//go:build integration
+
+package httpapi
+
+import (
+	"encoding/json"
+	"net/http"
+	"os"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/redis/go-redis/v9"
+
+	"gostat/internal/analytics"
+	"gostat/internal/reportcache"
+	"gostat/internal/repository/mariadb"
+)
+
+func TestCachedSiteListAndDashboard(t *testing.T) {
+	addr := os.Getenv("GOSTAT_TEST_REDIS_ADDR")
+	if addr == "" {
+		t.Skip("未指定隔离 Redis")
+	}
+	store, ns := bootstrapTestStore(t)
+	_, session := reportTestSession(t, store)
+	client := redis.NewClient(&redis.Options{Addr: addr, DB: 11, ContextTimeoutEnabled: true, MaxRetries: -1})
+	defer client.Close()
+	cache := reportcache.New(client, ns)
+	s := &Server{Store: store, ReportCache: cache}
+	handler, ctx := s.Handler(), t.Context()
+	site, err := store.SiteForUser(ctx, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loc, err := time.LoadLocation(site.Timezone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	y, m, d := time.Now().In(loc).Date()
+	yesterday := time.Date(y, m, d-1, 12, 0, 0, 0, loc)
+	add := func(id string) {
+		t.Helper()
+		if err := store.ApplyPageView(ctx, mariadb.IngestEvent{SiteID: site.ID, AnalyticsEpoch: site.AnalyticsEpoch, Timezone: site.Timezone,
+			Time: yesterday.UTC(), EventID: id, PageViewID: id, SessionKey: id, VisitorKey: id, IPHash: "shared",
+			SourceType: "direct", URL: "https://site.test/a", Path: "https://site.test/a", Host: "site.test"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var lastCache string
+	get := func(path string, want int) []byte {
+		t.Helper()
+		res := adminRequest(handler, "GET", path, session, "", false)
+		lastCache = res.Header().Get("X-Gostat-Cache")
+		if res.Code != want || res.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("%s: HTTP %d", path, res.Code)
+		}
+		return res.Body.Bytes()
+	}
+	list := func(ids string) analytics.SiteMetricsSnapshot {
+		t.Helper()
+		var v analytics.SiteMetricsSnapshot
+		if err := json.Unmarshal(get("/api/admin/v2/site-metrics?site_ids="+ids, 200), &v); err != nil || v.Sites == nil || v.UpdatedAt.IsZero() {
+			t.Fatalf("列表快照无效: %v", err)
+		}
+		return v
+	}
+	overview := "/api/admin/v2/overview?site_id=1&start=" + yesterday.Format("2006-01-02") + "&end=" + yesterday.Format("2006-01-02")
+	report := func(view string) analytics.Report {
+		t.Helper()
+		var v analytics.Report
+		if err := json.Unmarshal(get(overview+"&view="+view, 200), &v); err != nil || v.Overview == nil {
+			t.Fatalf("概况报表无效: %v", err)
+		}
+		return v
+	}
+	add("first")
+	a, b := list("1"), report("dashboard")
+	add("second")
+	if hit := list("1"); lastCache != reportcache.Hit || !hit.UpdatedAt.Equal(a.UpdatedAt) || hit.Sites[0].Yesterday.PV != 1 {
+		t.Fatalf("列表命中未保留原数据和截止时间: %+v", hit)
+	}
+	if hit := report("dashboard"); lastCache != reportcache.Hit || !hit.UpdatedAt.Equal(b.UpdatedAt) || hit.Summary.PV != 1 || hit.Overview.Rankings == nil {
+		t.Fatal("概况未重用原快照")
+	}
+	if full := report("full"); lastCache != reportcache.Bypass || full.Summary.PV != 2 || full.Overview.Rankings != nil {
+		t.Fatal("完整视图错误复用了精简概况")
+	}
+	policy, err := store.GlobalSettings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ScheduleGlobalSettings(ctx, policy); err != nil {
+		t.Fatal(err)
+	}
+	if hit := list("1"); lastCache != reportcache.Miss || hit.Sites[0].Yesterday.PV != 2 {
+		t.Fatal("保存策略换代后仍命中旧列表")
+	}
+	if hit := report("dashboard"); lastCache != reportcache.Miss || hit.Summary.PV != 2 {
+		t.Fatal("保存策略换代后仍命中旧概况")
+	}
+	second, err := store.CreateSite(ctx, 1, "Second", "second.test", "UTC", "second-site")
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := strconv.FormatInt(second.ID, 10)
+	other := list(id)
+	batch := list(id + ",1")
+	if len(batch.Sites) != 2 || batch.Sites[0].SiteID != 1 || batch.UpdatedAt.Equal(other.UpdatedAt) ||
+		!list("1,"+id).UpdatedAt.Equal(batch.UpdatedAt) {
+		t.Fatal("不同生成时刻的行不能拼成同批快照，编号顺序不应改变命中结果")
+	}
+	if _, err := store.DB().ExecContext(ctx, "DELETE FROM site_members WHERE site_id=1 AND user_id=1"); err != nil {
+		t.Fatal(err)
+	}
+	if rows := list("1," + id).Sites; len(rows) != 1 || rows[0].SiteID != second.ID {
+		t.Fatal("列表缓存向已撤销权限的用户展示了数据")
+	}
+	get(overview+"&view=dashboard", http.StatusForbidden)
+	if _, err := store.DB().ExecContext(ctx, "INSERT INTO site_members(site_id,user_id,role,created_at) VALUES(1,1,'owner',UTC_TIMESTAMP(3))"); err != nil {
+		t.Fatal(err)
+	}
+	// Redis 读写失败只跳过缓存，不把异常当作零值或延长旧快照寿命。
+	down := redis.NewClient(&redis.Options{Addr: addr, DB: 11})
+	_ = down.Close()
+	handler = (&Server{Store: store, ReportCache: reportcache.New(down, ns)}).Handler()
+	add("third")
+	if hit := list("1"); lastCache != reportcache.Bypass || hit.Sites[0].Yesterday.PV != 3 {
+		t.Fatal("Redis 不可用时列表没有回退到数据库")
+	}
+	if hit := report("dashboard"); lastCache != reportcache.Bypass || hit.Summary.PV != 3 {
+		t.Fatal("Redis 不可用时概况没有回退到数据库")
+	}
+	handler = s.Handler()
+	confirm, _ := json.Marshal(map[string]string{"confirmation": site.Domain})
+	if res := adminRequest(handler, "POST", "/api/admin/sites/1/clear-data", session, string(confirm), true); res.Code != http.StatusAccepted {
+		t.Fatalf("清空请求: HTTP %d", res.Code)
+	}
+	if rows := list("1").Sites; len(rows) != 1 || rows[0].Today != nil || rows[0].Yesterday != nil {
+		t.Fatal("清空期间不应展示旧统计")
+	}
+	get(overview+"&view=dashboard", http.StatusConflict)
+	if res := adminRequest(handler, "DELETE", "/api/admin/sites/"+id, session, "", true); res.Code != http.StatusNoContent || len(list(id).Sites) != 0 {
+		t.Fatal("删除后不应通过列表缓存访问该站点")
+	}
+}

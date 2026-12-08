@@ -76,7 +76,8 @@ func TestSiteListMetricsReadOnlyParity(t *testing.T) {
 		cuts = append(cuts, updated, updated.Add(time.Millisecond))
 	}
 	for _, now := range cuts {
-		result, err := s.SiteListMetrics(ctx, user, ids, now)
+		snapshot, err := s.SiteListMetrics(ctx, user, ids, now, nil)
+		result := snapshot.Sites
 		if err != nil || len(result) != len(ids) {
 			t.Fatalf("对账返回 %d/%d 个网站，错误 %v", len(result), len(ids), err)
 		}

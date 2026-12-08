@@ -50,6 +50,45 @@ async function openDashboard(page, entry, handleAPI) {
   await page.goto(origin + entry);
 }
 
+test("大网站列表先显示首批数字，所有批次完成后才显示汇总和截止时间", async (t) => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  page.setDefaultTimeout(5000);
+  const sites = Array.from({ length: 65 }, (_, i) => ({
+    id: i + 1, name: `网站 ${i + 1}`, domain: `site-${i + 1}.test`, timezone: "UTC",
+  }));
+  let resume;
+  const otherBatches = new Promise(resolve => { resume = resolve; });
+  const requests = [];
+  try {
+    await openDashboard(page, "/user/", async (route, path) => {
+      if (path === "/api/admin/bootstrap") return route.fulfill({ json: { sites, user: { username: "admin" } } });
+      if (path !== "/api/admin/v2/site-metrics") return route.fulfill({ status: 404 });
+      const ids = new URL(route.request().url()).searchParams.get("site_ids").split(",").map(Number);
+      requests.push(ids);
+      if (!ids.includes(1)) await otherBatches;
+      const metrics = { pv: 4, uv: 3, ip: 2, visits: 1 };
+      return route.fulfill({ json: {
+        updated_at: ids.includes(1) ? "2026-12-08T10:00:15Z" : "2026-12-08T10:00:00Z",
+        sites: ids.map(site_id => ({ site_id, today: metrics, yesterday: metrics })),
+      } });
+    });
+    const pv = id => page.locator(`[data-site-row="${id}"] [data-metric="pv"]`);
+    await pv(12).getByText("4", { exact: true }).waitFor();
+    assert.equal(await pv(13).textContent(), "—");
+    assert.equal(await page.locator("#site-total-pv").textContent(), "—");
+    resume();
+    await page.getByText("统计截止时间 2026-12-08 10:00:00（UTC）", { exact: true }).waitFor();
+    assert.equal(await pv(65).textContent(), "4");
+    assert.deepEqual(await page.locator(".site-kpi-grid strong").allTextContents(), ["260", "195", "130", "65"]);
+    assert.deepEqual(requests.map(ids => ids.length).sort((a, b) => a - b), [3, 12, 50]);
+    assert.equal(new Set(requests.flat()).size, sites.length);
+  } finally {
+    resume();
+  }
+});
+
 for (const theme of ["light", "dark"]) {
   test(`${theme}: 筛选、分页和图表提示的文字清晰可读`, async (t) => {
     const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });

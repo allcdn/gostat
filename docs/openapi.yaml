@@ -83,7 +83,7 @@ paths:
     get:
       operationId: getOverview
       summary: 站点概览
-      description: summary、趋势和排行使用所选区间。今日、昨日、昨日同期和预测使用站点当前本地日期。
+      description: summary、趋势和排行使用所选区间。今日、昨日、昨日同期和预测使用站点当前本地日期。精简概况可复用 30 秒内的服务端快照；updated_at 始终为统计截止时间。
       parameters:
         - {$ref: '#/components/parameters/SiteID'}
         - name: view
@@ -105,6 +105,8 @@ paths:
       responses:
         '200':
           description: 含 overview 的报表，部分模块缺少事实时仍返回 200。
+          headers:
+            X-Gostat-Cache: {$ref: '#/components/headers/ReportCache'}
           content:
             application/json:
               schema:
@@ -114,6 +116,10 @@ paths:
         '400': {$ref: '#/components/responses/InvalidQuery'}
         '401': {$ref: '#/components/responses/SessionRequired'}
         '403': {$ref: '#/components/responses/SiteForbidden'}
+        '409':
+          description: site_data_clearing，站点正在清空，不返回概况快照。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
         '429': {$ref: '#/components/responses/RateLimited'}
         '500': {$ref: '#/components/responses/ReportFailure'}
         '503': {$ref: '#/components/responses/AuthenticationUnavailable'}
@@ -237,6 +243,7 @@ paths:
       description: |
         只返回本账号仍有成员关系的网站，按站点编号排序。已删除或无权限的编号均省略。
         每批使用同一服务器截止时刻和只读快照。今日从各站本地午夜到 updated_at（不含），昨日为前一完整本地自然日。
+        服务端可复用 30 秒内的整批结果，不把不同统计时刻的行拼成同一批。命中不延期；时区、日期、保存策略或清空代次变化后重新计算。
         四项指标沿用网站概况卡口径。无流量时四项均为 0，站点清空中或时区无效时两组均为 null。
         每次请求占用一次账号查询限额。
       parameters:
@@ -256,6 +263,8 @@ paths:
       responses:
         '200':
           description: sites 仅含可访问的网站，无匹配时为空数组。
+          headers:
+            X-Gostat-Cache: {$ref: '#/components/headers/ReportCache'}
           content:
             application/json:
               schema:
@@ -625,6 +634,10 @@ paths:
             text/plain: {schema: {type: string}, example: "metrics unavailable\n"}
 
 components:
+  headers:
+    ReportCache:
+      description: hit 表示读取原快照，miss 表示未命中后查询数据库，bypass 表示未使用可选缓存。浏览器仍不得缓存管理接口。
+      schema: {type: string, enum: [hit, miss, bypass]}
   securitySchemes:
     sessionCookie:
       type: apiKey

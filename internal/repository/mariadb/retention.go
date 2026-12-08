@@ -10,6 +10,13 @@ import (
 
 const RetentionVersionKey = "retention_job_id"
 
+// ReportRetentionVersion 只读取短期报表缓存所需的策略代次。旧库还没有指针时从第零代开始。
+func (s *Store) ReportRetentionVersion(ctx context.Context) (int64, error) {
+	var version int64
+	err := s.db.QueryRowContext(ctx, `SELECT COALESCE((SELECT setting_value FROM app_settings WHERE setting_key=?),'0')`, RetentionVersionKey).Scan(&version)
+	return version, err
+}
+
 type RetentionJob struct {
 	ID          int64      `json:"id"`
 	Status      string     `json:"status"`

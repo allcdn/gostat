@@ -49,6 +49,7 @@ func (s *Server) updateSite(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	s.ReportCache.Purge(r.Context(), site.ID)
 	s.Store.Audit(r.Context(), u.ID, "site.update", "site", site.ID, "")
 	writeJSON(w, http.StatusOK, site)
 }
@@ -73,6 +74,7 @@ func (s *Server) rotateSiteKey(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	s.ReportCache.Purge(r.Context(), siteID)
 	s.Store.Audit(r.Context(), userFrom(r).ID, "site.key.rotate", "site", siteID, "")
 	writeJSON(w, http.StatusOK, site)
 }
@@ -91,6 +93,7 @@ func (s *Server) deleteSite(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	s.ReportCache.Purge(r.Context(), siteID)
 	s.Store.Audit(r.Context(), userFrom(r).ID, "site.delete", "site", siteID, "")
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -134,6 +137,7 @@ func (s *Server) clearSiteData(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	s.ReportCache.Purge(r.Context(), siteID)
 	s.Store.Audit(r.Context(), u.ID, "site.data.clear.request", "site", siteID, "")
 	writeJSON(w, http.StatusAccepted, job)
 }

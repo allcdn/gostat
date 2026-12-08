@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 
 	"gostat/internal/analytics"
 	"gostat/internal/domain"
+	"gostat/internal/reportcache"
 )
 
 func (s *Server) v2Overview(w http.ResponseWriter, r *http.Request) {
@@ -33,14 +35,61 @@ func (s *Server) v2Overview(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, "invalid_filter", "概况视图无效")
 		return
 	}
-	store := analytics.NewWithBaseURL(s.Store.DB(), s.publicBaseURL(r))
+	if site.ClearingAt != nil {
+		jsonError(w, http.StatusConflict, "site_data_clearing", "站点数据正在清空，请稍后重试")
+		return
+	}
+	base := s.publicBaseURL(r)
+	var found reportcache.Lookup
+	key, cacheable := s.overviewCacheKey(r.Context(), site, filter, base)
+	if cacheable {
+		found = s.ReportCache.Read(r.Context(), []reportcache.Key{key}, filter.Now)
+		if hit, ok := found.Hits[key]; ok {
+			w.Header().Set("X-Gostat-Cache", reportcache.Hit)
+			writeJSON(w, http.StatusOK, hit.Data)
+			return
+		}
+	}
+	store := analytics.NewWithBaseURL(s.Store.DB(), base)
 	report, err := store.V2Overview(r.Context(), filter)
 	if err != nil {
 		reportError(w, r, "overview", err)
 		return
 	}
-	report.URLBase = s.publicBaseURL(r)
+	report.URLBase = base
+	w.Header().Set("X-Gostat-Cache", reportcache.Bypass)
+	if found.Available() && len(report.Unavailable) == 0 {
+		if raw, err := json.Marshal(report); err == nil {
+			s.ReportCache.Write(r.Context(), found, map[reportcache.Key]reportcache.Value{key: {At: report.UpdatedAt, Data: raw}})
+			w.Header().Set("X-Gostat-Cache", reportcache.Miss)
+			writeJSON(w, http.StatusOK, json.RawMessage(raw))
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) overviewCacheKey(ctx context.Context, site domain.Site, f analytics.Filter, base string) (reportcache.Key, bool) {
+	if s.ReportCache == nil || !f.Dashboard || f.IP != "" || f.EntryPath != "" || f.Keyword != "" || f.Cursor != "" {
+		return reportcache.Key{}, false
+	}
+	loc, err := time.LoadLocation(site.Timezone)
+	if err != nil {
+		return reportcache.Key{}, false
+	}
+	version, err := s.Store.ReportRetentionVersion(ctx)
+	if err != nil {
+		return reportcache.Key{}, false
+	}
+	// Filter 的 JSON 不含每次请求都会变化的 Now。卡片永远包含今日数据，站点本地换日必须失效。
+	variant, err := json.Marshal(struct {
+		Base   string
+		Filter analytics.Filter
+	}{base, f})
+	if err != nil {
+		return reportcache.Key{}, false
+	}
+	return s.ReportCache.Key(site, version, f.Now.In(loc).Format("2006-01-02"), variant), true
 }
 
 func (s *Server) v2Report(w http.ResponseWriter, r *http.Request) {

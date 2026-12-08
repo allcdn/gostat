@@ -32,6 +32,7 @@ import (
 	"gostat/internal/domain"
 	"gostat/internal/geo"
 	"gostat/internal/ingest"
+	"gostat/internal/reportcache"
 	"gostat/internal/repository/mariadb"
 	redisrepo "gostat/internal/repository/redis"
 	webassets "gostat/web"
@@ -40,6 +41,7 @@ import (
 type Server struct {
 	Store                    *mariadb.Store
 	Queue                    *redisrepo.Queue
+	ReportCache              *reportcache.Cache
 	Geo                      geo.Resolver
 	GeoUpdater               *geo.Updater
 	Processor                ingest.Processor

@@ -41,10 +41,11 @@ func (s *Server) v2SiteMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 	now := time.Now().UTC()
 	store := analytics.NewWithBaseURL(s.Store.DB(), "")
-	rows, err := store.SiteListMetrics(r.Context(), userFrom(r).ID, ids, now)
+	snapshot, err := store.SiteListMetrics(r.Context(), userFrom(r).ID, ids, now, s.ReportCache)
 	if err != nil {
 		reportError(w, r, "site-metrics", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"sites": rows, "updated_at": now})
+	w.Header().Set("X-Gostat-Cache", snapshot.Cache)
+	writeJSON(w, http.StatusOK, snapshot)
 }

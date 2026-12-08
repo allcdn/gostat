@@ -21,6 +21,7 @@ import (
 	"gostat/internal/geo"
 	"gostat/internal/httpapi"
 	"gostat/internal/ingest"
+	"gostat/internal/reportcache"
 	"gostat/internal/repository/mariadb"
 	redisrepo "gostat/internal/repository/redis"
 	"gostat/internal/retention"
@@ -137,7 +138,7 @@ func run(production bool) error {
 	srv := &http.Server{
 		Addr: cfg.Addr,
 		Handler: (&httpapi.Server{
-			Store: store, Queue: queue, Geo: geoResolver, GeoUpdater: geoUpdater,
+			Store: store, Queue: queue, ReportCache: reportcache.New(queue.Client(), cfg.SessionSecret+"\x00"+cfg.DBDSN), Geo: geoResolver, GeoUpdater: geoUpdater,
 			Processor: ingest.Processor{HMACSecret: []byte(cfg.IPHMACSecret)},
 			Analytics: analytics.NewWithBaseURL(store.DB(), cfg.BaseURL), SessionKey: cfg.SessionSecret,
 			BaseURL:       cfg.BaseURL,

@@ -3,12 +3,15 @@ package analytics
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"strings"
 	"time"
 
 	hll "github.com/axiomhq/hyperloglog"
 
 	"gostat/internal/domain"
+	"gostat/internal/reportcache"
+	"gostat/internal/repository/mariadb"
 )
 
 const MaxSiteMetricsBatch = 50
@@ -26,73 +29,124 @@ type SiteMetrics struct {
 	Yesterday *SiteCounts `json:"yesterday"`
 }
 
-// 同一批次的成员关系、清空状态和统计事实使用同一个只读快照。
-func (s *Store) SiteListMetrics(ctx context.Context, userID int64, ids []int64, now time.Time) ([]SiteMetrics, error) {
+type SiteMetricsSnapshot struct {
+	Sites     []SiteMetrics `json:"sites"`
+	UpdatedAt time.Time     `json:"updated_at"`
+	Cache     string        `json:"-"`
+}
+
+// 先在数据库核验成员与清空状态。命中时只拼接来自同一次读取的行，否则在同一快照中重新计算整批。
+func (s *Store) SiteListMetrics(ctx context.Context, userID int64, ids []int64, now time.Time, cache *reportcache.Cache) (SiteMetricsSnapshot, error) {
 	if userID <= 0 || len(ids) == 0 || len(ids) > MaxSiteMetricsBatch || now.IsZero() {
-		return nil, ErrInvalidFilter
+		return SiteMetricsSnapshot{}, ErrInvalidFilter
 	}
 	if s == nil || s.db == nil {
-		return nil, ErrNilDatabase
+		return SiteMetricsSnapshot{}, ErrNilDatabase
 	}
 	view, release, err := s.readSnapshot(ctx)
 	if err != nil {
-		return nil, err
+		return SiteMetricsSnapshot{}, err
 	}
 	defer release()
 	marks, args := siteMetricParams(ids)
-	rows, err := view.reader().QueryContext(ctx, `SELECT s.id,s.timezone,s.clearing_at IS NOT NULL
-		FROM sites s JOIN site_members m ON m.site_id=s.id WHERE s.id IN (`+marks+`) AND m.user_id=? ORDER BY s.id`, append(args, userID)...)
+	rows, err := view.reader().QueryContext(ctx, `SELECT s.id,s.timezone,s.clearing_at IS NOT NULL,s.public_key,s.analytics_epoch,s.updated_at,COALESCE(p.setting_value,'0')
+		FROM sites s JOIN site_members m ON m.site_id=s.id LEFT JOIN app_settings p ON p.setting_key=?
+		WHERE s.id IN (`+marks+`) AND m.user_id=? ORDER BY s.id`, append(append([]any{mariadb.RetentionVersionKey}, args...), userID)...)
 	if err != nil {
-		return nil, err
+		return SiteMetricsSnapshot{}, err
 	}
 	defer rows.Close()
 	result := make([]SiteMetrics, 0, len(ids))
 	byZone := make(map[string][]int64)
 	index := make(map[int64]int, len(ids))
+	keys := make([]reportcache.Key, 0, len(ids))
+	keyRows := make([]int, 0, len(ids))
+	locations := make(map[string]*time.Location)
 	for rows.Next() {
-		var id int64
-		var zone string
+		var site domain.Site
+		var policy int64
 		var clearing bool
-		if err := rows.Scan(&id, &zone, &clearing); err != nil {
-			return nil, err
+		if err := rows.Scan(&site.ID, &site.Timezone, &clearing, &site.PublicKey, &site.AnalyticsEpoch, &site.UpdatedAt, &policy); err != nil {
+			return SiteMetricsSnapshot{}, err
 		}
-		index[id] = len(result)
-		result = append(result, SiteMetrics{SiteID: id})
-		if !clearing {
-			byZone[zone] = append(byZone[zone], id)
+		index[site.ID] = len(result)
+		result = append(result, SiteMetrics{SiteID: site.ID})
+		if clearing {
+			continue
 		}
-	}
-	if err := rows.Err(); err != nil || len(byZone) == 0 {
-		return result, err
-	}
-	applied, err := view.identityCutover(ctx)
-	if err != nil {
-		return nil, err
-	}
-	for zone, group := range byZone {
-		zone = strings.TrimSpace(zone)
+		zone := strings.TrimSpace(site.Timezone)
 		if zone == "" {
 			zone = "Asia/Shanghai"
 		}
-		loc, err := time.LoadLocation(zone)
-		if err != nil {
-			continue
+		loc, ok := locations[zone]
+		if !ok {
+			loc, _ = time.LoadLocation(zone)
+			locations[zone] = loc
 		}
+		if loc != nil {
+			byZone[zone] = append(byZone[zone], site.ID)
+			if cache != nil {
+				keys = append(keys, cache.Key(site, policy, now.In(loc).Format(dateLayout), nil))
+				keyRows = append(keyRows, index[site.ID])
+			}
+		}
+	}
+	snapshot := SiteMetricsSnapshot{Sites: result, UpdatedAt: now, Cache: reportcache.Bypass}
+	if err := rows.Err(); err != nil || len(byZone) == 0 {
+		return snapshot, err
+	}
+	found := cache.Read(ctx, keys, now)
+	if len(keys) > 0 && len(found.Hits) == len(keys) {
+		at := found.Hits[keys[0]].At
+		matched := true
+		for i, key := range keys {
+			hit, row := found.Hits[key], &result[keyRows[i]]
+			var entry SiteMetrics
+			if !hit.At.Equal(at) || json.Unmarshal(hit.Data, &entry) != nil || entry.SiteID != row.SiteID || entry.Today == nil || entry.Yesterday == nil {
+				matched = false
+				break
+			}
+			*row = entry
+		}
+		if matched {
+			snapshot.UpdatedAt = at
+			snapshot.Cache = reportcache.Hit
+			return snapshot, nil
+		}
+	}
+	applied, err := view.identityCutover(ctx)
+	if err != nil {
+		return SiteMetricsSnapshot{}, err
+	}
+	for zone, group := range byZone {
+		loc := locations[zone]
 		start := dateAt(now, loc)
 		today, err := view.siteMetricsToday(ctx, group, start, now.In(loc), applied)
 		if err != nil {
-			return nil, err
+			return SiteMetricsSnapshot{}, err
 		}
 		yesterday, err := view.siteMetricsYesterday(ctx, group, start.AddDate(0, 0, -1), start, applied)
 		if err != nil {
-			return nil, err
+			return SiteMetricsSnapshot{}, err
 		}
 		for _, id := range group {
 			t, y := today[id], yesterday[id]
 			result[index[id]].Today, result[index[id]].Yesterday = &t, &y
 		}
 	}
-	return result, nil
+	if found.Available() {
+		release() // 写入可选缓存之前归还数据库连接。
+		snapshot.Cache = reportcache.Miss
+		values := make(map[reportcache.Key]reportcache.Value, len(keys))
+		for i, key := range keys {
+			raw, err := json.Marshal(result[keyRows[i]])
+			if err == nil {
+				values[key] = reportcache.Value{At: now, Data: raw}
+			}
+		}
+		cache.Write(ctx, found, values)
+	}
+	return snapshot, nil
 }
 
 func siteMetricParams(ids []int64) (string, []any) {
@@ -152,11 +206,9 @@ func (s *Store) siteMetricsDailyToday(ctx context.Context, ids []int64, start, e
 			`SELECT site_id,0 pv,COUNT(*) visits,0 lo_uv,0 hi_uv,0 lo_ip,0 hi_ip,0 gap
 			FROM sessions`+window("started_at", edge.Start, edge.End)+" AND is_robot=0 GROUP BY site_id")
 	}
-	// 演示数据的更新时间是生成时刻。显式检查截止点及之后的明细，也覆盖同一小时中的未来事件。
-	parts = append(parts, `SELECT site_id,0 pv,0 visits,0 lo_uv,0 hi_uv,0 lo_ip,0 hi_ip,1 gap FROM page_views`+
-		window("event_time", end, start.AddDate(0, 0, 1))+" AND is_robot=0 GROUP BY site_id")
 	// 两天覆盖新旧时区的本地日期差；刚改过配置的站点保守回退。毫秒相同也走精确的排他边界。
-	args = append(args, day, start.UTC(), end.UTC().Truncate(time.Millisecond), !start.Before(applied.Time), applied.Time, start.AddDate(0, 0, -2).UTC())
+	args = append(args, day, start.UTC(), end.UTC().Truncate(time.Millisecond), !start.Before(applied.Time), applied.Time, start.AddDate(0, 0, -2).UTC(), end.UTC(), start.AddDate(0, 0, 1).UTC())
+	// 演示数据可能存在截止点之后的明细；按候选站点索引查到第一条即可排除，不汇总所有未来事件。
 	rows, err := s.reader().QueryContext(ctx, `SELECT d.site_id,d.pv,d.uv,d.ip,d.visits FROM (
 		SELECT site_id,SUM(pv) pv,SUM(visits) visits,MAX(lo_uv) lo_uv,SUM(hi_uv) hi_uv,MAX(lo_ip) lo_ip,SUM(hi_ip) hi_ip,MAX(gap) gap
 		FROM (`+strings.Join(parts, " UNION ALL ")+`) pieces GROUP BY site_id
@@ -164,6 +216,7 @@ func (s *Store) siteMetricsDailyToday(ctx context.Context, ids []int64, start, e
 	WHERE d.updated_at>=? AND d.updated_at<? AND (? OR s.created_at>=?) AND (s.created_at=s.updated_at OR s.updated_at<?)
 		AND w.gap=0 AND w.pv=d.pv AND w.visits=d.visits AND d.uv BETWEEN w.lo_uv AND w.hi_uv AND d.ip BETWEEN w.lo_ip AND w.hi_ip
 		AND d.uv=d.new_visitors+d.old_visitors AND (d.pv=0 OR (d.uv>0 AND d.ip>0))
+		AND NOT EXISTS(SELECT 1 FROM page_views p WHERE p.site_id=d.site_id AND p.is_robot=0 AND p.event_time>=? AND p.event_time<?)
 		AND NOT EXISTS(SELECT 1 FROM ip_sketches a WHERE a.site_id=d.site_id AND a.bucket_date=d.bucket_date)`, args...)
 	if err != nil {
 		return nil, err
