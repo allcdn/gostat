@@ -75,7 +75,7 @@ func NewUpdater(resolver *IPDBResolver, statePath string) (*Updater, error) {
 		return u, errors.New("invalid saved IPDB update interval")
 	}
 	if saved.Path != resolver.path || saved.Source != ipdbDownload {
-		saved = updateState{Path: resolver.path, Source: ipdbDownload, IntervalHours: saved.IntervalHours}
+		saved = updateState{Path: resolver.path, Source: ipdbDownload, IntervalHours: saved.IntervalHours, NextUpdateAt: saved.NextUpdateAt}
 	}
 	if saved.IntervalHours == 0 {
 		saved.NextUpdateAt = nil

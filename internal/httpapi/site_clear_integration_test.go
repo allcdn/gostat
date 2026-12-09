@@ -3,7 +3,9 @@
 package httpapi
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -15,6 +17,147 @@ import (
 	"gostat/internal/retention"
 	"gostat/internal/spiderstats"
 )
+
+func TestLatestSiteClearIsReadOnlyAndRetryBoundToJob(t *testing.T) {
+	store, _ := bootstrapTestStore(t)
+	handler, owner := reportTestSession(t, store)
+	ctx := t.Context()
+	const path = `/api/admin/sites/1/clear-data`
+	read := func(session string, status int) domain.SiteDataClearJob {
+		t.Helper()
+		w := adminRequest(handler, http.MethodGet, path+"/latest", session, "", false)
+		var job domain.SiteDataClearJob
+		if w.Code != status || (status == http.StatusOK && json.Unmarshal(w.Body.Bytes(), &job) != nil) ||
+			(status == http.StatusNoContent && w.Body.Len() != 0) {
+			t.Fatalf("latest HTTP %d, want %d: %s", w.Code, status, w.Body.String())
+		}
+		return job
+	}
+	post := func(session, body string, status int) domain.SiteDataClearJob {
+		t.Helper()
+		w := adminRequest(handler, http.MethodPost, path, session, body, true)
+		var job domain.SiteDataClearJob
+		if w.Code != status || (status == http.StatusAccepted && json.Unmarshal(w.Body.Bytes(), &job) != nil) {
+			t.Fatalf("clear POST HTTP %d, want %d: %s", w.Code, status, w.Body.String())
+		}
+		return job
+	}
+	read("", http.StatusUnauthorized)
+	read(owner, http.StatusNoContent)
+	if _, err := store.DB().ExecContext(ctx, `INSERT INTO users(username,name,password_hash,created_at,updated_at)
+		SELECT 'reader','Reader',password_hash,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3) FROM users WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	u, hash, err := store.FindUser(ctx, "reader")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader, err := store.CreateAuthSession(ctx, u.ID, hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const confirmation = `{"confirmation":"localhost"}`
+	job := post(owner, confirmation, http.StatusAccepted)
+	read(reader, http.StatusNotFound)
+	if _, err := store.DB().ExecContext(ctx, `INSERT INTO site_members(site_id,user_id,role,created_at) VALUES(1,?,'viewer',UTC_TIMESTAMP(3))`, u.ID); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := store.DB().Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	claim := func() domain.SiteDataClearJob {
+		t.Helper()
+		j, ok, err := mariadb.ClaimSiteDataClearJob(ctx, conn)
+		if err != nil || !ok || j.ID != job.ID {
+			t.Fatalf("claim job: %+v, found=%v, err=%v", j, ok, err)
+		}
+		return j
+	}
+	claim()
+	if j := read(reader, http.StatusOK); j.ID != job.ID || j.Status != "running" {
+		t.Fatalf("viewer read: %+v", j)
+	}
+	if err := mariadb.FailSiteDataClear(ctx, conn, job.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	retry := fmt.Sprintf(`{"confirmation":"localhost","retry_job_id":%d}`, job.ID)
+	post(reader, retry, http.StatusForbidden)
+	post(owner, fmt.Sprintf(`{"confirmation":"localhost","retry_job_id":%d}`, job.ID+1), http.StatusConflict)
+	for _, session := range []string{reader, owner} {
+		if j := read(session, http.StatusOK); j.Status != "failed" || j.ID != job.ID || j.Attempts != 1 {
+			t.Fatalf("read restarted a failed task: %+v", j)
+		}
+	}
+	if j := post(owner, retry, http.StatusAccepted); j.ID != job.ID || j.Attempts != 2 {
+		t.Fatalf("retry did not resume the confirmed job: %+v", j)
+	}
+	post(owner, retry, http.StatusConflict)
+	if err := mariadb.CompleteSiteDataClear(ctx, conn, claim()); err != nil {
+		t.Fatal(err)
+	}
+	before, err := store.SiteForUser(ctx, 1, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	post(owner, retry, http.StatusConflict)
+	if j := read(reader, http.StatusOK); j.ID != job.ID || j.Attempts != 2 || j.Status != "complete" {
+		t.Fatalf("stale retry changed the completed task: %+v", j)
+	}
+	after, err := store.SiteForUser(ctx, 1, 1)
+	if err != nil || after.ClearingAt != nil || before.AnalyticsEpoch != after.AnalyticsEpoch {
+		t.Fatalf("stale retry opened a new clear: epoch=%d, err=%v", after.AnalyticsEpoch, err)
+	}
+	next := post(owner, confirmation, http.StatusAccepted)
+	if j := read(reader, http.StatusOK); j.ID != next.ID || j.ID <= job.ID || j.SiteID != 1 {
+		t.Fatalf("latest did not select the newest job: %+v", j)
+	}
+}
+
+func TestInterruptedSiteClearPreparationCanBeConfirmedAgain(t *testing.T) {
+	store, _ := bootstrapTestStore(t)
+	handler, session := reportTestSession(t, store)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	_, err := store.ScheduleSiteDataClear(ctx, 1, 1, "localhost", func(context.Context, domain.Site) error {
+		cancel()
+		return context.Canceled
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted preparation: %v", err)
+	}
+	const path = `/api/admin/sites/1/clear-data`
+	latest := func() domain.SiteDataClearJob {
+		t.Helper()
+		w := adminRequest(handler, http.MethodGet, path+"/latest", session, "", false)
+		var job domain.SiteDataClearJob
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &job) != nil {
+			t.Fatalf("latest HTTP %d", w.Code)
+		}
+		return job
+	}
+	j := latest()
+	if j.Status != "preparing" || j.Attempts != 1 {
+		t.Fatalf("interrupted task not persisted: %+v", j)
+	}
+	body := fmt.Sprintf(`{"confirmation":"localhost","retry_job_id":%d}`, j.ID)
+	if w := adminRequest(handler, http.MethodPost, path, session, body, true); w.Code != http.StatusConflict {
+		t.Fatalf("retry while preparation could still be active: HTTP %d", w.Code)
+	}
+	if _, err := store.DB().ExecContext(t.Context(), `UPDATE site_data_clear_jobs SET created_at=UTC_TIMESTAMP(3)-INTERVAL 1 MINUTE WHERE id=?`, j.ID); err != nil {
+		t.Fatal(err)
+	}
+	if stale := latest(); stale.Status != "failed" || stale.Attempts != 1 || stale.ID != j.ID {
+		t.Fatalf("expired preparation not available for explicit retry: %+v", stale)
+	}
+	if w := adminRequest(handler, http.MethodPost, path, session, body, true); w.Code != http.StatusAccepted {
+		t.Fatalf("resume interrupted preparation: HTTP %d", w.Code)
+	}
+	if resumed := latest(); resumed.ID != j.ID || resumed.Attempts != 2 || resumed.Status != "scheduled" || resumed.StartedAt != nil {
+		t.Fatalf("resumed task: %+v", resumed)
+	}
+}
 
 func TestSiteDataClearAndHardDelete(t *testing.T) {
 	store, _ := bootstrapTestStore(t)
@@ -105,7 +248,7 @@ func TestSiteDataClearAndHardDelete(t *testing.T) {
 	if _, err := store.DB().ExecContext(ctx, "DROP TRIGGER fail_clear_progress"); err != nil {
 		t.Fatal(err)
 	}
-	retried, err := store.ScheduleSiteDataClear(ctx, 1, 1)
+	retried, err := store.ScheduleSiteDataClear(ctx, 1, 1, site.Domain, nil)
 	if err != nil || retried.ID != job.ID || retried.Status != "scheduled" {
 		t.Fatalf("retry=%+v err=%v", retried, err)
 	}

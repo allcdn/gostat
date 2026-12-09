@@ -17,10 +17,11 @@ import (
 var rulesJSON []byte
 
 type Rule struct {
-	Name  string
-	Hosts []string
-	Paths []string
-	Keys  []string
+	Name    string
+	Hosts   []string
+	Paths   []string
+	Keys    []string
+	Aliases []string
 }
 
 var byHost = func() map[string]*Rule {
@@ -40,17 +41,43 @@ var byHost = func() map[string]*Rule {
 	return hosts
 }()
 
+var byAlias = func() map[string]*Rule {
+	var rules []Rule
+	if err := json.Unmarshal(rulesJSON, &rules); err != nil {
+		panic(err)
+	}
+	aliases := make(map[string]*Rule)
+	for i := range rules {
+		aliases[strings.ToLower(strings.TrimSpace(rules[i].Name))] = &rules[i]
+		for _, alias := range rules[i].Aliases {
+			aliases[strings.ToLower(strings.TrimSpace(alias))] = &rules[i]
+		}
+	}
+	return aliases
+}()
+
 func Lookup(host string) *Rule {
 	return byHost[strings.TrimSuffix(strings.ToLower(host), ".")]
 }
 
+// LookupAlias 识别落地页 utm_source 中常见的搜索引擎名称或短域名。
+func LookupAlias(value string) *Rule {
+	value = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(value)), ".")
+	return byAlias[value]
+}
+
 func (r *Rule) Keyword(u *url.URL) string {
-	if u.RawQuery == "" {
-		return ""
-	}
 	path := strings.TrimRight(strings.ToLower(u.EscapedPath()), "/")
 	if path == "" {
 		path = "/"
+	}
+	if r.Name == "百度" {
+		if term := baiduPathTerm(u.EscapedPath()); term != "" {
+			return term
+		}
+	}
+	if u.RawQuery == "" {
+		return ""
 	}
 	for _, route := range r.Paths {
 		if path == route || (strings.HasPrefix(route, "*") && strings.HasSuffix(path, route[1:])) {
@@ -69,6 +96,23 @@ func (r *Rule) Keyword(u *url.URL) string {
 		}
 	}
 	return ""
+}
+
+func baiduPathTerm(path string) string {
+	const marker = "/w=0_10_"
+	index := strings.LastIndex(strings.ToLower(path), marker)
+	if index < 0 {
+		return ""
+	}
+	raw := path[index+len(marker):]
+	if cut := strings.IndexAny(raw, "/?#"); cut >= 0 {
+		raw = raw[:cut]
+	}
+	decoded, err := url.PathUnescape(raw)
+	if err != nil {
+		return ""
+	}
+	return cleanTerm(decoded)
 }
 
 // 只在原词不是有效 UTF-8 且来源明确声明了一种编码时使用旧字符集。
@@ -113,4 +157,9 @@ func cleanTerm(raw string) string {
 		return ""
 	}
 	return term
+}
+
+// CleanTerm 供采集端复用地过滤落地页中的搜索词。
+func CleanTerm(raw string) string {
+	return cleanTerm(raw)
 }

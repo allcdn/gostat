@@ -9,6 +9,9 @@ import (
 
 // 每次生成包含地址的报表时都读取保存策略。清理是异步的，调用方可以选择历史报表日期和时区。
 func (s *Store) ipAddressCutoff(ctx context.Context, siteID int64) (time.Time, error) {
+	if s == nil || s.db == nil {
+		return time.Time{}, ErrNilDatabase
+	}
 	var zone string
 	var ipDays, detailDays int
 	err := s.reader().QueryRowContext(ctx, `SELECT s.timezone,ip.setting_value,detail.setting_value
@@ -25,7 +28,7 @@ func (s *Store) ipAddressCutoff(ctx context.Context, siteID int64) (time.Time, e
 	if err != nil {
 		return time.Time{}, err
 	}
-	return dateAt(time.Now(), loc).AddDate(0, 0, -min(ipDays, detailDays)).UTC(), nil
+	return dateAt(time.Now(), loc).AddDate(0, 0, -min(ipDays, detailDays)), nil
 }
 
 // 离开事件可能使会话保持活跃。地址查询要求同一实时窗口内仍保留匹配的页面浏览记录，且与流量总数使用相同窗口。

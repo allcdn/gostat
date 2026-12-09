@@ -19,6 +19,15 @@ type cardSessionTotals struct {
 func (b OverviewBlock) MarshalJSON() ([]byte, error) {
 	type fields OverviewBlock
 	card := func(s Summary, coverage *Coverage) any {
+		if coverage != nil && (coverage.Reason == "hourly_aggregate" || coverage.Reason == "redis_hot_fallback") {
+			return struct {
+				Summary
+				NewVisitors *int64   `json:"new_visitors"`
+				OldVisitors *int64   `json:"old_visitors"`
+				BounceRate  *float64 `json:"bounce_rate"`
+				AvgDuration *float64 `json:"avg_duration"`
+			}{Summary: s}
+		}
 		if coverage == nil || coverage.Reason != incompleteCardSessions {
 			return s
 		}

@@ -42,23 +42,12 @@ func (s *Store) RuntimeLimits(ctx context.Context, defaults domain.RuntimeLimits
 }
 
 func (s *Store) SaveRuntimeLimits(ctx context.Context, limits domain.RuntimeLimits) error {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	for key, value := range map[string]int{
-		"runtime_collect_rate_per_minute":      limits.CollectRatePerMinute,
-		"runtime_collect_peer_rate_per_minute": limits.CollectPeerRatePerMinute,
-		"runtime_login_rate_per_minute":        limits.LoginRatePerMinute,
-		"runtime_query_rate_per_minute":        limits.QueryRatePerMinute,
-		"runtime_export_rate_per_minute":       limits.ExportRatePerMinute,
-	} {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO app_settings(setting_key,setting_value,updated_at)
-			VALUES(?,?,UTC_TIMESTAMP(3)) ON DUPLICATE KEY UPDATE setting_value=VALUES(setting_value),updated_at=UTC_TIMESTAMP(3)`,
-			key, strconv.Itoa(value)); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
+	_, err := s.db.ExecContext(ctx, `INSERT INTO app_settings(setting_key,setting_value,updated_at) VALUES
+		('runtime_collect_rate_per_minute',?,UTC_TIMESTAMP(3)),('runtime_collect_peer_rate_per_minute',?,UTC_TIMESTAMP(3)),
+		('runtime_login_rate_per_minute',?,UTC_TIMESTAMP(3)),('runtime_query_rate_per_minute',?,UTC_TIMESTAMP(3)),
+		('runtime_export_rate_per_minute',?,UTC_TIMESTAMP(3))
+		ON DUPLICATE KEY UPDATE setting_value=VALUES(setting_value),updated_at=VALUES(updated_at)`,
+		limits.CollectRatePerMinute, limits.CollectPeerRatePerMinute, limits.LoginRatePerMinute,
+		limits.QueryRatePerMinute, limits.ExportRatePerMinute)
+	return err
 }

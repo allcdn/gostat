@@ -67,9 +67,9 @@ const REPORT_PRESENTATION = {
   "recent-search": { panel: "最近搜索", dimension: "搜索时间", description: "按最近一次搜索访问时间倒序展示可识别的搜索词。", empty: "当前周期没有最近搜索记录" },
   "source-rise": { panel: "来源升降榜", dimension: "来路域名", description: "比较当前周期与基准周期的来路域名访问变化。", empty: "当前周期没有可比较的来源升降数据" },
   pages: { panel: "页面访问明细", dimension: "页面", description: "页面标题用于识别内容，完整 URL 用于定位页面。", empty: "当前周期没有被访问的页面" },
-  hotspot: { panel: "页面访问热度", dimension: "页面", description: "按页面浏览量显示访问热度；热点图表示页面热度，不采集点击坐标。", empty: "当前周期没有页面热度数据" },
+  hotspot: { panel: "页面访问热度", dimension: "页面", empty: "当前周期没有页面热度数据" },
   landing: { panel: "入口页面明细", dimension: "入口页面 URL", description: "按每次访问的入口页面汇总访问次数、访客与浏览量。", empty: "当前周期没有入口页面数据" },
-  domains: { panel: "受访域名明细", dimension: "受访域名", description: "按采集到的受访域名查看访问次数、访客、独立 IP 和浏览量。", empty: "当前周期没有受访域名数据" },
+  domains: { panel: "域名排行", dimension: "按可注册主域名汇总", empty: "当前周期没有受访域名数据" },
   browser: { panel: "浏览器分布", dimension: "浏览器", description: "按浏览器类型查看访问次数、访客、独立 IP 和浏览量。", empty: "当前周期没有浏览器数据" },
   device: { panel: "客户端类型分布", dimension: "客户端类型", description: "按计算机、手机、平板及其他客户端类型查看访问表现。", empty: "当前周期没有客户端数据" },
   os: { panel: "操作系统分布", dimension: "操作系统", description: "按客户端操作系统查看访问次数、访客和独立 IP。", empty: "当前周期没有操作系统数据" },
@@ -86,6 +86,7 @@ const REPORT_PRESENTATION = {
 
 const state = {
   initialized: false,
+  sessionGeneration: 0,
   sites: [],
   site: null,
   siteSearch: "",
@@ -98,6 +99,9 @@ const state = {
   granularity: "",
   metric: "ip",
   visitor: "all",
+  domainRoot: "",
+  domainFocusRoot: "",
+  collapsedDomainNodes: new Set(),
   realtimeWindow: 5,
   realtimeFilters: {},
   realtimeDetailKey: null,
@@ -105,9 +109,11 @@ const state = {
   visitsCursorHistory: [""],
   payload: null,
   payloadKey: "",
+  domainScope: "",
   reportPending: false,
   reportRequest: null,
   page: 1,
+  rootPage: 1,
   expanded: new Set(["traffic"]),
   realtimeTimer: null,
   trackingSite: null,
@@ -119,9 +125,7 @@ const state = {
   ipdbUpdate: null,
   ipdbTimer: null,
   runtimeTimer: null,
-  clearDataJob: null,
-  clearDataTimer: null,
-  clearDataSiteID: null,
+  clearDataView: null,
   settingsSuspended: false,
   settingsSection: null,
 };
@@ -158,6 +162,7 @@ window.addEventListener("pagehide", () => {
 window.addEventListener("pageshow", (event) => {
   state.settingsSuspended = false;
   if (!event.persisted || !state.initialized) return;
+  if (state.clearDataView && !state.clearDataView.submitting) readClearDataJob(state.clearDataView);
   if (state.route === "sites") return route({ hydrate: false });
   if (ROUTES[state.route].type === "report") return loadReport();
   if (state.settingsSection) return activateSettingsSection(state.settingsSection, true);
@@ -169,6 +174,7 @@ document.addEventListener("visibilitychange", () => {
 });
 
 const REPORT_PAGE_SIZE = 20;
+const CURSOR_HISTORY_LIMIT = 64;
 // 这些报表的图和明细都来自 rows；未列出的报表沿用各自的完整响应。
 const TABLE_REPORTS = new Set([
   "source", "engine", "external", "internal", "keyword", "source_rise", "page", "domain", "landing",
@@ -287,7 +293,10 @@ function bindChrome() {
     setSidebar(false, true);
   });
   for (const button of document.querySelectorAll("[data-close-dialog]")) {
-    button.addEventListener("click", () => closeDialog(button.dataset.closeDialog));
+    button.addEventListener("click", () => {
+      const dialog = document.getElementById(button.dataset.closeDialog);
+      if (dialog.getAttribute("aria-busy") !== "true") dialog.close();
+    });
   }
   for (const dialog of document.querySelectorAll("dialog")) {
     dialog.addEventListener("cancel", (event) => {
@@ -302,8 +311,11 @@ function bindChrome() {
   document.getElementById("add-site-form").addEventListener("submit", addSite);
   document.getElementById("site-config-form").addEventListener("submit", saveSite);
   document.getElementById("reset-site-key").addEventListener("click", () => openSiteAction("reset", state.configSiteID));
-  document.getElementById("open-clear-site-data").addEventListener("click", openClearSiteData);
+  document.getElementById("open-clear-site-data").addEventListener("click", () => openClearSiteData(state.configSiteID, true));
   document.getElementById("clear-site-data-form").addEventListener("submit", submitClearSiteData);
+  document.getElementById("refresh-clear-data").addEventListener("click", () => readClearDataJob(state.clearDataView));
+  const clearDialog = document.getElementById("clear-site-data-dialog");
+  clearDialog.addEventListener("close", () => { if (!clearDialog.open) closeClearDataView(); });
   document.getElementById("delete-site").addEventListener("click", () => openSiteAction("delete", state.configSiteID));
   document.getElementById("site-action-form").addEventListener("submit", submitSiteAction);
   document.getElementById("account-name").title = "打开账号设置";
@@ -311,7 +323,10 @@ function bindChrome() {
   document.getElementById("content").addEventListener("submit", handleWorkspaceSubmit);
   document.getElementById("content").addEventListener("change", (event) => {
     if (event.target.id === "settings-section-select") selectSettingsSection(event.target.value);
-    else handleTrendControlChange(event);
+    else if (event.target.id === "visitor-day-select") {
+      const day = state.payload?.visitor_days?.find((item) => item.start === event.target.value);
+      if (day) document.getElementById("visitor-day-counts").innerHTML = visitorDayTable(day);
+    } else handleTrendControlChange(event);
   });
   document.getElementById("content").addEventListener("pointermove", handleChartPointer);
   document.getElementById("content").addEventListener("pointerdown", handleChartPointer);
@@ -356,7 +371,6 @@ async function route(options = {}) {
   exportRequest?.abort();
   setSidebar(false);
   closeSiteMenu();
-  if (options.hydrate !== false) hydrateFromURL();
   const path = window.location.pathname.replace(/\/+$/, "") || "/";
   let key = LEGACY_ROUTES[path] || "sites";
   if (path.startsWith("/analysis/")) {
@@ -365,6 +379,7 @@ async function route(options = {}) {
     const subpath = path.slice("/settings/".length).split("/").filter(Boolean).pop() || "account";
     key = subpath === "general" ? "settings" : subpath;
   }
+  if (options.hydrate !== false) hydrateFromURL(key);
   if (["retention", "filterip", "filterkw"].includes(key)) {
     history.replaceState(null, "", `/settings/general${window.location.search}${window.location.hash}`);
     key = "settings";
@@ -423,12 +438,15 @@ async function route(options = {}) {
   await loadReport();
 }
 
-function hydrateFromURL() {
+function hydrateFromURL(key = state.route) {
   const params = new URLSearchParams(window.location.search);
   const savedSite = params.get("site");
   if (savedSite) {
     const site = state.sites.find((item) => String(item.id) === savedSite);
-    if (site) state.site = site;
+    if (site && site !== state.site) {
+      closeClearDataView();
+      state.site = site;
+    }
   }
   const start = params.get("start") || "";
   const end = params.get("end") || "";
@@ -443,10 +461,13 @@ function hydrateFromURL() {
   state.compare = ["previous", "last_week"].includes(compare) ? compare : "";
   const granularity = params.get("granularity");
   state.granularity = ["hour", "day"].includes(granularity) ? granularity : "";
-  const page = Number(params.get("page"));
-  state.page = Number.isInteger(page) && page > 0 && page <= MAX_REPORT_PAGE ? page : 1;
+  const cursor = usesReportCursor(key) ? params.get("cursor") || "" : "";
+  state.page = parsePageNumber(params.get("page"), cursor ? Number.MAX_SAFE_INTEGER : MAX_REPORT_PAGE) || 1;
+  state.rootPage = parsePageNumber(params.get("root_page")) || 1;
   const metric = params.get("metric") || "ip";
   state.metric = ["ip", "uv", "pv", "visits"].includes(metric) ? metric : "ip";
+  state.domainRoot = (params.get("root_domain") || "").trim();
+  state.collapsedDomainNodes.clear();
   const realtimeWindow = Number(params.get("realtime_window"));
   state.realtimeWindow = [1, 5, 10, 30].includes(realtimeWindow) ? realtimeWindow : 5;
   state.realtimeFilters = {};
@@ -454,8 +475,10 @@ function hydrateFromURL() {
     const value = params.get(key);
     if (value) state.realtimeFilters[key] = value;
   }
-  state.visitsCursor = params.get("cursor") || "";
-  state.visitsCursorHistory = history.state?.visitsCursors || [state.visitsCursor];
+  state.visitsCursor = cursor;
+  const historyCursors = history.state?.visitsCursors;
+  state.visitsCursorHistory = Array.isArray(historyCursors) && historyCursors.at(-1) === state.visitsCursor
+    ? historyCursors.slice(-CURSOR_HISTORY_LIMIT) : [state.visitsCursor];
 }
 
 function routeURL(key, extra = {}) {
@@ -470,8 +493,10 @@ function routeURL(key, extra = {}) {
     const granularity = selectedTrendGranularity();
     if (granularity) params.set("granularity", granularity);
   }
+  if (key === "domains" && state.domainRoot) params.set("root_domain", state.domainRoot);
+  if (key === "domains" && state.rootPage > 1) params.set("root_page", String(state.rootPage));
   params.set("metric", routeMetric(key, state.metric));
-  if (key === state.route && key !== "visits" && state.page > 1 && isPaginatedReport(ROUTES[key].report)) params.set("page", String(state.page));
+  if (key === state.route && state.page > 1 && isPaginatedReport(ROUTES[key].report)) params.set("page", String(state.page));
   if (key === state.route && usesReportCursor(key) && state.visitsCursor) params.set("cursor", state.visitsCursor);
   if (key === "realtime") {
     params.set("realtime_window", String(state.realtimeWindow));
@@ -517,8 +542,7 @@ function setPreset(preset, refresh = true) {
   if (preset === "yesterday") state.range = { start, end: start };
   else state.range = { start, end };
   state.preset = preset;
-  state.page = 1;
-  if (usesReportCursor(state.route)) resetVisitsPagination();
+  resetReportPagination();
   if (refresh) route({ hydrate: false });
 }
 
@@ -550,23 +574,38 @@ function selectSite(id) {
   const site = state.sites.find((item) => Number(item.id) === id);
   if (!site) return;
   if (Number(state.site?.id) !== id) {
+    closeClearDataView();
     state.site = site;
     state.realtimeFilters = {};
-    state.page = 1;
-    resetVisitsPagination();
-    state.realtimeDetailKey = null;
+    resetReportPagination();
     if (state.preset !== "custom") setPreset(state.preset, false);
     rememberSiteSelection();
   }
 }
 
 function resetVisitsPagination() {
+  state.page = 1;
   state.visitsCursor = "";
   state.visitsCursorHistory = [""];
 }
 
+function resetReportPagination() {
+  state.rootPage = 1;
+  state.domainRoot = "";
+  state.domainFocusRoot = "";
+  state.collapsedDomainNodes.clear();
+  state.realtimeDetailKey = null;
+  resetVisitsPagination();
+}
+
 function usesReportCursor(key) {
   return key === "visits" || key === "recent-search";
+}
+
+function parsePageNumber(value, max = MAX_REPORT_PAGE) {
+  if (!/^[0-9]+$/.test(String(value))) return null;
+  const page = Number(value);
+  return Number.isSafeInteger(page) && page >= 1 && page <= max ? page : null;
 }
 
 function rememberSiteSelection() {
@@ -673,6 +712,8 @@ function navIcon(id) {
     visitor: '<circle cx="12" cy="8" r="3"/><path d="M5 21c.6-4.2 2.9-6.3 7-6.3s6.4 2.1 7 6.3"/>',
     spider: '<circle cx="12" cy="12" r="3"/><path d="M9 10 5 7M15 10l4-3M9 14l-4 3M15 14l4 3M9 12H3M21 12h-6"/>',
     export: '<path d="M12 3v12M7 10l5 5 5-5"/><path d="M4 20h16"/>',
+    previous: '<path d="m14 6-6 6 6 6"/>', next: '<path d="m10 6 6 6-6 6"/>',
+    first: '<path d="M6 6v12m11-12-6 6 6 6"/>',
   };
   return `<svg viewBox="0 0 24 24" fill="none" aria-hidden="true"><g stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${paths[id] || paths.overview}</g></svg>`;
 }
@@ -683,25 +724,35 @@ function stopReportRequest() {
   state.reportPending = false;
 }
 
-function loadReport() {
+function loadReport({ previousPageState } = {}) {
   const report = ROUTES[state.route].report;
   if (!state.initialized || !state.site || !report) return;
   const endpoint = report === "overview" ? "/api/admin/v2/overview" : `/api/admin/v2/report/${report}`;
-  const url = `${endpoint}?${reportQuery()}`;
+  const query = reportQuery();
+  const url = `${endpoint}?${query}`;
   const key = `${state.route}:${url}`;
-  syncReportURL();
+  if (!previousPageState) syncReportURL();
   if (state.reportRequest?.key === key) return state.reportRequest.done;
   stopReportRequest();
-  const request = {key, controller: new AbortController()};
+  let domainScope = "";
+  if (report === "domain") {
+    // 只有同一统计范围内的树形展开和翻页能复用页头及筛选栏。
+    const scope = new URLSearchParams(query);
+    for (const field of ["root_domain", "root_page", "page"]) scope.delete(field);
+    domainScope = state.preset + ":" + scope.toString();
+  }
+  const request = {key, domainScope, previousPageState, controller: new AbortController()};
   state.reportRequest = request;
-  request.done = readReport(request, report, url);
+  request.done = readReport(request, report, endpoint, url);
   return request.done;
 }
 
-async function readReport(request, report, url) {
+async function readReport(request, report, endpoint, url) {
   const { key, controller } = request;
   const content = document.getElementById("content");
-  const refreshing = state.payloadKey === key && Boolean(content.querySelector(".report-page"));
+  const sameResult = state.payloadKey === key && state.domainScope === request.domainScope;
+  const sameDomainScope = request.domainScope && state.domainScope === request.domainScope;
+  const refreshing = state.payloadKey && (sameResult || sameDomainScope || request.previousPageState) && Boolean(content.querySelector(".report-page"));
   const active = document.activeElement;
   const selector = content.contains(active) ? reportControlSelector(active) : "";
   state.reportPending = true;
@@ -717,7 +768,30 @@ async function readReport(request, report, url) {
     if (state.reportRequest !== request) return;
     state.payload = payload || {};
     state.payloadKey = key;
+    state.domainScope = request.domainScope;
+    if (report === "domain") {
+      state.domainRoot = payload?.domain_root || "";
+      state.rootPage = payload?.domain_root_page || state.rootPage;
+      if (!state.domainRoot) state.page = 1;
+      if (!sameResult) state.collapsedDomainNodes.clear();
+    } else if (usesReportCursor(state.route) && state.page > 1 && !state.visitsCursor && payload?.current_cursor) {
+      state.visitsCursor = payload.current_cursor;
+      state.visitsCursorHistory = [...state.visitsCursorHistory.slice(0, -1), state.visitsCursor];
+    }
+    if (request.previousPageState || report === "domain" || usesReportCursor(state.route)) {
+      state.payloadKey = `${state.route}:${endpoint}?${reportQuery()}`;
+      syncReportURL(Boolean(request.previousPageState));
+    }
+    const jumpDraft = report === "realtime" && sameResult ? content.querySelector('.pagination-jump input[name="page"]') : null;
+    const jumpFocused = jumpDraft && document.activeElement === jumpDraft;
     renderReport(state.payload, refreshing);
+    if (jumpDraft && (jumpDraft.value || jumpFocused)) {
+      const input = content.querySelector('.pagination-jump input[name="page"]');
+      if (input) {
+        input.value = jumpDraft.value;
+        if (jumpFocused) input.focus({preventScroll: true});
+      }
+    }
     if (selector && [document.body, content].includes(document.activeElement)) {
       const next = content.querySelector(selector);
       if (next && !next.disabled) next.focus({ preventScroll: true });
@@ -725,10 +799,20 @@ async function readReport(request, report, url) {
     }
   } catch (error) {
     if (state.reportRequest !== request || error.auth) return;
-    if (refreshing && ![403, 409].includes(error.status)) {
+    const temporary = !error.status || error.status >= 500 || [408, 429].includes(error.status);
+    if (refreshing && request.previousPageState && (error.status === 422 || temporary)) {
+      Object.assign(state, request.previousPageState);
+      toast(`未能跳页，仍显示原页。${error.message}`, true);
+    } else if (refreshing && sameResult && temporary) {
       const status = content.querySelector(".report-refresh-status");
       status.hidden = false;
       status.textContent = `刷新失败，仍显示上次结果（${payloadTime()}）。${error.message}`;
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "text-button";
+      retry.textContent = "重试";
+      retry.addEventListener("click", loadReport);
+      status.append(retry);
       const badge = content.querySelector(".live-badge");
       if (badge) badge.textContent = "等待下次刷新";
     } else {
@@ -736,6 +820,14 @@ async function readReport(request, report, url) {
       state.payload = null;
       state.payloadKey = "";
       renderPageState("error", "报表加载失败", error.message, "重新加载", loadReport);
+      if ((state.page > 1 || state.visitsCursor) && usesReportCursor(state.route)) {
+        const first = document.createElement("button");
+        first.type = "button";
+        first.className = "outline-button";
+        first.textContent = "返回第一页";
+        first.addEventListener("click", () => { resetVisitsPagination(); loadReport(); });
+        content.querySelector(".page-state").append(first);
+      }
       const reset = document.createElement("button");
       reset.type = "button";
       reset.className = "outline-button";
@@ -743,6 +835,9 @@ async function readReport(request, report, url) {
       reset.addEventListener("click", () => {
         state.realtimeFilters = {};
         state.visitor = "all";
+        state.compare = "";
+        state.granularity = "";
+        state.realtimeWindow = 5;
         setPreset("today");
       });
       content.querySelector(".page-state").append(reset);
@@ -751,6 +846,7 @@ async function readReport(request, report, url) {
     if (state.reportRequest === request) {
       state.reportRequest = null;
       state.reportPending = false;
+      if (report === "domain") state.domainFocusRoot = "";
       content.removeAttribute("aria-busy");
       if (report === "realtime" && state.payload) startReportRefresh("realtime");
       if (report === "spider") {
@@ -762,14 +858,23 @@ async function readReport(request, report, url) {
 }
 
 function reportControlSelector(control) {
-  const attribute = ["data-action", "data-chart-metric", "data-summary-metric", "data-preset", "data-granularity-control", "data-compare-control", "data-visitor", "data-realtime-window"].find((name) => control.hasAttribute(name));
+  const pager = control.closest?.("nav.pagination");
+  if (pager) {
+    const scope = pager.dataset.pager;
+    return `[data-page-jump="${scope}"] input[name="page"]`;
+  }
+  const attribute = ["data-action", "data-chart-metric", "data-summary-metric", "data-preset", "data-granularity-control", "data-compare-control", "data-domain-sort", "data-visitor", "data-realtime-window"].find((name) => control.hasAttribute(name));
   return attribute ? `[${attribute}="${CSS.escape(control.getAttribute(attribute))}"]` : "";
 }
 
-function syncReportURL() {
+function syncReportURL(push = false) {
   const next = routeURL(state.route);
   const current = `${window.location.pathname}${window.location.search}`;
-  if (next !== current) history.replaceState(null, "", next);
+  if (next !== current) {
+    const historyState = usesReportCursor(state.route) ? {visitsCursors: [...state.visitsCursorHistory]} : null;
+    if (push) history.pushState(historyState, "", next);
+    else history.replaceState(historyState, "", next);
+  }
 }
 
 function reportQuery() {
@@ -786,6 +891,8 @@ function reportQuery() {
   });
   if (report === "overview") params.set("view", "dashboard");
   if (TABLE_REPORTS.has(report)) params.set("view", "table");
+  if (report === "domain" && state.domainRoot) params.set("root_domain", state.domainRoot);
+  if (report === "domain" && state.rootPage > 1) params.set("root_page", String(state.rootPage));
   if (report !== "realtime") {
     params.set("start", state.range.start);
     params.set("end", state.range.end);
@@ -793,7 +900,7 @@ function reportQuery() {
     params.set("granularity", report === "trend" ? trendGranularity() : "");
   }
   if (usesReportCursor(state.route) && state.visitsCursor) params.set("cursor", state.visitsCursor);
-  if (isPaginatedReport(report) && (!usesReportCursor(state.route) || (report === "recent_search" && state.page > 1))) {
+  if (isPaginatedReport(report) && (!usesReportCursor(state.route) || (!state.visitsCursor && state.page > 1))) {
     params.set("page", String(state.page));
   }
   if (report === "realtime") {
@@ -811,7 +918,7 @@ function reportQuery() {
 }
 
 function isPaginatedReport(report) {
-  return Boolean(report) && !["overview", "realtime", "trend", "source", "spider", "visitor", "loyalty", "activity"].includes(report);
+  return Boolean(report) && !["overview", "trend", "source", "spider", "visitor", "loyalty", "activity"].includes(report);
 }
 
 function supportsVisitorDates(report) {
@@ -871,11 +978,13 @@ function siteSearchText(site) {
 }
 
 function siteRow(site) {
+  const siteID = escapeAttr(site.id);
+  const management = site.can_manage === false ? "" : `<button data-action="open-config" data-site-id="${siteID}">网站设置</button><button data-action="delete-site" data-site-id="${siteID}">删除</button>`;
   return `<tr data-site-row="${escapeAttr(site.id)}" data-site-search="${escapeAttr(siteSearchText(site))}">
     <td><button class="site-name-button" data-action="open-report" data-site-id="${escapeAttr(site.id)}" title="${escapeAttr(`${site.name} · ${site.domain}`)}"><b>${escapeHtml(site.name)}</b><span>${escapeHtml(site.domain)}</span></button></td>
     <td class="site-metric" data-metric="pv" data-label="今日 PV">—</td><td class="site-metric" data-metric="ip" data-label="今日 IP">—</td><td class="site-metric" data-metric="uv" data-label="今日 UV">—</td>
     <td class="site-metric muted" data-metric="yesterday_pv" data-label="昨日 PV">—</td><td class="site-metric muted" data-metric="yesterday_ip" data-label="昨日 IP">—</td><td class="site-metric muted" data-metric="yesterday_uv" data-label="昨日 UV">—</td>
-    <td><div class="row-actions"><button data-action="open-report" data-site-id="${escapeAttr(site.id)}">查看报表</button><button data-action="open-code" data-site-id="${escapeAttr(site.id)}">获取代码</button><button data-action="open-config" data-site-id="${escapeAttr(site.id)}">网站设置</button><button data-action="delete-site" data-site-id="${escapeAttr(site.id)}">删除</button></div></td>
+    <td><div class="row-actions"><button data-action="open-report" data-site-id="${siteID}">查看报表</button><button data-action="open-code" data-site-id="${siteID}">获取代码</button><button data-action="clear-progress" data-site-id="${siteID}">清空进度</button>${management}</div></td>
   </tr>`;
 }
 
@@ -899,6 +1008,24 @@ function renderReport(payload, refreshing = false) {
   const route = ROUTES[state.route];
   const form = refreshing && document.getElementById("realtime-filter-form");
   const active = document.activeElement;
+  const focusedRoot = refreshing && (state.domainFocusRoot || active?.dataset.domainRootToggle);
+  const focusedChild = refreshing && active?.dataset.domainToggle;
+  if (refreshing && route.report === "domain") {
+    const current = document.querySelector(".report-list-panel");
+    if (current) {
+      const wrapper = document.createElement("div");
+      wrapper.innerHTML = reportListPanel(payload, route);
+      current.replaceWith(wrapper.firstElementChild);
+      const updated = document.querySelector("[data-report-updated]");
+      if (updated) updated.textContent = payloadTime();
+      const status = document.querySelector(".report-refresh-status");
+      if (status) status.hidden = true;
+      if (focusedRoot) document.querySelector(`[data-domain-root-toggle="${CSS.escape(focusedRoot)}"]`)?.focus({preventScroll: true});
+      else if (focusedChild) document.querySelector(`[data-domain-toggle="${CSS.escape(focusedChild)}"]`)?.focus({preventScroll: true});
+      state.domainFocusRoot = "";
+      return;
+    }
+  }
   const preserveForm = form && (form.contains(active) || [...form.elements].some((field) => field.name && field.value !== (state.realtimeFilters[field.name] || "")));
   const previousTable = refreshing ? document.querySelector(".realtime-table-scroll") : null;
   const scrollLeft = previousTable?.scrollLeft ?? 0;
@@ -925,9 +1052,13 @@ function renderOverview(payload) {
   const card = (key) => missing[`overview.${key}`] ? {} : overview[key] || {};
   const today = card("today");
   const yesterday = card("yesterday");
-  const forecast = overview.yesterday_at_now_end ? { ...card("forecast"), bounce_rate: null, avg_duration: null } : {};
+  const forecast = { ...card("forecast"), bounce_rate: null, avg_duration: null };
   const yesterdayAtNow = overview.yesterday_at_now_end ? card("yesterday_at_now") : {};
   const comparisonTime = formatDateTime(overview.yesterday_at_now_end);
+  const trafficNotes = [];
+  if (comparisonTime && !missing["overview.yesterday_at_now"]) trafficNotes.push(`昨日此时统计至 ${escapeHtml(comparisonTime)}。`);
+  else if (!missing["overview.yesterday_at_now"]) trafficNotes.push("暂无昨日同期数据。");
+  if (forecast.pv != null) trafficNotes.push("预计今日按今天已过时段的流量推算。");
   const rank = (key, title, dimension, metric, chart) => rankingCard(title, overview.rankings?.[key] || overview[key] || [], dimension, metric, chart, missing[`overview.${key}`]);
   return `<div class="report-page">
     ${reportHeader("网站概况", "查看今日流量、趋势变化与主要来源")}
@@ -937,12 +1068,12 @@ function renderOverview(payload) {
     ${periodCountNote(summary.coverage || payload.coverage)}
     <section class="panel traffic-panel today-traffic-panel">
       <div class="panel-title"><div><h2>今日与昨日概况</h2><span>${escapeHtml(visitorLabel())} · 按网站时区统计 · 截至当前时刻</span></div><div class="traffic-panel-meta"><span>更新时间 ${payloadTime()}</span><button class="text-button" type="button" data-action="refresh-overview">刷新概况</button></div></div>
-      ${todayTrafficTable({today, yesterday, forecast, yesterdayAtNow})}
-      ${unavailableNote(["today", "yesterday", "forecast", "yesterday_at_now"].map(key => missing[`overview.${key}`]).find(Boolean))}
-      <p class="traffic-note">${comparisonTime ? `昨日同期截至 ${escapeHtml(comparisonTime)}。预计今日按今日已过时段推算。` : "暂无昨日同期数据。"}</p>
+      ${todayTrafficTable({today, yesterday, forecast, yesterdayAtNow}, missing)}
+      ${trafficNotes.length ? `<p class="traffic-note">${trafficNotes.join("")}</p>` : ""}
     </section>
     <div class="report-grid overview-grid">
       ${overviewTrendCard(payload)}
+      ${overviewVisitorDistribution(overview, missing, summary)}
       ${rank("top_keywords", "搜索词 Top 10", "search_keyword", "visits")}
       ${rank("top_sources", "来路域名 Top 10", "source_domain", "visits")}
       ${rank("top_pages", "热门页面 Top 10", "page")}
@@ -954,14 +1085,36 @@ function renderOverview(payload) {
   </div>`;
 }
 
+function overviewVisitorDistribution(overview, missing, summary) {
+  const counts = [overview.new_visitors, overview.old_visitors];
+  const reason = missing["overview.new_visitors"] || missing["overview.old_visitors"] || missing.summary;
+  const total = counts[0] + counts[1];
+  let body;
+  if (reason || !counts.every(Number.isFinite) || (!total && summary.uv > 0)) {
+    body = unavailableNote(reason || "detail_coverage_unavailable", "访客分类");
+  } else if (!total) {
+    body = '<div class="table-empty-state"><strong>所选周期没有已分类访客</strong></div>';
+  } else {
+    const rows = counts.map((uv, i) => ({key: i ? "old" : "new", label: i ? "老访客" : "新访客", uv, share: uv / total}));
+    body = reportVisual({rows}, ROUTES.visitor);
+  }
+  return `<section class="panel ranking-card">${panelHeading("新老访客分布", "所选周期 · 占已分类访客")}${body}</section>`;
+}
+
 function renderReportPage(payload, route) {
   if (route.report === "realtime") return renderRealtimePage(payload);
   if (route.report === "visits") return renderVisitsPage(payload);
   const missing = payload.unavailable || {};
+  if (route.report === "spider") {
+    const unknown = {};
+    if (missing["spider.crawl_pages"]) unknown.crawl_pages = null;
+    if (missing["spider.crawler_ips"]) unknown.crawler_ips = null;
+    if (Object.keys(unknown).length) {
+      // 摘要、表格和图表提示共用同一份展示值，不改写接口快照。
+      payload = {...payload, spider: {...payload.spider, ...unknown}, rows: (payload.rows || []).map(row => ({...row, ...unknown}))};
+    }
+  }
   const summary = missing.summary ? {} : payload.summary || {};
-  const rows = Array.isArray(payload.rows) ? payload.rows : [];
-  const presentation = REPORT_PRESENTATION[state.route] || {};
-  const dimension = presentation.dimension || dimensionLabel(route.report);
   const source = ["source", "engine", "external", "internal", "keyword", "recent_search", "source_rise"].includes(route.report);
   const visitorFilter = supportsVisitorDates(route.report);
   const sortable = route.report === "source_rise" || (!source && visitorFilter);
@@ -970,26 +1123,40 @@ function renderReportPage(payload, route) {
     ${reportHeader(route.label, reportDescription(route) || `${rangeLabel()} · ${visitorLabel()}`)}
     ${filterBar(visitorFilter)}
       ${route.report === "ip" ? ipReportFilter() : ""}
-      ${route.report === "spider" ? (spiderStatusInTable ? "" : spiderSummaryStrip(payload.spider || {}, missing.spider)) : summaryStrip(summary, { source, sortable: sortable || route.report === "landing" })}
-      ${route.report === "spider" ? "" : periodCountNote(summary.coverage || payload.coverage, payload.rows)}
+      ${route.report === "domain" ? "" : route.report === "spider" ? (spiderStatusInTable ? "" : spiderSummaryStrip(payload.spider || {}, missing.spider)) : summaryStrip(summary, { source, sortable: sortable || route.report === "landing" })}
+      ${route.report === "domain" || route.report === "spider" ? "" : periodCountNote(summary.coverage || payload.coverage, payload.rows)}
+      ${route.report === "spider" && (missing["spider.crawl_pages"] || missing["spider.crawler_ips"]) ? '<p class="metric-data-note" role="status">部分抓取记录缺少去重依据，对应指标显示为“—”；抓取次数不受影响。</p>' : ""}
       ${reportScopeNote(route, source)}
-    <section class="panel report-list-panel">
-      ${panelHeading(presentation.panel || route.label, presentation.description || dimension)}
-      ${missing.rows ? "" : reportVisual(payload, route)}
-        ${(payload.warnings || []).map((warning) => `<p class="metric-data-note" role="status">${escapeHtml(warning)}</p>`).join("")}
-        ${missing.rows ? unavailableNote(missing.rows) : route.report === "visitor" ? visitorTable(payload) : reportTable(rows, route.report)}
-      ${missing.rows ? "" : route.report === "recent_search" && state.page === 1
-        ? visitsPagination(rows, payload.next_cursor, route.label) : reportPagination(rows.length, route, payload.total)}
-    </section>
+    ${reportListPanel(payload, route)}
   </div>`;
+}
+
+function reportListPanel(payload, route) {
+  const missing = payload.unavailable || {};
+  const rows = Array.isArray(payload.rows) ? payload.rows : [];
+  const presentation = REPORT_PRESENTATION[state.route] || {};
+  const dimension = presentation.dimension || dimensionLabel(route.report);
+  const table = route.report === "visitor"
+    ? (missing.rows ? visitorCoverageDetail(payload) : visitorTable(payload))
+    : (missing.rows ? unavailableNote(missing.rows) : reportTable(rows, route.report, payload));
+  return `<section class="panel report-list-panel">
+    ${route.report === "domain" ? `<div class="panel-title"><h2>${escapeHtml(presentation.panel)}</h2><label class="trend-control"><span>排序指标</span><select data-domain-sort="true" aria-label="域名排序指标">${["pv", "uv", "ip", "visits"].map(metric => `<option value="${metric}"${metric === state.metric ? " selected" : ""}>${metricLabel(metric)}</option>`).join("")}</select></label></div>` : panelHeading(presentation.panel || route.label, presentation.description || dimension)}
+    ${missing.rows ? "" : reportVisual(payload, route)}
+      ${(payload.warnings || []).map((warning) => `<p class="metric-data-note" role="status">${escapeHtml(warning)}</p>`).join("")}
+      ${table}
+    ${route.report === "recent_search" ? visitsPagination(rows, payload.next_cursor, route.label, missing.total ? null : payload.total)
+      : missing.rows ? "" : route.report === "domain" ? domainRootPagination(payload) : reportPagination(rows.length, route, missing.total ? null : payload.total)}
+  </section>`;
 }
 
 function reportScopeNote(route, source = false) {
   if (source) return '<p class="report-scope-note">来源指标按访问次数展示；每项来源的 UV 和独立 IP 单独去重，不能横向相加得到全站数据。</p>';
   if (route.report === "spider") return '<p class="report-scope-note">蜘蛛与爬虫只在本页展示，不纳入真实流量、访客和会话统计；独立爬虫 IP 仅统计仍在 IP 地址保存周期内的记录。</p>';
   if (["page", "landing", "domain"].includes(route.report)) return '<p class="report-scope-note">浏览量（PV）按页面访问事件统计；访客数（UV）和独立 IP 在每项页面或域名内单独去重。</p>';
-  if (["visitor", "loyalty", "activity"].includes(route.report)) return '<p class="report-scope-note">访客分桶先按匿名访客身份归并，再按访问次数或活跃天数分组；占比以已分类访客为分母。</p>';
-  if (["browser", "device", "os", "language", "resolution", "region", "isp", "ip"].includes(route.report)) return '<p class="report-scope-note">各维度中的 UV 和独立 IP 在该维度内单独去重，不能横向相加得到全站 UV 或 IP。</p>';
+  if (["loyalty", "activity"].includes(route.report)) return '<p class="report-scope-note">分布按访客归并。热聚合模式仅使用仍可读取的近期会话；占比以本表已分类访客为分母，不代表长期访客占比。</p>';
+  if (route.report === "visitor") return '<p class="report-scope-note">首次到访在所选周期内的是新访客；此前已到访、在本期再次访问的是老访客。同一访客在周期内只归入一类，占比以已分类访客为分母。</p>';
+  if (route.report === "ip") return '<p class="report-scope-note">上方为所选周期的流量汇总。下方仅列出保存期内的 IP 地址；按地址查询只筛选明细，不改变上方汇总。</p>';
+  if (["browser", "device", "os", "language", "resolution", "region", "isp"].includes(route.report)) return '<p class="report-scope-note">各维度中的 UV 和独立 IP 在该维度内单独去重，不能横向相加得到全站 UV 或 IP。</p>';
   return "";
 }
 
@@ -998,23 +1165,25 @@ function renderVisitsPage(payload) {
   return `<div class="report-page visits-page">
     ${reportHeader("访问明细", `${rangeLabel()} · 按会话查看每次访问`)}
     ${filterBar(false, true)}
-    <p class="report-scope-note">一行代表一次访问会话，访问时长来自页面离开事件；未回传离开事件时显示“未回传”。</p>
+    <p class="report-scope-note">仅列出所选日期内仍保留的会话明细。未收到页面离开事件时，访问时长显示“未回传”。</p>
     <section class="panel realtime-details-panel visits-details-panel">
       <div class="panel-title realtime-details-title">
         <div><h2>会话访问明细</h2><span>按最近活动时间倒序排列</span></div>
-        <span class="realtime-total">本页 ${number(rows.length)} 条记录</span>
       </div>
       <form class="realtime-detail-filters visits-detail-filters" id="visits-filter-form">
         ${visitsDetailFilters()}
       </form>
-      ${visitsDetailTable(rows)}
-      ${visitsPagination(rows, payload.next_cursor)}
+      ${visitsDetailTable(rows, payload.next_cursor)}
+      ${visitsPagination(rows, payload.next_cursor, "访问明细", payload.unavailable?.total ? null : payload.total)}
     </section>
   </div>`;
 }
 
 function visitsDetailFilters() {
-  const value = (key) => escapeAttr(state.realtimeFilters[key] || "");
+  const value = (key) => {
+    const raw = state.realtimeFilters[key] || "";
+    return escapeAttr(raw && ["browser", "os"].includes(key) ? identificationLabel(raw) : raw);
+  };
   const input = (key, label, placeholder, maxlength) => `<label>${label}<input type="search" name="${key}" maxlength="${maxlength}" value="${value(key)}" placeholder="${placeholder}"></label>`;
   const hasFilters = Object.keys(state.realtimeFilters).some((key) => key !== "ip");
   return `<input type="hidden" name="device" value="${value("device")}">
@@ -1028,39 +1197,40 @@ function visitsDetailFilters() {
     <div class="realtime-filter-actions"><button class="solid-button realtime-query-button" type="submit">查询</button>${hasFilters ? '<button class="outline-button" type="button" data-action="clear-visits-filters">清除</button>' : ""}</div>`;
 }
 
-function visitsDetailTable(rows) {
+function visitsDetailTable(rows, nextCursor) {
   if (!rows.some((row) => String(row.key) === state.realtimeDetailKey)) state.realtimeDetailKey = null;
-  if (!rows.length) return `<div class="table-empty-state"><strong>所选日期范围内没有访问记录</strong><span>调整日期或筛选条件后重试。</span></div>`;
+  if (!rows.length && nextCursor) return emptyPageNotice(true);
+  if (!rows.length) return `<div class="table-empty-state"><strong>本页没有可显示的会话明细</strong><span>超出明细保存周期的流量可在趋势分析中查看。</span></div>`;
   return `<div class="table-scroll visits-table-scroll" tabindex="0" role="region" aria-label="访问明细">
     <table class="data-table visits-table">
       <thead><tr><th scope="col">详情</th><th scope="col">最近活动</th><th scope="col">访客类型</th><th scope="col">受访域名</th><th scope="col">地区 / 运营商</th><th scope="col">浏览器</th><th scope="col">访问页数</th><th scope="col">访问时长</th></tr></thead>
       <tbody>${rows.map((row, index) => {
         const detailID = `visit-detail-${index}`;
         const expanded = String(row.key) === state.realtimeDetailKey;
+        const origin = sessionOrigin(row);
         return `<tr data-realtime-row>
           <td><button class="realtime-detail-toggle" type="button" aria-expanded="${expanded}" aria-controls="${detailID}" data-row-key="${escapeAttr(row.key)}"><span>${expanded ? "收起" : "详情"}</span></button></td>
           <td>${realtimeCellText(formatDateTime(row.ended_at))}</td>
           <td>${visitorTypeBadge(row.visitor_type)}</td>
-          <td>${realtimeCellText(fullURL(row.host))}</td>
+          <td class="session-host">${realtimeCellText(origin)}</td>
           <td>${realtimeCellText(realtimeRegion(row))}</td>
-          <td>${realtimeCellText(row.browser)}</td>
+          <td>${realtimeCellText(identificationLabel(row.browser))}</td>
           <td>${number(row.page_views)}</td>
           <td>${realtimeCellText(realtimeDuration(row))}</td>
-        </tr>${realtimeDetailRow(row, detailID, expanded, 8)}`;
+        </tr>${realtimeDetailRow(row, detailID, expanded, 8, origin)}`;
       }).join("")}</tbody>
     </table>
   </div>`;
 }
 
-function visitsPagination(rows, nextCursor, label = "访问明细") {
-  const hasPrevious = state.visitsCursorHistory.length > 1;
-  const hasNext = Boolean(nextCursor);
-  if (!state.visitsCursor && !hasNext && rows.length === 0) return "";
-  return `<nav class="pagination visits-pagination" aria-label="${escapeAttr(label)}分页">
-    <span>当前页 ${number(rows.length)} 条记录</span>
-    <button class="outline-button" type="button" data-visits-page="previous"${state.visitsCursor ? "" : " disabled"}>${!hasPrevious && state.visitsCursor ? "返回首页" : "上一页"}</button>
-    <button class="outline-button" type="button" data-visits-page="next"${hasNext ? "" : " disabled"}>下一页</button>
-  </nav>`;
+function visitsPagination(rows, nextCursor, label = "访问明细", total) {
+  const page = state.visitsCursor && state.page === 1 ? null : state.page;
+  const hasPrevious = page !== 1;
+  if (!hasPrevious && !nextCursor) return rows.length ? paginationCount(`显示 ${number(rows.length)} 条记录`) : "";
+  const pages = reportPageCount(total);
+  return paginationBar({scope: "visits", label, page, pages, className: "visits-pagination",
+    summary: `当前页 ${number(rows.length)} 条记录${pages == null ? "" : ` · 共 ${number(total)} 条`}`,
+    hasPrevious, hasNext: Boolean(nextCursor), firstLink: state.visitsCursorHistory.length < 2 && (page == null || page - 1 > MAX_REPORT_PAGE)});
 }
 
 function renderTrendPage(payload, route) {
@@ -1070,7 +1240,7 @@ function renderTrendPage(payload, route) {
     ${filterBar()}
     <section class="trend-controls" aria-label="趋势设置">${granularityControl()}${compareControl()}</section>
     ${summaryStrip(payload.unavailable?.summary ? {} : summary)}
-    ${periodCountNote(summary.coverage || payload.coverage)}
+    ${trendCoverageNote(payload)}
     ${summary.compare_coverage && summary.compare_coverage.accuracy !== "exact" ? periodCountNote(summary.compare_coverage, null, "对比周期") : ""}
     <p class="report-scope-note">趋势中的 PV、UV、IP 和访问次数使用各自独立去重口径；切换指标不会改变原始统计范围。</p>
     ${trendChartPanel(payload)}
@@ -1079,12 +1249,11 @@ function renderTrendPage(payload, route) {
 }
 
 function reportDescription(route) {
-  if (state.route === "hotspot") return "按页面浏览量查看访问热度，不采集点击坐标";
+  if (state.route === "hotspot") return `按${metricLabel(state.metric)}查看各页面访问热度`;
   return {
     page: "查看页面标题、完整 URL、访客与浏览表现",
-    hotspot: "按页面浏览量查看访问热度，不采集点击坐标",
     landing: "查看每次访问最先到达的入口页面",
-    domain: "查看不同受访域名带来的访问与访客",
+    domain: "按指标排序查看顶级域名汇总与子域名",
     source: "查看直接访问、搜索引擎、外部链接与站内跳转",
     engine: "查看搜索引擎带来的访问与访客",
     external: "查看已识别的来路域名",
@@ -1144,12 +1313,23 @@ function hasTrendComparison(payload) {
   return Boolean(state.compare) && !payload.unavailable?.["series.compare"];
 }
 
+function trendCoverageNote(payload) {
+  const reason = payload.unavailable?.summary;
+  if (reason === "detail_coverage_unavailable" && state.visitor !== "all") {
+    return '<p class="metric-data-note" role="status">无法核实整个所选周期的新老访客去重人数。下方只展示能按日核实的日期；单日人数不能相加作为周期人数。</p>';
+  }
+  return periodCountNote(payload.summary?.coverage || payload.coverage);
+}
+
 function trendChartPanel(payload) {
   const summary = payload.summary || {};
   const missing = payload.unavailable || {};
+  const dailyAlternative = (payload.granularity || trendGranularity()) === "hour" && state.visitor === "all" &&
+    missing.series && !missing.summary && summary.pv > 0;
   return `<section class="panel trend-panel">${panelHeading("流量趋势", state.compare ? compareLabel(state.compare) : rangeLabel())}
     <div class="panel-body">
-      ${missing.series ? unavailableNote(missing.series) : renderTrend(payload.series || [], state.metric, hasTrendComparison(payload))}
+      ${dailyAlternative ? '<p class="metric-data-note" role="status">已有周期汇总，但没有完整的小时分布。 <button type="button" class="text-button" data-action="trend-view-day">查看按天趋势</button></p>' : missing.series ? unavailableNote(missing.series, "流量趋势") : renderTrend(payload.series || [], state.metric, hasTrendComparison(payload))}
+      ${(payload.warnings || []).map(warning => `<p class="metric-data-note" role="status">${escapeHtml(warning)}</p>`).join("")}
       ${missing.summary || missing["summary.compare"] ? "" : trendComparisonSummary(summary, state.metric)}
     </div>
   </section>`;
@@ -1157,13 +1337,15 @@ function trendChartPanel(payload) {
 
 function trendDetailPanel(payload) {
   return `<section class="panel trend-details-panel">
-    ${panelHeading("趋势明细", `${rangeLabel()} · 时间粒度：${granularityLabel(trendGranularity())}`)}
-    ${payload.unavailable?.rows ? unavailableNote(payload.unavailable.rows) : trendDetailTable(payload.rows || [], payload.series || [], hasTrendComparison(payload))}
+    ${panelHeading("趋势明细", `${rangeLabel()} · 时间粒度：${granularityLabel(payload.granularity || trendGranularity())}`)}
+    ${payload.unavailable?.rows ? unavailableNote(payload.unavailable.rows, "趋势明细") : trendDetailTable(payload.rows || [], payload.series || [], hasTrendComparison(payload), payload.granularity)}
   </section>`;
 }
 
 function renderRealtimePage(payload) {
   const summary = payload.summary || {};
+  const missing = payload.unavailable || {};
+  const metric = key => number(missing.summary ? null : summary[key]);
   const rows = Array.isArray(payload.rows) ? payload.rows : [];
   const realtimeWindow = [1, 5, 10, 30].includes(Number(payload.window)) ? Number(payload.window) : state.realtimeWindow;
   const coverage = payload.coverage;
@@ -1185,28 +1367,30 @@ function renderRealtimePage(payload) {
     </section>
     <div class="realtime-overview-grid">
       <section class="panel realtime-active-card">
-        <div class="panel-title"><div><h2>最近 ${realtimeWindow} 分钟</h2><span>实时概览</span></div><button class="text-icon-button" type="button" data-action="refresh-realtime" aria-label="刷新实时访客">${refreshIcon()}</button></div>
-        <div class="active-visitor-hero"><strong>${number(summary.uv)}</strong><span>活跃访客（UV）</span><small>统计窗口内访问过页面的独立访客</small></div>
-        <div class="active-metric-row"><span>浏览量（PV）<b>${number(summary.pv)}</b></span><span>访问次数<b>${number(summary.visits)}</b></span><span>独立 IP<b>${number(summary.ip)}</b></span></div>
+        <div class="panel-title"><div><h2>最近 ${realtimeWindow} 分钟</h2><span>实时概览</span></div></div>
+        <div class="active-visitor-hero"><strong>${metric("uv")}</strong><span>活跃访客（UV）</span><small>统计窗口内访问过页面的独立访客</small></div>
+        <div class="active-metric-row"><span>浏览量（PV）<b>${metric("pv")}</b></span><span>访问次数<b>${metric("visits")}</b></span><span>独立 IP<b>${metric("ip")}</b></span></div>
+        ${unavailableNote(missing.summary, "窗口汇总")}
       </section>
       <section class="panel realtime-chart-card">
-        <div class="panel-title"><div><h2>最近 ${realtimeWindow} 分钟</h2><span>实时趋势</span></div><button class="text-icon-button" type="button" data-action="refresh-realtime" aria-label="刷新实时趋势">${refreshIcon()}</button></div>
+        <div class="panel-title"><div><h2>最近 ${realtimeWindow} 分钟</h2><span>实时趋势</span></div></div>
         <div class="panel-body realtime-chart-body">
-          ${renderRealtimeChart(payload.series || [], realtimeWindow)}
-          <div class="realtime-chart-legend"><span class="pv"><i></i>浏览量（PV）</span><span class="uv"><i></i>访客数（UV）</span></div>
+          ${missing.series ? unavailableNote(missing.series, "分钟趋势") : renderRealtimeChart(payload.series || [], realtimeWindow)}
+          ${missing.series ? "" : '<div class="realtime-chart-legend"><span class="pv"><i></i>浏览量（PV）</span><span class="uv"><i></i>访客数（UV）</span></div>'}
         </div>
       </section>
     </div>
     <section class="panel realtime-details-panel">
       <div class="panel-title realtime-details-title">
         <div><h2>访问明细</h2><span>按访问会话展示，每次访问一条记录；筛选条件仅作用于当前窗口。</span></div>
-        <span class="realtime-total">${number(payload.total ?? rows.length)} 条访问记录</span>
+        <span class="realtime-total">${missing.total || payload.total == null ? "总数暂不可用" : number(payload.total) + " 条访问记录"}</span>
       </div>
       <form class="realtime-detail-filters" id="realtime-filter-form">
         ${realtimeDetailFilters(rows)}
       </form>
-      ${realtimeDetailTable(rows, realtimeWindow)}
-      ${rows.length ? realtimePagination(payload.total ?? rows.length) : ""}
+      ${(payload.warnings || []).map(warning => `<p class="metric-data-note" role="status">${escapeHtml(warning)}</p>`).join("")}
+      ${missing.rows || (missing.total && !rows.length) ? unavailableNote(missing.rows || missing.total, "访问明细") : realtimeDetailTable(rows, realtimeWindow)}
+      ${missing.rows ? "" : reportPagination(rows.length, ROUTES.realtime, missing.total ? null : payload.total)}
     </section>
   </div>`;
 }
@@ -1315,13 +1499,13 @@ function trendTooltipData(point, mode, compare = "") {
   }
   const metric = state.metric;
   const selectedValue = Number(point[2] || 0);
-  const comparisonValue = Number(point[3] || 0);
+  const comparisonValue = point[3];
   const currentDate = localDateKey(start);
   const baselineDate = shiftDate(currentDate, -comparisonOffsetDays(compare));
   const timeLabel = end - start === 60 * 60 * 1000 ? ` ${localClockLabel(start)}` : "";
   const rows = [{ label: `${currentDate}${timeLabel} · 当前周期`, value: number(selectedValue), tone: "primary" }];
   if (compare) {
-    rows.push({ label: `${baselineDate}${timeLabel} · ${compareLabel(compare)}`, value: number(comparisonValue), tone: "secondary" });
+    rows.push({ label: `${baselineDate}${timeLabel} · ${compareLabel(compare)}`, value: comparisonValue == null ? "无可比数据" : number(comparisonValue), tone: "secondary" });
   }
   return {
     title: trendTooltipBucketLabel(point[0], point[1]),
@@ -1333,9 +1517,9 @@ function trendTooltipData(point, mode, compare = "") {
 function realtimeDetailFilters(rows) {
   const values = (key) => [...new Set(rows.map((row) => key === "source" ? realtimeSourceFilter(row) : row[key]).filter(Boolean))].sort();
   const optionLabel = (key, value) => {
-    if (key === "visitor_type") return value === "new" ? "新访客" : value === "old" ? "老访客" : value;
     if (key === "device") return deviceLabel(value);
-    if (key === "host") return fullURL(value, value);
+    if (key === "browser" || key === "os") return identificationLabel(value);
+    if (key === "host") return hostURL(value);
     if (key === "entry_path") return fullURL(value);
     return value;
   };
@@ -1347,7 +1531,7 @@ function realtimeDetailFilters(rows) {
     return `<option value="${escapeAttr(value)}" selected>${escapeHtml(optionLabel(key, value))}</option>`;
   };
   return `${select("host", "域名", "全部域名", standalone("host", state.realtimeFilters.host))}
-    ${select("visitor_type", "访客类型", "全部访客", standalone("visitor_type", state.realtimeFilters.visitor_type))}
+    <label>访客类型<select name="visitor_type" data-realtime-filter="visitor_type"><option value="">全部访客</option>${["new", "old"].map(value => `<option value="${value}"${selected("visitor_type", value)}>${visitorTypeName(value)}</option>`).join("")}</select></label>
     ${input("ip", "IP 地址", "输入完整或部分 IP 地址", 45)}
     ${select("browser", "浏览器", "全部浏览器", standalone("browser", state.realtimeFilters.browser))}
     ${select("os", "操作系统", "全部系统", standalone("os", state.realtimeFilters.os))}
@@ -1360,28 +1544,30 @@ function realtimeDetailFilters(rows) {
 
 function realtimeDetailTable(rows, realtimeWindow) {
   if (!rows.some((row) => String(row.key) === state.realtimeDetailKey)) state.realtimeDetailKey = null;
+  if (!rows.length && state.page > 1) return emptyPageNotice(false);
   if (!rows.length) return `<div class="table-empty-state"><strong>当前窗口没有访问记录</strong><span>最近 ${realtimeWindow} 分钟内还没有页面访问。安装统计代码后，新的访问会出现在这里。</span></div>`;
   return `<div class="table-scroll realtime-table-scroll" tabindex="0" role="region" aria-label="实时访问明细"><table class="data-table realtime-table" id="realtime-detail-table">
     <thead><tr><th scope="col">明细</th><th scope="col">最近活动</th><th scope="col">访客类型</th><th scope="col">受访域名</th><th scope="col">地区 / 运营商</th><th scope="col">IP 地址</th><th scope="col">操作系统</th><th scope="col">浏览器</th><th scope="col">客户端</th><th scope="col">访问页数</th><th scope="col">访问时长</th><th scope="col">搜索词</th><th scope="col">来路</th><th scope="col">入口页</th></tr></thead>
     <tbody>${rows.map((row, index) => {
       const detailID = `realtime-visit-${index}`;
       const expanded = String(row.key) === state.realtimeDetailKey;
+      const origin = sessionOrigin(row);
       return `<tr data-realtime-row>
-      <td><button class="realtime-detail-toggle" type="button" aria-expanded="${expanded}" aria-controls="${detailID}" data-row-key="${escapeAttr(row.key)}"><span>${expanded ? "收起" : "查看"}</span></button></td>
+      <td><button class="realtime-detail-toggle" type="button" aria-expanded="${expanded}" aria-controls="${detailID}" data-row-key="${escapeAttr(row.key)}"><span>${expanded ? "收起" : "详情"}</span></button></td>
       <td>${escapeHtml(formatDateTime(row.ended_at))}</td>
       <td>${visitorTypeBadge(row.visitor_type)}</td>
-      <td>${realtimeCellText(fullURL(row.host))}</td>
+      <td class="session-host">${realtimeCellText(origin)}</td>
       <td>${realtimeCellText(realtimeRegion(row))}</td>
       <td class="ip-cell">${realtimeCellText(row.ip_display)}</td>
-      <td>${realtimeCellText(row.os || "未知")}</td>
-      <td>${realtimeCellText(row.browser || "未知")}</td>
+      <td>${realtimeCellText(identificationLabel(row.os))}</td>
+      <td>${realtimeCellText(identificationLabel(row.browser))}</td>
       <td>${realtimeCellText(deviceLabel(row.device))}</td>
       <td>${number(row.page_views)}</td>
       <td>${realtimeCellText(realtimeDuration(row))}</td>
       <td>${realtimeCellText(row.keyword)}</td>
       <td>${realtimeCellText(sourceLabel(row))}</td>
-      <td>${realtimeCellText(fullURL(row.entry_path))}</td>
-    </tr>${realtimeDetailRow(row, detailID, expanded, 14, true)}`;
+      <td>${realtimeCellText(fullURL(row.entry_path, origin))}</td>
+    </tr>${realtimeDetailRow(row, detailID, expanded, 14, origin, true)}`;
     }).join("")}</tbody>
   </table></div>`;
 }
@@ -1391,15 +1577,22 @@ function realtimeCellText(value) {
 }
 
 function realtimeRegion(row) {
-  return [...new Set([row.country, row.province, row.city, row.isp].filter(Boolean))].join(" · ");
+  const parts = [row.country, row.province, row.city, row.isp].map(v => String(v || "").trim()).filter(Boolean);
+  const known = parts.filter(v => !/^(unknown|未知|未识别)$/i.test(v));
+  return [...new Set(known)].join(" · ") || (parts.length ? "未识别" : "未记录");
+}
+
+function identificationLabel(value) {
+  const label = String(value || "").trim();
+  return !label ? "未记录" : label.toLowerCase() === "unknown" ? "未识别" : label;
 }
 
 function realtimeDuration(row) {
-  return Number.isFinite(row.duration) && row.duration >= 0 ? durationLabel(row.duration) : "未回传";
+  return Number.isFinite(row.duration) && row.duration >= 0 ? durationClock(row.duration) : "未回传";
 }
 
 function deviceLabel(value) {
-  return { desktop: "计算机", mobile: "手机", tablet: "平板", other: "其他" }[value] || value || "未知";
+  return { desktop: "计算机", mobile: "手机", tablet: "平板", other: "其他" }[value] || identificationLabel(value);
 }
 
 function sourceLabel(row) {
@@ -1426,7 +1619,31 @@ function fullURL(value, host = state.site?.domain) {
   return "";
 }
 
-function realtimeDetailRow(row, id, expanded, columnSpan, showIP = false) {
+function hostURL(value) {
+  const raw = String(value || "").trim();
+  if (!raw) return "";
+  try {
+    if (/^https?:\/\//i.test(raw)) return new URL(raw).origin;
+    const host = raw.replace(/^\/\//, "").split(/[/?#]/, 1)[0];
+    if (!host) return "";
+    const authority = host.includes(":") && !host.startsWith("[") && host.indexOf(":") !== host.lastIndexOf(":") ? "[" + host + "]" : host;
+    return new URL("https://" + authority).origin;
+  } catch (_) {
+    return "";
+  }
+}
+
+function sessionOrigin(row) {
+  const host = hostURL(row.host);
+  // 旧会话的主机字段可能不含协议、端口。入口 URL 与主机一致时以实际入口为准。
+  try {
+    const entry = new URL(row.entry_path);
+    if (["https:", "http:"].includes(entry.protocol) && (!host || new URL(host).hostname === entry.hostname)) return entry.origin;
+  } catch (_) {}
+  return host;
+}
+
+function realtimeDetailRow(row, id, expanded, columnSpan, origin, showIP = false) {
   const fields = [
     ["本次访问开始", formatDateTime(row.started_at)], ["本次最近活动", formatDateTime(row.ended_at)],
     ["访问页数", `${number(row.page_views)} 页`], ["访问时长", realtimeDuration(row)],
@@ -1437,8 +1654,9 @@ function realtimeDetailRow(row, id, expanded, columnSpan, showIP = false) {
   ];
   if (showIP) fields.push(["IP 地址", row.ip_display]);
   const detail = [
-    ["地区 / 运营商", realtimeRegion(row)], ["客户端", [deviceLabel(row.device), row.os, row.browser].filter(Boolean).join(" · ")],
-    ["受访域名", fullURL(row.host)], ["入口页", fullURL(row.entry_path)], ["出口页", fullURL(row.exit_path)],
+    ["地区 / 运营商", realtimeRegion(row)], ["客户端", deviceLabel(row.device)],
+    ["操作系统", identificationLabel(row.os)], ["浏览器", identificationLabel(row.browser)],
+    ["受访域名", origin], ["入口页", fullURL(row.entry_path, origin)], ["出口页", fullURL(row.exit_path, origin)],
     ["第一次来自", firstSourceLabel(row)], ["来路", sourceLabel(row)], ["搜索词", row.keyword],
     ["完整 UA", row.user_agent || "未记录", "realtime-user-agent"],
   ];
@@ -1470,20 +1688,12 @@ function toggleRealtimeDetail(row) {
 
 function setRealtimeDetailExpanded(button, expanded) {
   button.setAttribute("aria-expanded", String(expanded));
-  button.querySelector("span").textContent = expanded ? "收起" : "查看";
+  button.querySelector("span").textContent = expanded ? "收起" : "详情";
   document.getElementById(button.getAttribute("aria-controls")).hidden = !expanded;
 }
 
-function durationLabel(seconds) {
-  return durationClock(seconds);
-}
-
-function realtimePagination(total) {
-  return `<div class="pagination"><span>最多展示最近 20 条，当前窗口共 ${number(total)} 条访问记录</span></div>`;
-}
-
 function reportHeader(title, subtitle) {
-  return `<header class="report-heading"><div><h1>${escapeHtml(title)}</h1><p>${escapeHtml(subtitle)}</p></div><div class="report-meta"><span>${escapeHtml(state.site.name)}</span><span>${escapeHtml(state.site.timezone)}</span><span>查询时间 ${payloadTime()}</span></div></header>`;
+  return `<header class="report-heading"><div><h1>${escapeHtml(title)}</h1><p>${escapeHtml(subtitle)}</p></div><div class="report-meta"><span>${escapeHtml(state.site.name)}</span><span>${escapeHtml(state.site.timezone)}</span><span>数据更新 <time data-report-updated>${payloadTime()}</time></span></div></header>`;
 }
 
 function filterBar(showVisitor = true, showDevice = false) {
@@ -1567,10 +1777,12 @@ function rankingCard(title, rows, dimension, metric = "pv", chart = false, reaso
   </section>`;
 }
 
-function reportTable(rows, report) {
+function reportTable(rows, report, payload = state.payload) {
+  if (!rows.length && report !== "domain" && isPaginatedReport(report) && (state.page > 1 || state.visitsCursor || payload?.next_cursor)) return emptyPageNotice(Boolean(payload?.next_cursor));
   if (report === "recent_search") return recentSearchTable(rows);
   if (report === "source_rise") return sourceRiseTable(rows);
   if (report === "loyalty" || report === "activity") return visitorBucketTable(rows, report);
+  if (report === "domain") return domainTreeTable(rows, payload);
   const columns = tableSpec(report);
   if (!rows.length) {
     const presentation = REPORT_PRESENTATION[state.route] || {};
@@ -1579,6 +1791,151 @@ function reportTable(rows, report) {
   return `<div class="table-scroll" tabindex="0" role="region" aria-label="${escapeAttr(ROUTES[state.route].label)}明细"><table class="data-table report-table ${report === "ip" ? "ip-report-table" : ""}"><thead><tr>${columns.map((column) => `<th scope="col">${escapeHtml(column.label)}</th>`).join("")}</tr></thead><tbody>
     ${rows.map((row, index) => `<tr>${columns.map((column) => tableCell(row, column, index + (isPaginatedReport(report) ? (state.page - 1) * REPORT_PAGE_SIZE : 0))).join("")}</tr>`).join("")}
   </tbody></table></div>`;
+}
+
+function domainHostname(value) {
+  const origin = hostURL(value) || fullURL(value);
+  try {
+    return new URL(origin).hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  } catch (_) {
+    return "";
+  }
+}
+
+function domainParentHost(host, root) {
+  if (!host || !root || host === root || !host.endsWith(`.${root}`)) return "";
+  const prefix = host.slice(0, -(root.length + 1));
+  const parts = prefix.split(".").filter(Boolean);
+  if (parts.length <= 1) return root;
+  return `${parts.slice(1).join(".")}.${root}`;
+}
+
+function domainTreeTable(rows, payload = {}) {
+  let roots = Array.isArray(payload.domain_roots) ? payload.domain_roots : [];
+  const selected = String(payload.domain_root || "").toLowerCase();
+  const outsidePage = selected && payload.domain_root_summary && !roots.some(root => root.key === selected);
+  if (outsidePage) roots = [...roots, {...payload.domain_root_summary, key: selected, label: selected, domains: payload.total}];
+  if (!roots.length) {
+    const presentation = REPORT_PRESENTATION.domains || {};
+    if (payload.domain_roots_total > 0) return '<div class="table-empty-state"><strong>此页没有顶级域名</strong><span>请返回上一页查看当前排名。</span></div>';
+    return `<div class="table-empty-state"><strong>${escapeHtml(presentation.empty || "当前周期没有受访域名数据")}</strong><span>可以调整日期范围后再试。</span></div>`;
+  }
+  const rootNodes = roots.map((root) => {
+    const expanded = root.key === selected;
+    const summary = {
+      key: hostURL(root.key), label: root.label || root.key, dimension: "host",
+      pv: Number(root.pv || 0), uv: Number(root.uv || 0), ip: Number(root.ip || 0),
+      visits: Number(root.visits || 0), share: Number(root.share || 0), accuracy: root.accuracy,
+      uv_accuracy: root.uv_accuracy, ip_accuracy: root.ip_accuracy,
+    };
+    const node = buildDomainTree(root.key, expanded ? rows : [], summary, root.domains);
+    if (node) {
+      node.expanded = expanded;
+      node.outsidePage = expanded && outsidePage;
+      node.domainCount = Number(root.domains || 0);
+      if (expanded) node.origin = payload.domain_root_self?.key || node.children.find(child => child.self)?.row.key;
+    }
+    return node;
+  }).filter(Boolean);
+  const columns = tableSpec("domain").filter((column) => column.key !== "rank");
+  const rowHTML = (node) => `<tr class="domain-tree-row${node.isRoot ? " domain-tree-root-row" : !node.row ? " domain-tree-group-row" : ""}" ${node.self ? "data-domain-self" : "data-domain-node"}="${escapeAttr(node.host)}">
+    ${columns.map((column) => column.key === "label" ? domainTreeLabelCell(node) : domainTreeMetricCell(node, column)).join("")}
+  </tr>`;
+  return `<div class="table-scroll domain-tree-scroll" tabindex="0" role="region" aria-label="受访域名树">
+    <table class="data-table report-table domain-tree-table"><thead><tr>${columns.map((column) => `<th scope="col">${escapeHtml(column.label)}</th>`).join("")}</tr></thead>
+      ${rootNodes.map((root) => {
+        if (!root.expanded) return `<tbody>${rowHTML(root)}</tbody>`;
+        const children = [];
+        appendVisibleDomainChildren(root, children);
+        const pager = reportPagination(rows.length, ROUTES.domains, payload.total, root.host);
+        return `<tbody>${rowHTML(root)}${pager ? `<tr class="domain-child-pagination-row"><td colspan="${columns.length}">${pager}</td></tr>` : ""}
+          ${children.length ? children.map(rowHTML).join("") : `<tr class="domain-child-empty-row"><td colspan="${columns.length}">此页没有子域名记录</td></tr>`}</tbody>`;
+      }).join("")}
+    </table>
+  </div>`;
+}
+
+function buildDomainTree(root, rows, rootSummary = null, domainCount = 0) {
+  const rootHost = root || domainHostname(rows[0]?.key);
+  const nodes = new Map();
+  const ensureNode = (host) => {
+    if (!host) return null;
+    if (nodes.has(host)) return nodes.get(host);
+    const node = {host, label: host, depth: 0, children: [], row: null, parent: null};
+    nodes.set(host, node);
+    return node;
+  };
+  const rootNode = ensureNode(rootHost);
+  if (!rootNode) return null;
+  rootNode.isRoot = true;
+  rootNode.row = rootSummary || null;
+  rootNode.domainCount = domainCount;
+  for (const row of rows) {
+    const host = domainHostname(row.key);
+    if (!host || (host !== rootHost && !host.endsWith(`.${rootHost}`))) continue;
+    if (host === rootHost) {
+      rootNode.children.push({host, row, self: true, children: []});
+      continue;
+    }
+    let node = ensureNode(host);
+    node.row = row;
+    // 一页可能只包含深层主机，须一直补齐到主域名才能把这条记录挂入树中。
+    while (node !== rootNode && !node.parent) {
+      const parent = ensureNode(domainParentHost(node.host, rootHost));
+      node.parent = parent;
+      parent.children.push(node);
+      node = parent;
+    }
+  }
+  const finalize = (node, depth) => {
+    node.depth = depth;
+    node.label = node.self ? "主域名自身" : node.host === rootHost ? node.host : node.host.slice(0, -(rootHost.length + 1));
+    for (const child of node.children) finalize(child, depth + 1);
+    node.children.sort((left, right) => right.sortScore - left.sortScore || left.host.localeCompare(right.host));
+    node.sortScore = node.row ? Number(node.row[state.metric] ?? 0) : (node.children[0]?.sortScore ?? 0);
+  };
+  finalize(rootNode, 0);
+  return rootNode;
+}
+
+function appendVisibleDomainChildren(node, visible) {
+  for (const child of node.children) {
+    visible.push(child);
+    if (!state.collapsedDomainNodes.has(child.host)) appendVisibleDomainChildren(child, visible);
+  }
+}
+
+function domainTreeLabelCell(node) {
+  const expanded = node.isRoot ? Boolean(node.expanded) : !state.collapsedDomainNodes.has(node.host);
+  const hasChildren = node.children.length > 0;
+  const fullOrigin = node.isRoot ? (node.origin ? hostURL(node.origin) : "") : node.row ? hostURL(node.row.key) : "";
+  const estimated = ["uv", "ip"].filter(key => (node.row?.[key + "_accuracy"] || node.row?.accuracy) === "estimated");
+  const precision = estimated.length ? estimated.join("、").toUpperCase() + " 为估算值" : node.row?.accuracy === "exact" ? "精确去重" : "";
+  const action = node.isRoot
+    ? `<button class="domain-tree-toggle" type="button" data-domain-root-toggle="${escapeAttr(node.host)}" aria-expanded="${expanded}" aria-label="${expanded ? "收起" : "展开"} ${escapeAttr(node.host)}"><span aria-hidden="true">${expanded ? "⌄" : "›"}</span></button>`
+    : hasChildren
+      ? `<button class="domain-tree-toggle" type="button" data-domain-toggle="${escapeAttr(node.host)}" aria-expanded="${expanded}" aria-label="${expanded ? "收起" : "展开"} ${escapeAttr(node.host)}"><span aria-hidden="true">${expanded ? "⌄" : "›"}</span></button>`
+      : `<span class="domain-tree-toggle-spacer" aria-hidden="true"></span>`;
+  return `<td class="label-cell domain-tree-cell" role="treeitem" aria-level="${node.depth + 1}"${hasChildren || node.isRoot ? ` aria-expanded="${expanded}"` : ""}>
+    <div class="domain-tree-node" style="--domain-depth:${node.depth}">
+      ${action}
+      <span class="domain-tree-copy">
+        <strong>${escapeHtml(node.label || node.host)}</strong>
+        ${fullOrigin ? `<a href="${escapeAttr(fullOrigin)}" target="_blank" rel="noopener noreferrer" title="${escapeAttr(fullOrigin)}">${escapeHtml(fullOrigin)}</a>` : ""}
+        ${node.isRoot ? `<small>顶级域名汇总 · ${number(node.domainCount)} 个域名${precision ? " · " + precision : ""}${node.outsidePage ? " · 已展开，不在本页排名" : ""}</small>` : hasChildren ? `<small>本页 ${number(node.children.length)} 个直接子域名</small>` : ""}
+      </span>
+    </div>
+  </td>`;
+}
+
+function domainTreeMetricCell(node, column) {
+  const label = escapeAttr(column.label);
+  if (!node.row) return `<td class="domain-tree-metric-empty" data-label="${label}">—</td>`;
+  if (column.key === "share") return `<td data-label="${label}">${percent(node.row.share)}</td>`;
+  if (["uv", "ip"].includes(column.key) && (node.row[column.key + "_accuracy"] || node.row.accuracy) === "estimated") {
+    return `<td data-label="${label}">约 ${number(node.row[column.key])}</td>`;
+  }
+  return `<td data-label="${label}">${number(node.row[column.key])}</td>`;
 }
 
 function visitorBucketTable(rows, report) {
@@ -1595,7 +1952,7 @@ function recentSearchTable(rows) {
   if (!rows.length) {
     return '<div class="table-empty-state"><strong>当前周期没有最近搜索记录</strong><span>只有来源 URL 中存在可识别搜索词的访问才会显示。</span></div>';
   }
-  return `<div class="table-scroll" tabindex="0" role="region" aria-label="最近搜索记录"><table class="data-table report-table recent-search-table"><thead><tr><th scope="col">#</th><th scope="col">搜索时间</th><th scope="col">搜索词</th><th scope="col">搜索引擎</th><th scope="col">入口页</th><th scope="col">来路</th></tr></thead><tbody>
+  return `<div class="table-scroll" tabindex="0" role="region" aria-label="最近搜索记录"><table class="data-table report-table recent-search-table"><thead><tr><th scope="col">本页序号</th><th scope="col">搜索时间</th><th scope="col">搜索词</th><th scope="col">搜索引擎</th><th scope="col">入口页</th><th scope="col">来路</th></tr></thead><tbody>
     ${rows.map((row, index) => {
       const entry = fullURL(row.entry_path);
       const referrer = fullURL(row.referrer || row.source_domain, row.source_domain);
@@ -1628,7 +1985,7 @@ function urlCell(value) {
 function reportVisual(payload, route) {
   const rows = Array.isArray(payload.rows) ? payload.rows : [];
   if (!rows.length) return "";
-  if (state.route === "hotspot") return `<div class="report-distribution-visual page-heat-visual">${rankBars(rows, "pv", "page")}</div>`;
+  if (state.route === "hotspot") return `<div class="report-distribution-visual page-heat-visual">${rankBars(rows, state.metric, "page")}</div>`;
   if (state.route === "source-overview") return `<div class="report-distribution-visual">${rankBars(rows, "visits", "source")}</div>`;
   if (route.report === "spider") return `<div class="report-distribution-visual spider-distribution-visual">${rankBars(rows, "crawl_count", "spider")}</div>`;
   if (route.report === "loyalty" || route.report === "activity") {
@@ -1705,6 +2062,35 @@ function visitorTable(payload) {
   return `<div class="table-scroll"><table class="data-table visitor-report-table"><thead><tr><th scope="col">访客类型</th><th scope="col">访客数（UV）</th><th scope="col">占已分类访客</th></tr></thead><tbody><tr><td>已分类访客</td><td>${number(total)}</td><td>100.00%</td></tr>${rows.map((row) => `<tr><td>${escapeHtml(row.label)}</td><td>${number(row.uv)}</td><td>${percent(row.share)}</td></tr>`).join("")}</tbody></table></div>`;
 }
 
+function visitorDayTable(day) {
+  const partial = day.state === "partial" || Number(day.unclassified_visitors || 0) > 0;
+  return `<div class="table-scroll"><table class="data-table visitor-report-table"><caption class="sr-only">${escapeHtml(localDateKey(new Date(day.start)))} 当日${partial ? "部分已识别" : "已分类"}访客数</caption><thead><tr><th scope="col">当日新访客</th><th scope="col">当日老访客</th><th scope="col">未分类访客</th></tr></thead><tbody><tr><td>${number(day.new_visitors)}</td><td>${number(day.old_visitors)}</td><td>${number(day.unclassified_visitors || 0)}</td></tr></tbody></table></div>`;
+}
+
+function visitorCoverageDetail(payload) {
+  const reason = payload.unavailable.rows;
+  if (reason !== "detail_coverage_unavailable") return unavailableNote(reason, "访客分类");
+  const days = (Array.isArray(payload.visitor_days) ? payload.visitor_days : [])
+    .filter((day) => day && Number.isFinite(Date.parse(day.start)) && [day.new_visitors, day.old_visitors].every((n) => Number.isSafeInteger(n) && n >= 0))
+    .map((day) => {
+      const unclassified = day.unclassified_visitors == null ? 0 : Number(day.unclassified_visitors);
+      return {
+        ...day,
+        unclassified_visitors: Number.isSafeInteger(unclassified) && unclassified >= 0 ? unclassified : null,
+        state: day.state === "partial" || unclassified > 0 ? "partial" : "complete",
+      };
+    })
+    .filter((day) => day.unclassified_visitors !== null)
+    .sort((a, b) => Date.parse(b.start) - Date.parse(a.start));
+  if (!days.length) return '<p class="metric-data-note" role="status">缺少完整的首次来访记录，无法核实整个周期的新老访客人数。请确认网站已使用最新统计代码。</p>';
+  const partial = days.some((day) => day.state === "partial");
+  const note = partial
+    ? '<p class="metric-data-note" role="status">首次来访记录覆盖不完整。下面展示已识别的新访客、老访客和未分类人数；未分类通常来自旧统计代码或已过期的首次记录。</p>'
+    : '<p class="metric-data-note" role="status">缺少完整的首次来访记录，无法核实整个周期的新老访客人数。</p>';
+  return `${note}<div class="panel-title"><h3>可核实的单日人数</h3><label class="trend-control"><span>统计日期</span><select id="visitor-day-select">${days.map((day) => `<option value="${escapeAttr(day.start)}">${escapeHtml(localDateKey(new Date(day.start)))}</option>`).join("")}</select></label></div>
+    <div id="visitor-day-counts" aria-live="polite">${visitorDayTable(days[0])}</div><p class="report-scope-note">按所选日期的零点区分新老访客。未分类人数单独展示，不同日期的人数不能相加作为周期人数。</p>`;
+}
+
 function tableSpec(report) {
   if (report === "page") return [{ key: "rank", label: "#" }, { key: "label", label: "页面标题" }, { key: "path", label: "完整 URL" }, { key: "ip", label: "独立 IP" }, { key: "uv", label: "访客数（UV）" }, { key: "pv", label: "浏览量（PV）" }, { key: "visits", label: "访问次数" }, { key: "share", label: `${metricLabel(state.metric)}占比` }];
   if (report === "landing") return [{ key: "rank", label: "#" }, { key: "path", label: "入口页完整 URL" }, { key: "ip", label: "独立 IP" }, { key: "uv", label: "访客数（UV）" }, { key: "pv", label: "浏览量（PV）" }, { key: "visits", label: "访问次数" }];
@@ -1731,8 +2117,8 @@ function tableCell(row, column, index) {
   if (["country", "province", "isp"].includes(column.key)) return `<td class="label-cell">${escapeHtml(row[column.key] || "—")}</td>`;
   if (column.key === "label") {
     const rawLabel = state.route === "pages" && (!row.label || row.label === row.key) ? "未记录标题" : row.label || row.key || "未知";
-    const label = row.dimension === "device" ? deviceLabel(rawLabel) : rawLabel;
-    const hint = ["engine", "external", "internal", "domain", "referrer", "referrer-path"].includes(state.route) || ["host", "source_domain", "source_path"].includes(row.dimension) ? fullURL(row.key) : row.key || label;
+    const label = row.dimension === "device" ? deviceLabel(rawLabel) : row.dimension === "host" ? hostURL(rawLabel) : rawLabel;
+    const hint = ["engine", "external", "internal", "domain", "referrer", "referrer-path"].includes(state.route) || ["host", "source_domain", "source_path"].includes(row.dimension) ? (row.dimension === "host" ? hostURL(row.key) : fullURL(row.key)) : row.key || label;
     return `<td class="label-cell" title="${escapeAttr(hint)}">${escapeHtml(label)}</td>`;
   }
   if (column.key === "path") return `<td class="label-cell path-cell url-cell" title="${escapeAttr(fullURL(row.key))}">${escapeHtml(fullURL(row.key) || "—")}</td>`;
@@ -1740,36 +2126,63 @@ function tableCell(row, column, index) {
   return `<td>${number(row[column.key])}</td>`;
 }
 
+function trendBaseline(point, metric) {
+  if (!point || point.compare_coverage?.accuracy === "unavailable") return null;
+  // Go 省略数值为零的对比字段；只有对应时段确有覆盖时才能补零。
+  return point[`compare_${metric}`] ?? (point.compare_coverage ? 0 : null);
+}
+
 function renderTrend(series, metric, showComparison = false) {
   const tabs = `<div class="chart-tabs" role="group" aria-label="趋势指标">${["ip", "uv", "pv", "visits"].map((value) => `<button type="button" data-chart-metric="${value}" aria-pressed="${metric === value}" class="${metric === value ? "active" : ""}">${metricLabel(value)}</button>`).join("")}</div>`;
   const points = Array.isArray(series) ? series.filter(Boolean) : [];
   if (!points.length) return `${tabs}<div class="empty-chart">这个周期还没有趋势数据</div>`;
   const key = metric;
-  const compareKey = `compare_${key}`;
+  const comparisons = points.map(point => showComparison ? trendBaseline(point, key) : null);
   const width = 900, height = 220, pad = { left: 48, right: 18, top: 16, bottom: 34 };
-  const values = points.flatMap((point) => showComparison ? [Number(point[key] || 0), Number(point[compareKey] || 0)] : [Number(point[key] || 0)]);
-  const rawMax = Math.max(...values);
+  const rawMax = Math.max(...points.map(point => Number(point[key] || 0)), ...comparisons.filter(value => value !== null));
   const max = rawMax > 0 ? rawMax * 1.12 : 1;
   const scale = chartScale(max);
-  const x = (index) => pad.left + (points.length === 1 ? .5 : index / (points.length - 1)) * (width - pad.left - pad.right);
+  const starts = points.map(p => Date.parse(p.start));
+  const validTimes = starts.every((at, i) => Number.isFinite(at) && (!i || at > starts[i - 1]));
+  const x = (i) => pad.left + (points.length === 1 ? .5 : validTimes ? (starts[i] - starts[0]) / (starts.at(-1) - starts[0]) : i / (points.length - 1)) * (width - pad.left - pad.right);
+  const gapBefore = points.map((_, i) => i > 0 && validTimes && starts[i] > Date.parse(points[i - 1].end));
   const plotHeight = height - pad.top - pad.bottom;
   const y = (value) => pad.top + plotHeight - Number(value || 0) / scale.max * plotHeight;
   const hoverPoints = points.map((point, index) => [
-    point.start, point.end, Number(point[key] || 0), Number(point[compareKey] || 0), x(index), y(point[key]),
-    showComparison ? y(point[compareKey]) : null,
+    point.start, point.end, Number(point[key] || 0), comparisons[index], x(index), y(point[key]),
+    comparisons[index] === null ? null : y(comparisons[index]),
   ]);
-  const path = points.map((point, index) => `${index ? "L" : "M"}${x(index).toFixed(1)},${y(point[key]).toFixed(1)}`).join(" ");
-  const comparePath = points.map((point, index) => `${index ? "L" : "M"}${x(index).toFixed(1)},${y(point[compareKey]).toFixed(1)}`).join(" ");
   const baseline = pad.top + plotHeight;
-  const area = `${path} L${x(points.length - 1).toFixed(1)},${baseline} L${x(0).toFixed(1)},${baseline} Z`;
+  const strokes = (values, compare) => {
+    const line = [], area = [], markers = [];
+    let first = 0;
+    values.forEach((value, i) => {
+      if (value == null) return;
+      const start = values[i - 1] == null || gapBefore[i];
+      if (start) first = i;
+      const segment = `${start ? "M" : "L"}${x(i).toFixed(1)},${y(value).toFixed(1)}`;
+      line.push(segment);
+      if (!compare) area.push(segment);
+      if (values[i + 1] == null || gapBefore[i + 1]) {
+        if (!compare) area.push(`L${x(i).toFixed(1)},${baseline} L${x(first).toFixed(1)},${baseline} Z`);
+        if (i === first || i === values.length - 1) markers.push(`<circle class="chart-last-point${compare ? " compare" : ""}" cx="${x(i)}" cy="${y(value)}" r="3.2"/>`);
+      }
+    });
+    return {line: line.join(" "), area: area.join(" "), markers: markers.join("")};
+  };
+  const current = strokes(points.map(p => p[key] ?? 0), false);
+  const comparison = strokes(comparisons, true);
   const legend = `<span><i class="legend-current"></i>当前周期 · ${escapeHtml(metricLabel(metric))}</span>${showComparison ? `<span><i class="legend-previous"></i>${escapeHtml(compareLabel(state.compare))}</span>` : ""}`;
   const last = points[points.length - 1];
-  const previous = showComparison ? Number(last[compareKey] || 0) : null;
+  const previous = comparisons[points.length - 1];
   const summary = `<div class="chart-point-summary"><span>最新 ${escapeHtml(trendBucketLabel(last.start, last.end))}</span><strong>${number(last[key])}</strong>${showComparison ? `<small>基准 ${number(previous)}</small>` : ""}</div>`;
+  let lastLabelX = -Infinity;
+  const labelGap = (width - pad.left - pad.right) / 7;
   const labels = points.map((point, index) => {
     const first = index === 0;
     const end = index === points.length - 1;
-    if (!first && !end && index % Math.ceil(points.length / 6) !== 0) return "";
+    if (!first && !end && (x(index) - lastLabelX < labelGap || x(points.length - 1) - x(index) < labelGap)) return "";
+    lastLabelX = x(index);
     const anchor = points.length === 1 ? "middle" : first ? "start" : end ? "end" : "middle";
     return `<text class="x-label${first || end ? " chart-edge-label" : ""}" x="${x(index)}" y="${height - 10}" text-anchor="${anchor}">${escapeHtml(trendBucketLabel(point.start, point.end))}</text>`;
   }).join("");
@@ -1777,9 +2190,9 @@ function renderTrend(series, metric, showComparison = false) {
     <svg viewBox="0 0 ${width} ${height}" preserveAspectRatio="none" role="img" tabindex="0" aria-label="${escapeAttr(metricLabel(metric))}趋势，聚焦后使用左右方向键查看各时间点数据" data-chart-mode="trend" data-chart-compare="${showComparison ? escapeAttr(state.compare) : ""}" data-chart-points="${escapeAttr(JSON.stringify(hoverPoints))}" data-plot-left="${pad.left}" data-plot-right="${width - pad.right}" data-plot-top="${pad.top}" data-plot-bottom="${baseline}">
       <g class="chart-grid">${scale.ticks.map((tick) => `<line x1="${pad.left}" x2="${width - pad.right}" y1="${y(tick)}" y2="${y(tick)}"/>`).join("")}</g>
       <g class="chart-axis">${scale.ticks.map((tick) => `<text x="${pad.left - 8}" y="${y(tick) + 4}" text-anchor="end">${chartNumber(tick)}</text>`).join("")}</g>
-      <path class="chart-area" d="${area}"/>
-      ${showComparison ? `<path class="chart-line compare" d="${comparePath}"/><circle class="chart-last-point compare" cx="${x(points.length - 1)}" cy="${y(last[compareKey])}" r="3.2"/>` : ""}
-      <path class="chart-line" d="${path}"/><circle class="chart-last-point" cx="${x(points.length - 1)}" cy="${y(last[key])}" r="3.2"/>
+      <path class="chart-area" d="${current.area}"/>
+      ${comparison.line ? `<path class="chart-line compare" d="${comparison.line}"/>${comparison.markers}` : ""}
+      <path class="chart-line" d="${current.line}"/>${current.markers}
       ${labels}
       ${chartHoverIndicator(pad.top, baseline)}
     </svg>${chartTooltipMarkup("trend-chart-tooltip")}</div>`;
@@ -1801,14 +2214,15 @@ function chartScale(value) {
 function trendComparisonSummary(summary, metric) {
   const valueKey = metric;
   const current = Number(summary[valueKey] || 0);
-  const previous = Number(summary[`compare_${valueKey}`] || 0);
-  const delta = current - previous;
+  const previous = trendBaseline(summary, valueKey);
+  const comparable = state.compare && previous !== null;
+  const delta = comparable ? current - previous : 0;
   const trendClass = delta > 0 ? "up" : delta < 0 ? "down" : "flat";
   return `<div class="trend-comparison-summary">
     <div><span>当前周期</span><strong>${number(current)}</strong></div>
     <div><span>基准周期</span><strong>${state.compare ? number(previous) : "未启用"}</strong></div>
-    <div><span>差值</span><strong class="${trendClass}">${state.compare ? `${delta > 0 ? "+" : ""}${number(delta)}` : "—"}</strong></div>
-    <div><span>变化率</span><strong class="${trendClass}">${state.compare ? comparisonRate(current, previous) : "—"}</strong></div>
+    <div><span>差值</span><strong class="${trendClass}">${comparable ? `${delta > 0 ? "+" : ""}${number(delta)}` : "—"}</strong></div>
+    <div><span>变化率</span><strong class="${trendClass}">${comparable ? comparisonRate(current, previous) : "—"}</strong></div>
   </div>`;
 }
 
@@ -1818,9 +2232,9 @@ function comparisonRate(current, previous) {
   return `${change > 0 ? "+" : ""}${change.toFixed(2)}%`;
 }
 
-function trendDetailTable(rows, series, showComparison = state.compare !== "") {
+function trendDetailTable(rows, series, showComparison = state.compare !== "", granularity = trendGranularity()) {
   if (!rows.length) return `<div class="table-empty-state"><strong>当前周期没有趋势数据</strong><span>调整日期范围或时间粒度后再试。</span></div>`;
-  const multiDayHours = state.range.start !== state.range.end && trendGranularity() === "hour";
+  const multiDayHours = state.range.start !== state.range.end && granularity === "hour";
   const labels = rows.map((row, index) => {
     const point = series[index];
     return escapeHtml(multiDayHours && point ? trendBucketLabel(point.start, point.end) : row.label);
@@ -1828,7 +2242,8 @@ function trendDetailTable(rows, series, showComparison = state.compare !== "") {
   const change = (row, index, tag) => {
     if (!showComparison) return "";
     const current = Number(row[state.metric] || 0);
-    const previous = Number(series[index]?.[`compare_${state.metric}`] || 0);
+    const previous = trendBaseline(series[index], state.metric);
+    if (previous === null) return `<${tag}>无可比数据</${tag}>`;
     return `<${tag} class="${current > previous ? "metric-up" : current < previous ? "metric-down" : ""}">${comparisonRate(current, previous)}</${tag}>`;
   };
   return `<div class="trend-detail-desktop table-scroll"><table class="data-table trend-detail-table"><thead><tr><th>时间</th><th>独立 IP</th><th>访客数（UV）</th><th>浏览量（PV）</th><th>访问次数</th>${showComparison ? `<th>${escapeHtml(metricLabel(state.metric))}变化</th>` : ""}</tr></thead><tbody>
@@ -1893,7 +2308,7 @@ function handleSettingsTabKey(event) {
 
 function globalSettingsPage() {
   return settingsWorkspace([
-    ["retention", "数据保留周期"], ["aggregation", "Redis 聚合"], ["runtime", "系统运行与限额"], ["connections", "服务连接"],
+    ["retention", "数据保留周期"], ["aggregation", "Redis 热聚合"], ["runtime", "系统运行与限额"], ["connections", "服务连接"],
     ["ipdb", "IP 库更新"], ["login", "后台登录入口"],
   ]);
 }
@@ -1919,20 +2334,29 @@ function retentionPanel(settings) {
 
 function aggregationPanel(settings = {}, status = {}) {
   const enabled = settings.enabled ?? status.enabled;
-  const detailSeconds = settings.detail_ttl_seconds ?? status.detail_ttl_seconds ?? 259200;
+  const detailSeconds = settings.detail_ttl_seconds ?? status.detail_ttl_seconds ?? 86400;
+  const aggregateSeconds = settings.aggregate_ttl_seconds ?? status.aggregate_ttl_seconds ?? 21600;
+  const dedupeSeconds = settings.dedupe_ttl_seconds ?? status.dedupe_ttl_seconds ?? 3600;
   const flushSeconds = settings.flush_interval_seconds ?? status.flush_interval_seconds ?? 60;
   const aofReady = status.aof_ready;
-  const mode = enabled ? "已启用" : "未启用";
+  const mode = enabled == null ? "待检查" : enabled ? "已启用" : "未启用";
   const aof = aofReady === true ? "正常" : aofReady === false ? "异常" : "待检查";
+  const policy = status.maxmemory_policy || "待检查";
+  const policyLabel = /lfu|allkeys|volatile/i.test(policy) ? `${policy}（可淘汰）` : policy;
+  const evicted = status.evicted_keys;
   return `<section class="settings-panel aggregation-panel">
     <div class="settings-panel-head"><div><h2>Redis 热聚合</h2><p>采集请求只写 Redis，Flusher 将累计快照写入 MariaDB。此页展示当前运行参数，不修改进程配置。</p></div><span class="settings-scope">${escapeHtml(mode)}</span></div>
     <div class="runtime-live-strip" aria-label="Redis 热聚合状态">
       <div><span>运行模式</span><strong id="aggregation-mode">${escapeHtml(mode)}</strong></div>
       <div><span>Redis 明细保留</span><strong id="aggregation-detail-ttl">${escapeHtml(durationLabel(detailSeconds))}</strong></div>
+      <div><span>Redis 聚合快照</span><strong id="aggregation-aggregate-ttl">${escapeHtml(durationLabel(aggregateSeconds))}</strong></div>
+      <div><span>事件去重</span><strong id="aggregation-dedupe-ttl">${escapeHtml(durationLabel(dedupeSeconds))}</strong></div>
       <div><span>Flusher 间隔</span><strong id="aggregation-flush-interval">${escapeHtml(durationLabel(flushSeconds))}</strong></div>
       <div><span>Redis AOF</span><strong id="aggregation-aof">${escapeHtml(aof)}</strong></div>
+      <div><span>Redis 内存策略</span><strong id="aggregation-policy">${escapeHtml(policyLabel)}</strong></div>
+      <div><span>已淘汰 Key</span><strong id="aggregation-evicted">${number(evicted)}</strong></div>
     </div>
-    <details class="runtime-queue-help" open><summary>数据边界</summary><p>Redis 保存当日实时计数、HLL、会话和有界近期明细；MariaDB 只保存日/小时/维度/IP 聚合及每日估算。超过 Redis 明细周期后，访问明细不再承诺逐会话回查。</p><p>生产环境必须开启 AOF。修改保留时间或 Flusher 间隔后，重启程序才会生效。</p></details>
+    <details class="runtime-queue-help" open><summary>数据边界</summary><p>Redis 保存当日实时计数、HLL、会话和有界近期明细；MariaDB 只保存日/小时/维度/IP 聚合及每日估算。超过 Redis 明细周期后，访问明细不再承诺逐会话回查。</p><p>生产环境必须开启 AOF。可淘汰策略下 Redis 仍可能丢失未消费事件或实时明细；Flusher 会跳过已缺失的热 Key，不用零值覆盖 MariaDB。</p><p>修改保留时间或 Flusher 间隔后，重启程序才会生效。</p></details>
   </section>`;
 }
 
@@ -1999,7 +2423,11 @@ function runtimeStatusPanel(fallback = {}) {
   const queue = status.queue || {};
   const counts = status.counts || {};
   const aggregation = status.aggregation || {};
+  const aggregateSeconds = aggregation.aggregate_ttl_seconds || 21600;
+  const dedupeSeconds = aggregation.dedupe_ttl_seconds || 3600;
   const deadRetentionDays = Number(queue.dead_retention_days || 30);
+  const memoryPolicy = queue.maxmemory_policy || aggregation.maxmemory_policy || "待检查";
+  const evictedKeys = queue.evicted_keys ?? aggregation.evicted_keys;
   const limitRows = [
     ["collect", "网站采集限额", "每个网站的每个来源地址", limits.collect_rate_per_minute, 1000000],
     ["collect_peer", "来源地址总限额", "同一来源地址跨网站累计", limits.collect_peer_rate_per_minute, 10000000],
@@ -2016,9 +2444,13 @@ function runtimeStatusPanel(fallback = {}) {
       <div><span>最久等待时长</span><strong id="runtime-queue-age">${queue.available ? runtimeAge(queue.oldest_age_seconds) : "暂无"}</strong></div>
       <div><span>网站数量</span><strong id="runtime-site-count">${counts.error ? "暂无" : number(counts.sites || 0)}</strong></div>
       <div><span>Redis 热聚合</span><strong id="runtime-aggregation-mode">${aggregation.enabled ? "已启用" : "未启用"}</strong></div>
-      <div><span>Redis 明细保留</span><strong id="runtime-aggregation-ttl">${escapeHtml(durationLabel(aggregation.detail_ttl_seconds || 259200))}</strong></div>
+      <div><span>Redis 明细保留</span><strong id="runtime-aggregation-ttl">${escapeHtml(durationLabel(aggregation.detail_ttl_seconds || 86400))}</strong></div>
+      <div><span>Redis 聚合快照</span><strong id="runtime-aggregation-aggregate-ttl">${escapeHtml(durationLabel(aggregateSeconds))}</strong></div>
+      <div><span>事件去重</span><strong id="runtime-aggregation-dedupe-ttl">${escapeHtml(durationLabel(dedupeSeconds))}</strong></div>
       <div><span>Flusher 间隔</span><strong id="runtime-aggregation-flush">${escapeHtml(durationLabel(aggregation.flush_interval_seconds || 60))}</strong></div>
       <div><span>Redis AOF</span><strong id="runtime-aggregation-aof">${aggregation.aof_ready === true ? "正常" : aggregation.aof_ready === false ? "异常" : "待检查"}</strong></div>
+      <div><span>Redis 内存策略</span><strong id="runtime-aggregation-policy">${escapeHtml(memoryPolicy)}</strong></div>
+      <div><span>已淘汰 Key</span><strong id="runtime-aggregation-evicted">${number(evictedKeys)}</strong></div>
       <div><span>采集并发数</span><strong>${number(process.workers || 0)}</strong></div>
     </div>
     <details class="runtime-queue-help"><summary>队列与热聚合说明</summary><p>连续处理 5 次仍失败的事件会进入失败队列。系统保留最近 ${number(deadRetentionDays)} 天的记录，过期记录会自动物理清理。</p><p>Redis 负责采集队列、实时计数、HLL、会话和短期明细；Flusher 将累计快照写入 MariaDB 聚合。队列清空后，数值为 0 属于正常现象。</p><p>生产模式要求 Redis AOF 正常，避免进程重启丢失当日热数据。</p></details>
@@ -2168,6 +2600,7 @@ function renderPageState(kind, title, message, action, callback) {
 }
 
 function renderSignedOutState(title, message) {
+  state.sessionGeneration++;
   state.initialized = false;
   state.settingsSuspended = true;
   document.querySelectorAll("dialog[open]").forEach((dialog) => dialog.close());
@@ -2179,8 +2612,25 @@ function renderSignedOutState(title, message) {
   siteMetricsController?.abort();
   siteMetricsController = null;
   stopRealtime();
-  stopClearDataPolling();
-  document.getElementById("content").innerHTML = `<section class="page-state"><h1>${escapeHtml(title)}</h1><p>${escapeHtml(message)}</p></section>`;
+  closeClearDataView();
+  state.configSiteID = null;
+  state.site = null;
+  state.sites = [];
+  state.account = null;
+  state.deploymentAdmin = false;
+  state.trackingSite = null;
+  state.globalSettings = state.runtimeStatus = state.ipdbUpdate = null;
+  for (const node of document.querySelectorAll(".site-switch, .account-nav, .product-nav, #mobile-menu-button, #sidebar, #nav-scrim")) node.hidden = true;
+  document.querySelector(".analysis-shell")?.classList.add("sidebar-hidden");
+  document.body?.classList.remove("navigation-open");
+  for (const form of document.querySelectorAll("dialog form")) form.reset();
+  document.getElementById("clear-data-confirmation")?.removeAttribute("placeholder");
+  for (const node of document.querySelectorAll("#site-menu, #report-nav, #current-site-label, #account-name-label, #tracking-code, #code-dialog-site, #code-copy-status, #site-action-name, #site-action-domain, #clear-data-site-name, dialog .form-error, #toast")) node.replaceChildren();
+  document.getElementById("toast")?.classList.remove("show");
+  const content = document.getElementById("content");
+  content.removeAttribute?.("aria-busy");
+  content.innerHTML = `<section class="page-state"><h1>${escapeHtml(title)}</h1><p>${escapeHtml(message)}</p></section>`;
+  content.focus?.({preventScroll: true});
   document.title = `${title} · gostat`;
 }
 
@@ -2316,10 +2766,13 @@ function chartPointIndex(svg, clientX) {
   if (!bounds.width) return 0;
   const width = svg.viewBox?.baseVal?.width || 900;
   const x = (clientX - bounds.left) / bounds.width * width;
-  const left = Number(svg.dataset.plotLeft || 0);
-  const right = Number(svg.dataset.plotRight || width);
-  const progress = Math.max(0, Math.min(1, (x - left) / (right - left)));
-  return Math.round(progress * (points.length - 1));
+  let lo = 0, hi = points.length - 1;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (points[mid][4] < x) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo > 0 && x - points[lo - 1][4] < points[lo][4] - x ? lo - 1 : lo;
 }
 
 function showChartPoint(svg, index, clientX, clientY) {
@@ -2438,6 +2891,12 @@ function hideChartTooltip(root) {
 function handleWorkspaceClick(event) {
   const settingsTab = event.target.closest("[data-settings-tab]");
   if (settingsTab) return selectSettingsSection(settingsTab.dataset.settingsTab);
+  const domainRootToggle = event.target.closest("[data-domain-root-toggle]");
+  if (domainRootToggle) return toggleDomainRoot(domainRootToggle.dataset.domainRootToggle);
+  const domainToggle = event.target.closest("[data-domain-toggle]");
+  if (domainToggle) return toggleDomainNode(domainToggle.dataset.domainToggle);
+  const rootRow = event.target.closest(".domain-tree-root-row");
+  if (rootRow && !event.target.closest("a, button") && window.getSelection()?.isCollapsed) return toggleDomainRoot(rootRow.dataset.domainNode);
   if (event.target.closest('[data-action="retry-settings-section"]')) return refreshSettingsSection(true);
   if (event.target.closest("#retention-job-refresh")) return refreshRetentionJob();
   if (event.target.closest('[data-action="refresh-runtime-status"]')) return refreshRuntimeStatus();
@@ -2456,28 +2915,12 @@ function handleWorkspaceClick(event) {
     if (event.target.closest(".realtime-detail-toggle") || window.getSelection()?.isCollapsed) toggleRealtimeDetail(realtimeRow);
     return;
   }
+  const rootPageButton = event.target.closest("[data-root-page]");
+  if (rootPageButton) return changeReportPage("root", rootPageButton.dataset.rootPage);
   const pageButton = event.target.closest("[data-report-page]");
-  if (pageButton) {
-    state.page = Number(pageButton.dataset.reportPage);
-    history.pushState(null, "", routeURL(state.route));
-    loadReport();
-    return;
-  }
+  if (pageButton) return changeReportPage("report", pageButton.dataset.reportPage);
   const visitsPageButton = event.target.closest("[data-visits-page]");
-  if (visitsPageButton) {
-    if (visitsPageButton.dataset.visitsPage === "next" && state.payload?.next_cursor) {
-      state.visitsCursorHistory.push(state.payload.next_cursor);
-    } else if (visitsPageButton.dataset.visitsPage === "previous" && state.visitsCursorHistory.length > 1) {
-      state.visitsCursorHistory.pop();
-    } else {
-      resetVisitsPagination();
-    }
-    state.visitsCursor = state.visitsCursorHistory.at(-1) || "";
-    state.realtimeDetailKey = null;
-    history.pushState({ visitsCursors: [...state.visitsCursorHistory] }, "", routeURL(state.route));
-    loadReport();
-    return;
-  }
+  if (visitsPageButton) return changeReportPage("visits", visitsPageButton.dataset.visitsPage);
   const visitsDeviceButton = event.target.closest("[data-visits-device]");
   if (visitsDeviceButton) {
     const device = visitsDeviceButton.dataset.visitsDevice;
@@ -2506,6 +2949,8 @@ function handleWorkspaceClick(event) {
   if (realtimeWindow) {
     if (state.realtimeWindow === Number(realtimeWindow.dataset.realtimeWindow)) return;
     state.realtimeWindow = Number(realtimeWindow.dataset.realtimeWindow);
+    state.page = 1;
+    state.realtimeDetailKey = null;
     loadReport();
     return;
   }
@@ -2515,6 +2960,11 @@ function handleWorkspaceClick(event) {
   }
   if (event.target.closest('[data-action="refresh-overview"]')) {
     if (!state.reportPending) loadReport();
+    return;
+  }
+  if (event.target.closest('[data-action="trend-view-day"]')) {
+    state.granularity = "day";
+    loadReport();
     return;
   }
   if (event.target.id === "ip-report-clear") {
@@ -2535,6 +2985,8 @@ function handleWorkspaceClick(event) {
   }
   if (event.target.closest('[data-action="clear-realtime-filters"]')) {
     state.realtimeFilters = {};
+    state.page = 1;
+    state.realtimeDetailKey = null;
     loadReport();
     return;
   }
@@ -2551,6 +3003,7 @@ function handleWorkspaceClick(event) {
     if (action.dataset.action === "open-report") openReport(Number(action.dataset.siteId));
     if (action.dataset.action === "open-code") openTrackingCode(Number(action.dataset.siteId));
     if (action.dataset.action === "open-config") openSiteConfig(Number(action.dataset.siteId));
+    if (action.dataset.action === "clear-progress") openClearSiteData(Number(action.dataset.siteId));
     if (action.dataset.action === "delete-site") openSiteAction("delete", action.dataset.siteId);
     if (action.dataset.action === "retry-site-metrics") loadSiteMetrics();
     if (action.dataset.action === "download-report") downloadReport(action);
@@ -2566,14 +3019,64 @@ function handleWorkspaceClick(event) {
     if (visitor.dataset.visitor === state.visitor && state.page === 1 && !state.visitsCursor) return;
     state.visitor = visitor.dataset.visitor;
     if (state.route === "trend") state.granularity = "";
-    state.page = 1;
-    if (usesReportCursor(state.route)) resetVisitsPagination();
+    resetReportPagination();
     route({ hydrate: false });
     return;
   }
 }
 
+function changeReportPage(scope, target) {
+  const data = state.payload;
+  if (!data || (state.reportPending && state.reportRequest?.key !== state.payloadKey)) return;
+  const previousPageState = {page: state.page, rootPage: state.rootPage, domainRoot: state.domainRoot,
+    realtimeDetailKey: state.realtimeDetailKey, visitsCursor: state.visitsCursor, visitsCursorHistory: state.visitsCursorHistory};
+  if (scope === "visits" && (target === "next" || target === "previous")) {
+    const knownPage = !state.visitsCursor || state.page > 1;
+    if (target === "next") {
+      if (!data.next_cursor) return;
+      state.visitsCursorHistory = [...state.visitsCursorHistory.slice(1 - CURSOR_HISTORY_LIMIT), data.next_cursor];
+      state.visitsCursor = data.next_cursor;
+      // 有界筛选可能不足一整页就返回续读游标，此后没有可验证的绝对页码。
+      state.page = knownPage && data.rows?.length === REPORT_PAGE_SIZE ? state.page + 1 : 1;
+    } else if (state.visitsCursorHistory.length > 1) {
+      state.visitsCursorHistory = state.visitsCursorHistory.slice(0, -1);
+      state.visitsCursor = state.visitsCursorHistory.at(-1) || "";
+      if (knownPage) state.page = Math.max(1, state.page - 1);
+    } else if (state.page > 1 || state.visitsCursor) {
+      const previous = state.page - 1;
+      resetVisitsPagination();
+      if (previous >= 1 && previous <= MAX_REPORT_PAGE) state.page = previous;
+    } else return;
+  } else {
+    const total = scope === "root" ? data.domain_roots_total : data.unavailable?.total ? null : data.total;
+    const page = parsePageNumber(target, Math.min(MAX_REPORT_PAGE, reportPageCount(total) ?? MAX_REPORT_PAGE));
+    if (page == null) return;
+    if (scope === "root" && state.route === "domains") {
+      if (page === state.rootPage) return;
+      state.rootPage = page;
+      state.domainRoot = "";
+      state.page = 1;
+    } else if (scope === "visits" && usesReportCursor(state.route)) {
+      if (page === state.page && !(page === 1 && state.visitsCursor)) return;
+      resetVisitsPagination();
+      state.page = page;
+    } else if (scope === "report" && isPaginatedReport(ROUTES[state.route].report)) {
+      if (page === state.page) return;
+      state.page = page;
+    } else return;
+  }
+  state.realtimeDetailKey = null;
+  return loadReport({previousPageState});
+}
+
 function handleTrendControlChange(event) {
+  const domainSort = event.target.closest("[data-domain-sort]");
+  if (domainSort) {
+    state.metric = domainSort.value;
+    resetReportPagination();
+    loadReport();
+    return;
+  }
   const compare = event.target.closest("[data-compare-control]");
   if (compare) {
     state.compare = compare.value;
@@ -2587,11 +3090,35 @@ function handleTrendControlChange(event) {
   }
 }
 
+function toggleDomainRoot(root) {
+  const next = String(root || "").trim();
+  const expanding = state.domainRoot !== next;
+  state.domainRoot = expanding ? next : "";
+  state.domainFocusRoot = next;
+  state.collapsedDomainNodes.clear();
+  state.page = 1;
+  const button = document.querySelector(`[data-domain-root-toggle="${CSS.escape(next)}"]`);
+  if (button) {
+    button.setAttribute("aria-busy", "true");
+  }
+  history.pushState(null, "", routeURL(state.route));
+  loadReport();
+}
+
+function toggleDomainNode(host) {
+  if (!host) return;
+  if (state.collapsedDomainNodes.has(host)) state.collapsedDomainNodes.delete(host);
+  else state.collapsedDomainNodes.add(host);
+  if (!state.payload) return;
+  renderReport(state.payload, true);
+  document.querySelector(`[data-domain-toggle="${CSS.escape(host)}"]`)?.focus({preventScroll: true});
+}
+
 function readRealtimeFilters(form) {
   const filters = {};
   for (const [key, entry] of new FormData(form)) {
     const value = key === "ip" ? entry.trim().replace(/\*+$/, "") : entry.trim();
-    if (value) filters[key] = value;
+    if (value) filters[key] = ["browser", "os"].includes(key) && (value === "未识别" || value === "未知") ? "unknown" : value;
   }
   return filters;
 }
@@ -2688,6 +3215,7 @@ async function readSettingsPane(read, fresh) {
         }
       } else if (key === "aggregation") {
         let status = state.runtimeStatus?.aggregation;
+        let statusError;
         if (first || fresh) {
           try {
             const runtime = await api("/api/admin/runtime-status", options);
@@ -2695,13 +3223,21 @@ async function readSettingsPane(read, fresh) {
             status = runtime.aggregation;
             state.runtimeStatus = {...(state.runtimeStatus || {}), aggregation: status};
           } catch (error) {
-            if (error.auth) throw error;
+            if (!active() || error.auth) return;
+            status = undefined;
+            statusError = error;
           }
         }
         if (first) body.innerHTML = aggregationPanel(settings.aggregation, status);
         else {
           const panel = body.querySelector(".aggregation-panel");
           if (panel) panel.outerHTML = aggregationPanel(settings.aggregation, status);
+        }
+        if (statusError) {
+          body.dataset.settingsReady = "true";
+          delete body.dataset.revalidate;
+          body.hidden = false;
+          throw new Error("Redis 实时状态读取失败。" + statusError.message);
         }
       } else if (first) body.innerHTML = adminLoginPanel(settings.admin_login);
       else if (fresh) {
@@ -2789,9 +3325,13 @@ function updateRuntimeStatusPanel(status) {
   setText("runtime-queue-age", queue.available ? runtimeAge(queue.oldest_age_seconds) : "暂无");
   setText("runtime-site-count", counts.error ? "暂无" : number(counts.sites || 0));
   setText("runtime-aggregation-mode", aggregation.enabled ? "已启用" : "未启用");
-  setText("runtime-aggregation-ttl", durationLabel(aggregation.detail_ttl_seconds || 259200));
+  setText("runtime-aggregation-ttl", durationLabel(aggregation.detail_ttl_seconds || 86400));
+  setText("runtime-aggregation-aggregate-ttl", durationLabel(aggregation.aggregate_ttl_seconds || 21600));
+  setText("runtime-aggregation-dedupe-ttl", durationLabel(aggregation.dedupe_ttl_seconds || 3600));
   setText("runtime-aggregation-flush", durationLabel(aggregation.flush_interval_seconds || 60));
   setText("runtime-aggregation-aof", aggregation.aof_ready === true ? "正常" : aggregation.aof_ready === false ? "异常" : "待检查");
+  setText("runtime-aggregation-policy", queue.maxmemory_policy || aggregation.maxmemory_policy || "待检查");
+  setText("runtime-aggregation-evicted", number(queue.evicted_keys ?? aggregation.evicted_keys));
   setText("runtime-user-count", counts.error ? "暂无" : number(counts.users || 0));
   setText("runtime-secure-cookie", process.secure_cookies ? "已启用" : "未启用");
   setText("runtime-metrics", process.metrics_enabled ? "已启用" : "未开启");
@@ -3092,6 +3632,19 @@ function renderRuntimeChecks(checks) {
 }
 
 function handleWorkspaceSubmit(event) {
+  const scope = event.target.dataset?.pageJump;
+  if (scope) {
+    event.preventDefault();
+    const input = event.target.elements.namedItem("page");
+    const page = parsePageNumber(input.value, Number(input.max));
+    if (page == null) {
+      input.setCustomValidity(`请输入 1 至 ${input.max} 之间的整数页码`);
+      input.reportValidity();
+      input.setCustomValidity("");
+      return;
+    }
+    return changeReportPage(scope, page);
+  }
   if (event.target.id === "visits-filter-form") {
     event.preventDefault();
     state.realtimeFilters = readRealtimeFilters(event.target);
@@ -3103,6 +3656,8 @@ function handleWorkspaceSubmit(event) {
   if (event.target.id === "realtime-filter-form") {
     event.preventDefault();
     state.realtimeFilters = readRealtimeFilters(event.target);
+    state.page = 1;
+    state.realtimeDetailKey = null;
     loadReport();
     return;
   }
@@ -3122,8 +3677,7 @@ function handleWorkspaceSubmit(event) {
     }
     state.range = { start, end };
     state.preset = "custom";
-    state.page = 1;
-    if (usesReportCursor(state.route)) resetVisitsPagination();
+    resetReportPagination();
     route({ hydrate: false });
     return;
   }
@@ -3257,7 +3811,8 @@ function openTrackingCode(id, notice = "") {
 
 function openSiteConfig(id) {
   const site = state.sites.find((item) => Number(item.id) === id);
-  if (!site) return;
+  if (!site || site.can_manage === false) return;
+  closeClearDataView();
   state.configSiteID = site.id;
   document.getElementById("config-site-name").value = site.name || "";
   document.getElementById("config-site-domain").value = site.domain || "";
@@ -3284,10 +3839,22 @@ function closeDialog(id) {
   if (dialog?.open) dialog.close();
 }
 
+async function writeSite(url, options) {
+  try {
+    const result = await api(url, options);
+    return {site: result.site || result, notice: ""};
+  } catch (error) {
+    // 数据库已提交时沿用服务端返回的网站，避免重复创建或再次重置密钥。
+    if (!state.initialized) throw error;
+    if (error.body?.error !== "site_cache_pending" || !error.body.site?.id) throw error;
+    return {site: error.body.site, notice: error.message};
+  }
+}
+
 async function addSite(event) {
   event.preventDefault();
   await siteDialogRequest("add-site-dialog", async () => {
-    const payload = await api("/api/admin/sites", {
+    const {site, notice} = await writeSite("/api/admin/sites", {
       method: "POST",
       body: JSON.stringify({
         name: document.getElementById("new-site-name").value.trim(),
@@ -3295,13 +3862,12 @@ async function addSite(event) {
         timezone: document.getElementById("new-site-timezone").value,
       }),
     });
-    const site = payload.site || payload;
     if (!site?.id) throw new Error("网站创建响应格式异常");
     state.sites.push(site);
     event.target.reset();
     setTimezoneValue("new-site-timezone", "Asia/Shanghai");
     closeDialog("add-site-dialog");
-    toast("网站已添加");
+    toast(notice || "网站已添加", Boolean(notice));
     if (!state.site) selectSite(Number(site.id));
     if (state.route === "sites") route({ hydrate: false });
     else populateSiteChrome();
@@ -3312,7 +3878,7 @@ async function saveSite(event) {
   event.preventDefault();
   const id = state.configSiteID;
   await siteDialogRequest("site-config-dialog", async () => {
-    const payload = await api(`/api/admin/sites/${id}`, {
+    const {site, notice} = await writeSite(`/api/admin/sites/${id}`, {
       method: "PUT",
       body: JSON.stringify({
         name: document.getElementById("config-site-name").value.trim(),
@@ -3320,9 +3886,10 @@ async function saveSite(event) {
         timezone: document.getElementById("config-site-timezone").value,
       }),
     });
-    replaceSite(payload);
+    if (Number(site.id) !== Number(id)) throw new Error("网站设置已提交，请刷新网站列表确认结果");
+    replaceSite(site);
     closeDialog("site-config-dialog");
-    toast("网站设置已保存");
+    toast(notice || "网站设置已保存", Boolean(notice));
     if (state.route === "sites") route({ hydrate: false });
   });
 }
@@ -3341,7 +3908,7 @@ const SITE_ACTIONS = {
 function openSiteAction(operation, siteID) {
   const site = state.sites.find((item) => Number(item.id) === Number(siteID));
   const dialog = document.getElementById("site-action-dialog");
-  if (!site || dialog.open) return;
+  if (!site || site.can_manage === false || dialog.open) return;
   const action = SITE_ACTIONS[operation];
   dialog.dataset.operation = operation;
   dialog.dataset.siteId = String(site.id);
@@ -3363,11 +3930,11 @@ function submitSiteAction(event) {
 }
 
 async function resetSiteKey(id) {
-  const site = await api(`/api/admin/sites/${id}/rotate-key`, { method: "POST" });
+  const {site, notice} = await writeSite(`/api/admin/sites/${id}/rotate-key`, { method: "POST" });
   if (Number(site.id) !== id || !site.public_key) throw new Error("无法读取新密钥，请刷新网站列表并重新获取统计代码");
   replaceSite(site);
   closeDialog("site-action-dialog");
-  openTrackingCode(id, "密钥已重置，请将新代码替换到网站上。");
+  openTrackingCode(id, ["密钥已重置，请将新代码替换到网站上。", notice].filter(Boolean).join(" "));
 }
 
 async function deleteSite(id) {
@@ -3390,134 +3957,153 @@ async function deleteSite(id) {
 
 function syncClearDataButton(site) {
   const button = document.getElementById("open-clear-site-data");
-  if (!button) return;
-  button.disabled = false;
-  button.textContent = site?.clearing_at ? "继续清空" : "清空数据";
+  if (button) button.textContent = site?.clearing_at ? "查看清空进度" : "清空数据";
 }
 
-function openClearSiteData() {
-  const site = state.sites.find((item) => Number(item.id) === Number(state.configSiteID));
-  if (!site) return;
-  state.clearDataSiteID = site.id;
-  state.clearDataJob = null;
+function stopClearDataPolling(view = state.clearDataView) {
+  if (!view) return;
+  view.read?.abort();
+  view.read = null;
+  window.clearTimeout(view.timer);
+}
+
+function closeClearDataView() {
+  if (!state.clearDataView) return;
   stopClearDataPolling();
+  state.clearDataView = null;
+  const dialog = document.getElementById("clear-site-data-dialog");
+  dialog.removeAttribute("aria-busy");
+  if (dialog.open) dialog.close();
+}
+
+function currentClearDataView(view) {
+  return view && state.clearDataView === view && !state.settingsSuspended && document.getElementById("clear-site-data-dialog").open;
+}
+
+function openClearSiteData(id, manage = false) {
+  const site = state.sites.find((item) => Number(item.id) === Number(id));
+  if (!site) return;
+  closeClearDataView();
+  const view = {site, manage: manage && site.can_manage !== false, job: null, following: Boolean(site.clearing_at), submitting: false};
+  state.clearDataView = view;
+  document.getElementById("clear-site-data-title").textContent = view.manage ? "清空统计数据" : "清空进度";
   document.getElementById("clear-data-site-name").textContent = site.name;
-  const confirmation = document.getElementById("clear-data-confirmation");
-  confirmation.value = "";
-  confirmation.placeholder = site.domain || "";
-  document.getElementById("clear-data-progress").hidden = true;
-  document.getElementById("clear-data-status").textContent = "等待执行";
-  document.getElementById("clear-data-count").textContent = "已处理 0 条";
-  document.getElementById("confirm-clear-site-data").disabled = false;
+  document.getElementById("clear-data-confirmation").placeholder = site.domain;
+  document.getElementById("clear-data-count").textContent = "";
+  document.getElementById("clear-data-pause").hidden = true;
   closeDialog("site-config-dialog");
   openDialog("clear-site-data-dialog");
-  confirmation.focus();
+  return readClearDataJob(view);
+}
+
+function clearDataConfirmation(view, enabled) {
+  view.canSubmit = enabled;
+  const input = document.getElementById("clear-data-confirmation");
+  const button = document.getElementById("confirm-clear-site-data");
+  input.value = "";
+  input.disabled = button.disabled = !enabled;
+  document.getElementById("clear-data-fields").hidden = button.hidden = !enabled;
+  button.textContent = view.job?.status === "failed" ? "确认重试清空" : "清空统计数据";
+}
+
+async function readClearDataJob(view, jobID) {
+  if (!currentClearDataView(view) || view.submitting) return;
+  stopClearDataPolling(view);
+  const controller = new AbortController();
+  view.read = controller;
+  const status = document.getElementById("clear-data-status");
+  document.getElementById("refresh-clear-data").hidden = true;
+  if (!jobID) {
+    clearDataConfirmation(view, false);
+    status.textContent = "正在读取清空进度";
+  }
+  try {
+    const response = await apiResponse(`/api/admin/sites/${view.site.id}/clear-data/${jobID || "latest"}`, {signal: controller.signal});
+    const empty = !jobID && response.status === 204;
+    const job = empty ? null : await response.json();
+    if (controller.signal.aborted || !currentClearDataView(view)) return;
+    if (!empty && (!job || (jobID && job.id !== jobID))) throw new Error("清空任务响应无效");
+    showClearDataJob(view, job);
+  } catch (error) {
+    if (error.auth || controller.signal.aborted || !currentClearDataView(view)) return;
+    clearDataConfirmation(view, false);
+    status.textContent = error.message;
+    document.getElementById("clear-data-count").textContent = "";
+    document.getElementById("clear-data-pause").hidden = true;
+    document.getElementById("refresh-clear-data").hidden = false;
+    if (jobID && ![403, 404].includes(error.status)) {
+      view.timer = window.setTimeout(() => readClearDataJob(view, jobID), 3000);
+    }
+  }
+}
+
+function showClearDataJob(view, job) {
+  const labels = {preparing: "正在准备清空", scheduled: "等待执行", running: "正在清空", failed: "清空失败", complete: "清空完成"};
+  if (job && (!(job.id > 0) || Number(job.site_id) !== Number(view.site.id) || !Object.hasOwn(labels, job.status))) {
+    throw new Error("清空任务响应无效");
+  }
+  view.job = job;
+  const active = ["preparing", "scheduled", "running"].includes(job?.status);
+  const failed = job?.status === "failed";
+  document.getElementById("clear-data-status").textContent = job ? labels[job.status] : "暂无清空任务";
+  document.getElementById("clear-data-count").textContent = job ? `已处理 ${number(job.deleted_rows)} 条` : "";
+  document.getElementById("clear-data-pause").hidden = !active;
+  if (active || failed) view.following = true;
+  clearDataConfirmation(view, view.manage && (failed || !job || (job.status === "complete" && !view.following)));
+  if (job) {
+    const wasPaused = Boolean(view.site.clearing_at);
+    view.site.clearing_at = job.status === "complete" ? null : job.created_at;
+    if (wasPaused && !view.site.clearing_at) completeSiteDataClear(view.site.id);
+    else if (!wasPaused && view.site.clearing_at && state.route === "sites") loadSiteMetrics(view.site.id);
+  }
+  if (active) view.timer = window.setTimeout(() => readClearDataJob(view, job.id), 1000);
 }
 
 async function submitClearSiteData(event) {
   event.preventDefault();
+  const view = state.clearDataView;
+  if (!currentClearDataView(view) || !view.canSubmit || view.submitting) return;
   const dialog = document.getElementById("clear-site-data-dialog");
-  if (dialog.getAttribute("aria-busy") === "true") return;
-  const site = state.sites.find((item) => Number(item.id) === Number(state.clearDataSiteID));
-  const confirmation = document.getElementById("clear-data-confirmation").value.trim();
   const errorNode = dialog.querySelector(".form-error");
-  errorNode.textContent = "";
-  if (!site) {
-    errorNode.textContent = "网站不存在或已被删除";
-    return;
-  }
-  if (confirmation.toLowerCase() !== String(site.domain || "").trim().toLowerCase()) {
+  const confirmation = document.getElementById("clear-data-confirmation").value.trim();
+  if (confirmation.toLowerCase() !== view.site.domain.trim().toLowerCase()) {
     errorNode.textContent = "请输入完整网站域名以确认清空";
     return;
   }
-  const button = document.getElementById("confirm-clear-site-data");
+  const body = {confirmation};
+  if (view.job?.status === "failed") body.retry_job_id = view.job.id;
+  view.submitting = true;
+  view.following = true;
   dialog.setAttribute("aria-busy", "true");
+  const button = document.getElementById("confirm-clear-site-data");
   button.disabled = true;
   button.textContent = "正在提交";
+  errorNode.textContent = "";
   try {
-    const job = await api(`/api/admin/sites/${site.id}/clear-data`, {
-      method: "POST",
-      body: JSON.stringify({ confirmation }),
-    });
-    site.clearing_at = job.created_at || new Date().toISOString();
-    if (state.route === "sites") loadSiteMetrics(site.id);
-    syncClearDataButton(site);
-    document.getElementById("clear-data-progress").hidden = false;
-    renderClearDataJob(job);
-    pollClearDataJob(job.id);
+    const job = await api(`/api/admin/sites/${view.site.id}/clear-data`, {method: "POST", body: JSON.stringify(body)});
+    if (!currentClearDataView(view)) return;
+    if (!job?.id) throw new Error("未收到清空任务编号");
+    showClearDataJob(view, job);
+    return;
   } catch (error) {
-    dialog.removeAttribute("aria-busy");
-    button.disabled = false;
-    button.textContent = "清空统计数据";
+    if (error.auth || !currentClearDataView(view)) return;
     errorNode.textContent = error.message;
+    if (error.status === 403) view.manage = false;
+  } finally {
+    view.submitting = false;
+    if (state.clearDataView === view) dialog.removeAttribute("aria-busy");
   }
+  // 响应丢失时只读取最近的任务，不自动重发清空请求。
+  return readClearDataJob(view);
 }
 
-function renderClearDataJob(job) {
-  const status = {
-    scheduled: "等待执行",
-    running: "正在清空",
-    complete: "清空完成",
-    failed: "清空失败",
-  }[job.status] || "处理中";
-  document.getElementById("clear-data-status").textContent = status;
-  document.getElementById("clear-data-count").textContent = `已处理 ${number(job.deleted_rows)} 条`;
-}
-
-function pollClearDataJob(jobID) {
-  stopClearDataPolling();
-  state.clearDataTimer = window.setTimeout(async () => {
-    try {
-      const job = await api(`/api/admin/sites/${state.clearDataSiteID}/clear-data/${jobID}`);
-      state.clearDataJob = job;
-      renderClearDataJob(job);
-      if (job.status === "complete") {
-        completeSiteDataClear();
-        return;
-      }
-      if (job.status === "failed") {
-        failSiteDataClear();
-        return;
-      }
-      pollClearDataJob(jobID);
-    } catch (error) {
-      if (error.auth) return;
-      document.getElementById("clear-data-status").textContent = "状态读取失败，正在重试";
-      state.clearDataTimer = window.setTimeout(() => pollClearDataJob(jobID), 2000);
-    }
-  }, 1000);
-}
-
-function stopClearDataPolling() {
-  window.clearTimeout?.(state.clearDataTimer);
-  state.clearDataTimer = null;
-}
-
-function completeSiteDataClear() {
-  stopClearDataPolling();
-  const site = state.sites.find((item) => Number(item.id) === Number(state.clearDataSiteID));
-  if (site) site.clearing_at = null;
-  if (Number(state.site?.id) === Number(state.clearDataSiteID)) state.site.clearing_at = null;
-  const dialog = document.getElementById("clear-site-data-dialog");
-  dialog.removeAttribute("aria-busy");
-  closeDialog("clear-site-data-dialog");
-  toast("站点统计数据已清空");
-  if (state.route === "sites") loadSiteMetrics(state.clearDataSiteID);
-  else if (ROUTES[state.route].type === "report" && Number(state.site?.id) === Number(state.clearDataSiteID)) {
+function completeSiteDataClear(siteID) {
+  if (state.route === "sites") loadSiteMetrics(siteID);
+  else if (ROUTES[state.route].type === "report" && Number(state.site?.id) === Number(siteID)) {
     stopReportRequest();
     state.payloadKey = "";
     loadReport();
   }
-}
-
-function failSiteDataClear() {
-  stopClearDataPolling();
-  const dialog = document.getElementById("clear-site-data-dialog");
-  dialog.removeAttribute("aria-busy");
-  dialog.querySelector(".form-error").textContent = "清空任务执行失败，可再次提交重试";
-  const button = document.getElementById("confirm-clear-site-data");
-  button.disabled = false;
-  button.textContent = "重新清空";
 }
 
 async function siteDialogRequest(id, request, pendingLabel = "正在保存…") {
@@ -3750,7 +4336,7 @@ function panelHeading(title, subtitle) {
   return `<div class="panel-title"><div><h2>${escapeHtml(title)}</h2><span>${escapeHtml(subtitle)}</span></div></div>`;
 }
 
-function todayTrafficTable(values) {
+function todayTrafficTable(values, missing = {}) {
   const rows = [
     ["today", "今日", values.today],
     ["yesterday", "昨日", values.yesterday],
@@ -3765,9 +4351,14 @@ function todayTrafficTable(values) {
     ["bounce_rate", "跳出率", "percent"],
     ["avg_duration", "平均访问时长", "duration"],
   ];
+  const gaps = new Map();
+  for (const [key, label] of rows) {
+    const reason = missing[`overview.${key}`];
+    if (reason) gaps.set(reason, [...(gaps.get(reason) || []), label]);
+  }
   return `<div class="today-traffic-grid"><div class="today-traffic-grid-head"><span>时间</span>${columns.map(([, label, , short]) => `<span>${escapeHtml(short || label)}</span>`).join("")}</div>
     ${rows.map(([key, label, data]) => `<div class="today-traffic-grid-row" data-traffic-row="${key}"><span class="today-traffic-period">${escapeHtml(label)}</span>${columns.map(([field, label, type]) => `<div class="today-traffic-value" data-field="${field}"><span>${escapeHtml(label)}</span><strong>${trafficValue(field === "bounce_rate" && !data?.bounce_rate_available ? null : data?.[field], type)}</strong></div>`).join("")}</div>`).join("")}
-  </div><div class="traffic-metric-note"><span><b>UV</b>按匿名访客 ID 去重</span><span><b>IP</b>按网络出口地址去重</span><span><b>访问次数</b>按 30 分钟无活动分会话</span></div>`;
+  </div><div class="traffic-metric-note"><span><b>UV</b>按匿名访客 ID 去重</span><span><b>IP</b>按网络出口地址去重</span><span><b>访问次数</b>按 30 分钟无活动分会话</span></div>${[...gaps].map(([reason, labels]) => unavailableNote(reason, labels.join("、"))).join("")}`;
 }
 
 function trafficValue(value, type) {
@@ -3787,19 +4378,61 @@ function durationClock(seconds) {
   return `${minutes} 分 ${remainder} 秒`;
 }
 
-function reportPagination(count, route, total) {
-  if (!isPaginatedReport(route.report)) {
-    return count ? `<div class="pagination"><span>显示 ${number(count)} 条${route.report === "spider" ? " · 最多 100 条" : ""}</span></div>` : "";
+function paginationCount(summary) {
+  return `<div class="pagination"><span class="pagination-summary">${escapeHtml(summary)}</span></div>`;
+}
+
+function emptyPageNotice(hasNext) {
+  return `<div class="table-empty-state"><strong>本页没有匹配记录</strong><span>${hasNext ? "仍有明细可继续查询。" : "可返回之前的页码，或调整筛选条件。"}</span></div>`;
+}
+
+function reportPageCount(total) {
+  return Number.isSafeInteger(total) && total >= 0 ? Math.max(1, Math.ceil(total / REPORT_PAGE_SIZE)) : null;
+}
+
+function paginationBar({scope, label, page, pages, summary, className, hasPrevious, hasNext, firstLink = false}) {
+  const max = Math.min(pages ?? MAX_REPORT_PAGE, MAX_REPORT_PAGE);
+  const previous = Math.min(max, (page || 1) - 1);
+  const button = (forward) => {
+    const name = forward ? "下一页" : firstLink ? "返回首页" : scope !== "visits" && previous < page - 1 ? `返回第 ${previous} 页` : "上一页";
+    const target = scope === "visits" ? (forward ? "next" : "previous") : forward ? page + 1 : previous;
+    return `<button class="outline-button pagination-arrow" type="button" title="${name}" aria-label="${name}" data-${scope}-page="${target}"${(forward ? hasNext : hasPrevious) ? "" : " disabled"}>${navIcon(forward ? "next" : firstLink ? "first" : "previous")}</button>`;
+  };
+  const position = page == null ? "当前页" : `第 ${number(page)}${pages != null && page <= pages ? ` / ${number(pages)}` : ""} 页`;
+  return `<nav class="pagination ${className}" data-pager="${scope}" aria-label="${escapeAttr(label)}分页">
+    <span class="pagination-summary">${escapeHtml(summary)}${pages > MAX_REPORT_PAGE ? ` · 最多可跳至第 ${MAX_REPORT_PAGE} 页` : ""}</span>
+    <div class="pagination-controls">${button(false)}<span class="pagination-position" aria-current="page">${position}</span>${button(true)}
+      <form class="pagination-jump" data-page-jump="${scope}" aria-label="${escapeAttr(label)}跳页">
+        <input type="number" inputmode="numeric" name="page" min="1" max="${max}" step="1" required autocomplete="off" placeholder="页码" aria-label="${escapeAttr(label)}目标页码" title="请输入 1 至 ${max} 的整数">
+        <button class="outline-button" type="submit">跳转</button>
+      </form>
+    </div></nav>`;
+}
+
+function numberedPagination({scope, label, count, total, page, prefix = "", unit = "条", className = "", truncated = false, hideSingle = false}) {
+  const pages = reportPageCount(total);
+  const hasPrevious = page > 1;
+  const hasNext = page < MAX_REPORT_PAGE && (pages == null ? count === REPORT_PAGE_SIZE : page < pages);
+  if (!hasPrevious && !hasNext) {
+    if (!count || hideSingle) return "";
+    return paginationCount(`${prefix}${truncated ? "已列出" : "共"} ${number(count)} ${unit}`);
   }
-  const previous = state.page > 1;
-  const next = state.page < MAX_REPORT_PAGE && count === REPORT_PAGE_SIZE && (total == null || state.page * REPORT_PAGE_SIZE < total);
-  if (!count && !previous) return "";
-  const first = (state.page - 1) * REPORT_PAGE_SIZE + 1;
-  const shown = count ? `第 ${number(first)}–${number(first + count - 1)} 条` : "此页无记录";
-  return `<nav class="pagination" aria-label="报表分页"><span>${shown}${total == null ? "" : ` · 共 ${number(total)} 条`}</span>
-    <button class="outline-button" type="button" data-report-page="${state.page - 1}"${previous ? "" : " disabled"}>上一页</button>
-    <button class="outline-button" type="button" data-report-page="${state.page + 1}"${next ? "" : " disabled"}>下一页</button>
-  </nav>`;
+  const first = (page - 1) * REPORT_PAGE_SIZE + 1;
+  const shown = count ? `第 ${number(first)}–${number(first + count - 1)} ${unit}` : "此页无记录";
+  const summary = `${prefix}${shown}${pages == null ? "" : ` · ${truncated ? "已列出" : "共"} ${number(total)} ${unit}`}`;
+  return paginationBar({scope, label, page, pages, summary, className, hasPrevious, hasNext});
+}
+
+function reportPagination(count, route, total, domain = "") {
+  if (!isPaginatedReport(route.report)) return count ? paginationCount(`显示 ${number(count)} 条${route.report === "spider" ? " · 最多 100 条" : ""}`) : "";
+  const label = domain ? `${domain} 下的域名` : route.label;
+  return numberedPagination({scope: "report", label, count, total, page: state.page, prefix: domain ? `${label} · ` : "",
+    className: domain ? "domain-child-pagination" : "report-pagination", hideSingle: Boolean(domain)});
+}
+
+function domainRootPagination(payload) {
+  return numberedPagination({scope: "root", label: "顶级域名", count: payload.domain_roots?.length || 0, total: payload.domain_roots_total,
+    page: payload.domain_root_page || state.rootPage, prefix: "顶级域名", unit: "个", className: "domain-root-pagination", truncated: payload.domain_roots_truncated});
 }
 
 function dimensionLabel(key) {
@@ -3845,6 +4478,7 @@ function unavailableNote(reason, label = "当前筛选") {
   if (!reason) return "";
   if (reason === "spider_rollup_building") return '<p class="metric-data-note" role="status">正在汇总已记录的蜘蛛访问，完成后自动显示。</p>';
   if (reason === "spider_retention") return '<p class="metric-data-note" role="status">所选日期已超出蜘蛛统计的保存周期。</p>';
+  if (reason === "spider_hot_unavailable") return '<p class="metric-data-note" role="status">暂时无法读取实时抓取数据，本时段尚无可展示的已落库记录。</p>';
   const detail = reason === "detail_coverage_unavailable" ? "该时段的明细覆盖不足" :
     reason === "joint_dimension_unavailable" ? "所选周期缺少该筛选组合的统计，可缩短日期范围或减少筛选条件" : "该时段缺少所需统计";
   return `<p class="metric-data-note" role="status">${escapeHtml(label)}的数据不可用。${detail}。</p>`;
@@ -3856,6 +4490,7 @@ function periodCountNote(coverage, rows, label = "所选周期") {
   const notes = [];
   if (coverage.state === "partial") notes.push("仅覆盖可追溯的数据");
   if (coverage.reason === "archived_ip") notes.push("独立 IP 包含历史归档估算");
+  else if (coverage.reason === "daily_cohort_estimate") notes.push("跨日新老访客按每日新增人数与周期 UV 估算");
   else if (coverage.accuracy === "estimated") notes.push("去重指标为估算值");
   if (rows?.some((row) => row.accuracy === "estimated")) notes.push("部分明细为估算值");
   if (!notes.length) return "";
@@ -3985,8 +4620,18 @@ async function apiResponse(url, options = {}) {
 }
 
 async function api(url, options) {
-  const response = await apiResponse(url, options);
-  return response.status === 204 ? {} : response.json();
+  // 登出时服务端可能已经提交写操作，但随后到达的响应不能恢复旧会话的界面。
+  const generation = state.sessionGeneration;
+  try {
+    const response = await apiResponse(url, options);
+    const result = response.status === 204 ? {} : await response.json();
+    if (generation === state.sessionGeneration) return result;
+  } catch (error) {
+    if (error.auth || generation === state.sessionGeneration) throw error;
+  }
+  const error = new Error("登录会话已结束");
+  error.auth = true;
+  throw error;
 }
 
 function readCookie(name) {

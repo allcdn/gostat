@@ -126,6 +126,7 @@ func (p cleanupPass) cleanupSite(ctx context.Context, siteID int64, today time.T
 		for _, table := range []string{"metric_identity_hours", "dimension_identity_days"} {
 			addSQL("ip_"+table, ipDays, "DELETE FROM "+table+" WHERE site_id=? AND kind='i' AND bucket_date<? LIMIT 5000", true)
 		}
+		addSQL("spider_event_ip", ipDays, `UPDATE spider_events SET ip_hash='' WHERE site_id=? AND event_time<? AND ip_hash<>'' LIMIT 5000`, false)
 	}
 	for _, entry := range []struct{ table, column string }{
 		{"page_leave_events", "received_at"},

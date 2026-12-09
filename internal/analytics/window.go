@@ -211,6 +211,63 @@ func (s *Store) dayHoursCovered(ctx context.Context, siteID int64, day time.Time
 	return covered, err
 }
 
+// 小时快照不能拆分；站点午夜和截止时刻两侧的非完整 UTC 小时均不能计入。
+func (s *Store) aggregateCardWindow(ctx context.Context, siteID int64, start, end time.Time) (Summary, error) {
+	var out Summary
+	hours, _ := fullHours(start, end)
+	if hours.Start.Before(hours.End) {
+		var first, last sql.NullTime
+		err := s.reader().QueryRowContext(ctx, `SELECT MIN(bucket_hour),MAX(bucket_hour),COALESCE(SUM(pv),0),
+			COALESCE(SUM(uv),0),COALESCE(SUM(ip),0),COALESCE(SUM(visits),0) FROM hourly_metrics
+			WHERE site_id=? AND bucket_hour>=? AND bucket_hour<?`, siteID, hours.Start, hours.End).
+			Scan(&first, &last, &out.PV, &out.UV, &out.IP, &out.Visits)
+		if err != nil {
+			return Summary{}, err
+		}
+		if s.hot != nil && !first.Valid {
+			hot, err := s.hot.ReadSiteAggregateRange(ctx, siteID, hours.Start, hours.End, start.Location().String(), "hour")
+			if err != nil {
+				return Summary{}, err
+			}
+			covered := len(hot.Points) > 0 && hot.PV > 0 && hot.UV > 0 && hot.IP > 0
+			for _, p := range hot.Points {
+				covered = covered && p.PV > 0 && p.UV > 0 && p.IP > 0 && !p.Start.Before(hours.Start) && !p.End.After(hours.End)
+			}
+			if covered {
+				out.PV, out.UV, out.IP, out.Visits, out.Sessions = hot.PV, hot.UV, hot.IP, hot.Visits, hot.Visits
+				out.Coverage = &Coverage{Start: hot.Points[0].Start, End: hot.Points[len(hot.Points)-1].End, State: "partial", Accuracy: "estimated", Reason: "redis_hot_fallback"}
+				return out, nil
+			}
+		}
+		if first.Valid {
+			out.Sessions = out.Visits
+			out.Coverage = &Coverage{Start: first.Time.UTC(), End: last.Time.UTC().Add(time.Hour), State: "partial", Accuracy: "estimated", Reason: "hourly_aggregate"}
+			return out, nil
+		}
+	}
+	out = emptySummary(start)
+	out.Coverage.Accuracy, out.Coverage.Reason = "unavailable", errDetailCoverage.Error()
+	return out, nil
+}
+
+func (s *Store) currentDayCard(ctx context.Context, siteID int64, start, end time.Time) (Summary, error) {
+	var out Summary
+	var updated time.Time
+	var closed, duration int64
+	err := s.reader().QueryRowContext(ctx, `SELECT pv,uv,ip,visits,new_visitors,old_visitors,sessions_closed,total_duration_ms,updated_at
+		FROM daily_metrics WHERE site_id=? AND bucket_date=? AND updated_at<?`, siteID, start.Format(dateLayout), end.UTC()).
+		Scan(&out.PV, &out.UV, &out.IP, &out.Visits, &out.NewVisitors, &out.OldVisitors, &closed, &duration, &updated)
+	if err == sql.ErrNoRows {
+		return s.aggregateCardWindow(ctx, siteID, start, end)
+	}
+	if err != nil {
+		return Summary{}, err
+	}
+	out.Sessions, out.AvgDuration = out.Visits, averageDuration(duration, closed)
+	out.Coverage = &Coverage{Start: start, End: updated.UTC(), State: "partial", Accuracy: "estimated", Reason: "hll_estimate"}
+	return out, nil
+}
+
 func (s *Store) cardSummary(ctx context.Context, siteID int64, start, end time.Time) (Summary, error) {
 	if !end.After(start) {
 		return emptySummary(start), nil
@@ -218,11 +275,10 @@ func (s *Store) cardSummary(ctx context.Context, siteID int64, start, end time.T
 	// 日表按站点民用日期索引，即使调用方传入的是同一截止时刻的 UTC 表示。
 	end = end.In(start.Location())
 	if s.hllOnly {
-		endDay := dateAt(end, start.Location())
-		if !end.Equal(endDay) {
-			endDay = endDay.AddDate(0, 0, 1)
+		if !end.Equal(dateAt(end, start.Location())) {
+			return s.aggregateCardWindow(ctx, siteID, start, end)
 		}
-		return s.periodSummary(ctx, siteID, start, endDay, nil, false)
+		return s.periodSummary(ctx, siteID, start, end, nil, false)
 	}
 	s, release, err := s.readSnapshot(ctx)
 	if err != nil {

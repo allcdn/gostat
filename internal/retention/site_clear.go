@@ -55,6 +55,13 @@ func (s Service) clearSiteData(ctx context.Context) error {
 		}
 	}()
 
+	// 已删除站点没有管理员重试入口；保留现存站点的手动重试流程。
+	if _, err := conn.ExecContext(ctx, `UPDATE site_data_clear_jobs AS j SET status='scheduled',
+		attempt_count=attempt_count+1,error_text=NULL,started_at=NULL,finished_at=NULL
+		WHERE status='failed' AND finished_at<=UTC_TIMESTAMP(3)-INTERVAL 1 MINUTE
+		AND NOT EXISTS (SELECT 1 FROM sites WHERE id=j.site_id) ORDER BY finished_at,id LIMIT 1`); err != nil {
+		return err
+	}
 	job, found, err := mariadb.ClaimSiteDataClearJob(ctx, conn)
 	if err != nil || !found {
 		return err

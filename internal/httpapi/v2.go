@@ -113,7 +113,7 @@ func (s *Server) serveV2Report(w http.ResponseWriter, r *http.Request, kind stri
 		}
 		prepareReportResponse(&report, base)
 		raw, err := json.Marshal(report)
-		return reportcache.Value{At: report.UpdatedAt, Data: raw}, len(report.Unavailable) == 0 && report.Coverage.Reason != "spider_rollup_lag", err
+		return reportcache.Value{At: report.UpdatedAt, Data: raw}, reportSnapshotEligible(&report), err
 	}
 	var value reportcache.Value
 	status := reportcache.Bypass
@@ -128,6 +128,21 @@ func (s *Server) serveV2Report(w http.ResponseWriter, r *http.Request, kind stri
 	}
 	w.Header().Set("X-Gostat-Cache", status)
 	writeReportJSON(w, r, value.Data)
+}
+
+func reportSnapshotEligible(report *analytics.Report) bool {
+	if report.Type == analytics.ReportTrend && len(report.Warnings) > 0 {
+		return false
+	}
+	if report.Coverage.Reason == "spider_rollup_lag" {
+		return false
+	}
+	if len(report.Unavailable) == 0 {
+		return true
+	}
+	// 昨日同刻没有明细时，已查证的概况和该缺口可以共用同一截止时间；其他缺失仍需回源。
+	return report.Type == analytics.ReportOverview && report.Overview != nil && len(report.Unavailable) == 1 &&
+		report.Unavailable["overview.yesterday_at_now"] == "detail_coverage_unavailable"
 }
 
 func prepareReportResponse(report *analytics.Report, base string) {
@@ -157,6 +172,8 @@ func reportError(w http.ResponseWriter, r *http.Request, report string, err erro
 		jsonError(w, http.StatusGatewayTimeout, "report_timeout", "报表查询超时")
 	case errors.Is(err, analytics.ErrDateRangeTooLong):
 		jsonError(w, http.StatusBadRequest, "date_range_too_large", "日期范围过大")
+	case errors.Is(err, analytics.ErrPageSeekUnavailable):
+		jsonError(w, http.StatusUnprocessableEntity, "page_seek_unavailable", "在可读取的明细和扫描上限内无法定位指定页")
 	case errors.Is(err, analytics.ErrInvalidDateRange), errors.Is(err, analytics.ErrInvalidSort),
 		errors.Is(err, analytics.ErrPageOutOfRange), errors.Is(err, analytics.ErrInvalidFilter):
 		jsonError(w, http.StatusBadRequest, "invalid_filter", "报表筛选条件无效")
@@ -185,7 +202,14 @@ func (s *Server) v2Filter(r *http.Request, site domain.Site) (analytics.Filter, 
 		end = today.Format("2006-01-02")
 	}
 	pageSize, _ := strconv.Atoi(r.URL.Query().Get("page_size"))
-	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+	page, err := parsePageParam(r.URL.Query().Get("page"))
+	if err != nil {
+		return analytics.Filter{}, "", err
+	}
+	rootPage, err := parsePageParam(r.URL.Query().Get("root_page"))
+	if err != nil {
+		return analytics.Filter{}, "", err
+	}
 	windowText := r.URL.Query().Get("window")
 	if windowText == "" {
 		windowText = r.URL.Query().Get("realtime_window")
@@ -216,8 +240,20 @@ func (s *Server) v2Filter(r *http.Request, site domain.Site) (analytics.Filter, 
 		IP:          r.URL.Query().Get("ip"),
 		VisitorType: r.URL.Query().Get("visitor_type"),
 		Keyword:     r.URL.Query().Get("keyword"),
+		RootDomain:  r.URL.Query().Get("root_domain"),
 		Cursor:      r.URL.Query().Get("cursor"),
-		Page:        page, PageSize: pageSize, Now: now,
+		Page:        page, RootPage: rootPage, PageSize: pageSize, Now: now,
 		Window: window,
 	}, r.URL.Query().Get("compare"), nil
+}
+
+func parsePageParam(value string) (int, error) {
+	if value == "" {
+		return 0, nil
+	}
+	page, err := strconv.ParseUint(value, 10, strconv.IntSize-1)
+	if err != nil || page == 0 {
+		return 0, analytics.ErrInvalidFilter
+	}
+	return int(page), nil
 }

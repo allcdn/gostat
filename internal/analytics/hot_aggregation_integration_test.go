@@ -36,8 +36,9 @@ func TestRedisAggregationReports(t *testing.T) {
 	prefix := fmt.Sprintf("gostat:test:%d", time.Now().UnixNano())
 	hot := hotstats.New(client, hotstats.Options{Prefix: prefix, DetailTTL: time.Hour, DedupeTTL: time.Hour})
 	now := time.Now().UTC().Truncate(time.Second)
+	publicKey := fmt.Sprintf("%032x", time.Now().UnixNano())
 	result, err := db.DB().ExecContext(ctx, `INSERT INTO sites(name,domain,timezone,public_key,created_at,updated_at)
-		VALUES(?,?,?,?,?,?)`, "hot analytics", "hot-analytics.test", "UTC", fmt.Sprintf("%032x", now.UnixNano()), now, now)
+		VALUES(?,?,?,?,?,?)`, "hot analytics", "hot-analytics.test", "UTC", publicKey, now, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -59,7 +60,7 @@ func TestRedisAggregationReports(t *testing.T) {
 		SiteID: siteID, SiteTimezone: "UTC", EventID: "event-1", PageViewID: "view-1",
 		VisitorKey: "visitor-1", SessionKey: "session-1", Time: now,
 		URL: "https://hot-analytics.test/page", Path: "https://hot-analytics.test/page",
-		Host: "hot-analytics.test", Title: "页面标题", SourceType: "search", SearchEngine: "Google",
+		Host: "https://hot-analytics.test/page", Title: "页面标题", SourceType: "search", SearchEngine: "Google",
 		SearchKeyword: "go", Device: "desktop", OS: "Linux", Browser: "Chrome",
 		IPHash: "ip-1", IPAddress: "192.0.2.1", Country: "中国", Region: "上海", City: "上海", ISP: "测试",
 	}
@@ -81,6 +82,14 @@ func TestRedisAggregationReports(t *testing.T) {
 	if err := hot.ApplyPageLeave(ctx, hotstats.Event{SiteID: siteID, SiteTimezone: "UTC", EventID: "leave-1", SessionKey: "session-1", Time: now.Add(time.Second), DurationMS: 1200}); err != nil {
 		t.Fatal(err)
 	}
+	day := now.Format(dateLayout)
+	preloadStore := NewWithBaseURL(db.DB(), "https://hot-analytics.test").EnableHLLOnly().WithHotReader(hot)
+	preloadTrend, err := preloadStore.V2Report(ctx, ReportTrend, Filter{
+		SiteID: siteID, Timezone: "UTC", Start: day, End: day, Now: now.Add(time.Minute), Granularity: "day",
+	})
+	if err != nil || preloadTrend.Summary.PV != 2 || preloadTrend.Summary.UV != 2 || preloadTrend.Coverage.Reason != "redis_hot_fallback" {
+		t.Fatalf("pre-flush trend=%+v err=%v", preloadTrend, err)
+	}
 	flusher := hotstats.NewFlusher(client, db.DB(), prefix)
 	flusher.SetTiming(0, 0)
 	if _, err := flusher.FlushOnce(ctx); err != nil {
@@ -92,7 +101,6 @@ func TestRedisAggregationReports(t *testing.T) {
 		t.Fatal("site HLL estimates were not persisted")
 	}
 	store := NewWithBaseURL(db.DB(), "https://hot-analytics.test").EnableHLLOnly().WithHotReader(hot)
-	day := now.Format(dateLayout)
 	filter := Filter{SiteID: siteID, Timezone: "UTC", Start: day, End: day, Now: now.Add(time.Hour), Granularity: "day"}
 	trend, err := store.V2Report(ctx, ReportTrend, filter)
 	if err != nil {
@@ -123,6 +131,9 @@ func TestRedisAggregationReports(t *testing.T) {
 		t.Fatalf("realtime=%+v err=%v", realtime, err)
 	}
 	for _, row := range realtime.Rows {
+		if row.Host != "hot-analytics.test" {
+			t.Fatalf("realtime host=%q row=%+v", row.Host, row)
+		}
 		if row.VisitorType != "new" {
 			t.Fatalf("realtime visitor type=%q row=%+v", row.VisitorType, row)
 		}

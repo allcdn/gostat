@@ -6,11 +6,15 @@
 
 生产默认启用 `GOSTAT_REDIS_AGGREGATION=true`。采集端只从 Redis 站点目录读取公开站点配置并执行 `XADD`，不打开 MariaDB 事务；消费者通过一个 Lua 调用完成事件去重、日/小时计数、维度 HLL、会话和 IP 日聚合。后台 Flusher 默认每 `1m` 将 Redis 累计快照覆盖写入 `daily_metrics`、`hourly_metrics`、`dimension_daily`、`ip_daily` 和 `metric_hll_days`。
 
-- Redis 必须启用 AOF，建议 `appendfsync everysec` 和 `maxmemory-policy noeviction`；生产启动会校验 AOF。
-- `GOSTAT_REDIS_DETAIL_TTL` 默认 `72h`，控制会话、最近访问明细和当次实时 HLL 的可回查范围。
+- Redis 必须启用 AOF，建议 `appendfsync everysec`。允许 Redis 淘汰热数据时可使用 `allkeys-lfu`，但必须接受实时明细或未消费事件可能缺失；生产启动会校验 AOF，不会把淘汰策略描述为无损持久化。
+- 如果需要保证采集队列和当日热聚合不因内存淘汰而丢失，关键 Redis 应使用独立实例和 `maxmemory-policy noeviction`，`allkeys-lfu` 只用于报表等可重算缓存。单实例同时承载采集队列和缓存时，Flusher 会跳过已缺失的热 Key，避免空值覆盖 MariaDB，但不能恢复已淘汰的事件。
+- `GOSTAT_REDIS_DETAIL_TTL` 默认 `24h`，控制会话、最近访问明细、搜索索引和访客首次兜底的可回查范围。
+- `GOSTAT_REDIS_AGGREGATE_TTL` 默认 `6h`，控制热聚合快照等待 Flusher 持久化的窗口；`GOSTAT_REDIS_DEDUPE_TTL` 默认 `1h`，控制事件幂等键占用。
+- 程序启动时会分批扫描并归一化已有 `gostat:*` Key 的 TTL，避免配置变更后旧 Key 继续保留原来的长 TTL。
 - 跨日 UV/IP 在 Redis 明细仍存在时通过 `PFCOUNT` 合并；超过明细周期后使用每日估算上界，并在 API 中标记 `estimated`。
 - MariaDB 不再接收新采集的逐 PV `page_views`、`sessions` 和身份明细。旧表只保留历史兼容数据和清理流程。
 - Flusher 采用累计快照覆盖更新，重复执行不会重复累加；MariaDB 暂不可用时 Redis 脏索引保留并重试。
+- Redis 发生淘汰后，热报表会在 `coverage` 和 `warnings` 中标记为部分覆盖；运行状态会显示 `maxmemory-policy`、已用内存和 `evicted_keys`。
 
 截至 2026-12-08，Redis 热聚合、站点缓存、Lua 原子写入、HLL Flusher、实时/会话/IP/蜘蛛读取和 MariaDB 10.11/12.3 集成路径已通过本地隔离回归。尚未完成目标生产硬件的 24 小时千万 PV、15 分钟十倍突发、Redis AOF 重载和 Flusher 故障演练，因此不能宣称已经达到千万级生产容量。
 
@@ -213,6 +217,12 @@ MariaDB 10.11.19 和 12.3.4 均在全新卷上通过完整集成套件，覆盖�
 | 近 30 天来源分类 | 51.8 |
 
 `ANALYZE FORMAT=JSON` 显示，`2026-11-09` 至 `2026-12-08` 的 30 天汇总只访问对应的 29 个日分区，数据库汇总耗时 0.09 ms。日分区比月分区的分区元数据更多，本次开发样本比月分区版本增加约 1 至 15 ms；该数据规模不足以判定生产开销。请求数少、数据只有约 45 天，不是 P95/P99、写入吞吐或生产容量证明。每日一千万 PV、15 分钟十倍突发、目标数据量首次分区重建和大表清理并发仍需在目标硬件验收。
+
+### 昨日同刻缺明细时的概况（2026-12-09）
+
+昨日全日聚合可用，但没有足够的小时或明细数据时，只能报告“昨日此时”不可用。过去这一行缺数会让整份概况绕过 Redis。现在仅当它是精简概况的唯一缺口，且原因为 `detail_coverage_unavailable` 时，按已有 30 秒快照策略复用全部正文，包括缺失标记和原截止时间。无额外缓存键或数据表；权限校验、日期和保存策略失效规则不变。其他缺口、查询错误、实时访客、IP 和会话明细不适用这条例外。
+
+本地开发站按 `Asia/Shanghai` 选择 2026-11-10 至 2026-12-09，汇总为 48,885 PV。改动前连续三次为 `bypass`。开发服务重启后第一组为 682/12/11 ms；另做三轮，每轮让快照自然过期。三轮的 `miss` 分别为 39、45、47 ms，紧接的两次 `hit` 分别为 11/9、8/7、12/11 ms（回源中位数 45 ms，命中中位数 10 ms）。逐轮核对三份响应的 SHA-256 一致，都保留原截止时间和“昨日此时”的缺口。同期运行集成套件，此处是缓存行为复核，不是生产首读延迟、P95 或容量指标。
 
 ## 生产验收
 

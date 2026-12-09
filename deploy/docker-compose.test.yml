@@ -34,7 +34,8 @@ services:
     volumes:
       - ..:/src
     # 先由单个进程完成共享测试库的首次分区迁移，避免并行包在重建大表时争用迁移锁。
-    command: ["sh", "-c", "go test -count=1 -tags=integration ./internal/repository/mariadb -run '^TestDatabasePartitionLayoutAndMaintenance$' && go test -tags=integration ./..."]
+    # 各包共享一套隔离数据库，串行运行避免报表测试与建库迁移相互等待。
+    command: ["sh", "-c", "go test -count=1 -tags=integration ./internal/repository/mariadb -run '^TestDatabasePartitionLayoutAndMaintenance$' && go test -count=1 -p 1 -timeout 30m -tags=integration ./..."]
     depends_on:
       db:
         condition: service_healthy

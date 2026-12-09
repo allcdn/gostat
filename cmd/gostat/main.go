@@ -105,11 +105,10 @@ func run(production bool) error {
 	if err := queue.EnsureGroup(startupCtx); err != nil {
 		return fmt.Errorf("create redis consumer group: %w", err)
 	}
-	sites, err := store.AllSiteConfigs(startupCtx)
-	if err != nil {
-		return fmt.Errorf("load site cache: %w", err)
+	refreshSites := func(ctx context.Context) error {
+		return store.RefreshSiteConfigs(ctx, queue.ReplaceSiteCache)
 	}
-	if err := queue.ReplaceSiteCache(startupCtx, sites); err != nil {
+	if err := refreshSites(startupCtx); err != nil {
 		return fmt.Errorf("warm site cache: %w", err)
 	}
 	geoResolver := geo.New(cfg.GeoIPDBPath)
@@ -123,7 +122,11 @@ func run(production bool) error {
 	var hotStore *hotstats.Store
 	var flusher *hotstats.Flusher
 	if cfg.RedisAggregation {
-		hotStore = hotstats.New(queue.Client(), hotstats.Options{DetailTTL: cfg.RedisDetailTTL})
+		hotStore = hotstats.New(queue.Client(), hotstats.Options{
+			DetailTTL:    cfg.RedisDetailTTL,
+			AggregateTTL: cfg.RedisAggregateTTL,
+			DedupeTTL:    cfg.RedisDedupeTTL,
+		})
 		flusher = hotstats.NewFlusher(queue.Client(), store.DB(), "gostat").SetTiming(5*time.Second, cfg.RedisFlushInterval)
 	}
 	consumer := worker.Consumer{Store: store, Hot: hotStore}
@@ -140,7 +143,18 @@ func run(production bool) error {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		queue.RunSiteCacheRefresh(rootCtx, store.AllSiteConfigs)
+		queue.RunSiteCacheRefresh(rootCtx, refreshSites)
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		err := queue.NormalizeTTLs(rootCtx, redisrepo.TTLPolicy{
+			DetailTTL: cfg.RedisDetailTTL, AggregateTTL: cfg.RedisAggregateTTL,
+			DedupeTTL: cfg.RedisDedupeTTL,
+		})
+		if err != nil && !errors.Is(err, context.Canceled) {
+			slog.Warn("Redis TTL 归一化未完成，重启后会重试", "error", err)
+		}
 	}()
 	if flusher != nil {
 		wg.Add(1)
@@ -198,8 +212,10 @@ func run(production bool) error {
 			MetricsToken: cfg.MetricsToken, Workers: cfg.Workers,
 			RuntimeConfigPath: cfg.RuntimeConfigPath,
 			DBDSN:             cfg.DBDSN, RedisAddr: cfg.RedisAddr, RedisPassword: cfg.RedisPassword, RedisDB: cfg.RedisDB,
-			RedisAggregation: cfg.RedisAggregation, RedisDetailTTL: cfg.RedisDetailTTL, RedisFlushInterval: cfg.RedisFlushInterval,
-			GeoIPDBPath: cfg.GeoIPDBPath,
+			RedisAggregation: cfg.RedisAggregation, RedisDetailTTL: cfg.RedisDetailTTL,
+			RedisAggregateTTL: cfg.RedisAggregateTTL, RedisDedupeTTL: cfg.RedisDedupeTTL,
+			RedisFlushInterval: cfg.RedisFlushInterval,
+			GeoIPDBPath:        cfg.GeoIPDBPath,
 		}).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,

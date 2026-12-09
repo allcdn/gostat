@@ -98,7 +98,7 @@ func DatabaseAddress(dsn string) (DatabaseSettings, error) {
 		return DatabaseSettings{}, err
 	}
 	if parsed.Net == "unix" {
-		return DatabaseSettings{Host: parsed.Addr, Port: 3306, Name: parsed.DBName, User: parsed.User, Password: parsed.Passwd, options: dsn}, nil
+		return DatabaseSettings{Host: parsed.Addr, Port: 3306, Name: parsed.DBName, User: parsed.User, Password: parsed.Passwd, options: parsed.FormatDSN()}, nil
 	}
 	if parsed.Net != "tcp" && parsed.Net != "tcp4" && parsed.Net != "tcp6" {
 		return DatabaseSettings{}, errors.New("数据库连接协议无效")
@@ -108,7 +108,7 @@ func DatabaseAddress(dsn string) (DatabaseSettings, error) {
 		return DatabaseSettings{}, err
 	}
 	return DatabaseSettings{
-		Host: host, Port: port, Name: parsed.DBName, User: parsed.User, Password: parsed.Passwd, options: dsn,
+		Host: host, Port: port, Name: parsed.DBName, User: parsed.User, Password: parsed.Passwd, options: parsed.FormatDSN(),
 	}, nil
 }
 

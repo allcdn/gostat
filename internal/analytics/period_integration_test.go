@@ -838,7 +838,8 @@ func TestReportIdentityPeriods(t *testing.T) {
 			t.Fatalf("%+v %v", s, err)
 		}
 		r := run(t, ReportTrend, f)
-		if r.Summary.PV != 2 || len(r.Series) != 0 || r.Unavailable["series"] != "detail_coverage_unavailable" || r.Unavailable["rows"] != "detail_coverage_unavailable" {
+		if r.Summary.PV != 2 || len(r.Series) != 1 || !r.Series[0].Start.Equal(day.Add(time.Hour)) || r.Series[0].PV != 1 ||
+			len(r.Rows) != 1 || r.Rows[0].PV != 1 || r.Granularity != "hour" || len(r.Unavailable) != 0 || len(r.Warnings) == 0 {
 			t.Fatal(r)
 		}
 	})

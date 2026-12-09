@@ -96,6 +96,13 @@ func (p Processor) Normalize(ev domain.Event, site domain.Site) (domain.Event, e
 	if ev.ClientTime.IsZero() || ev.ClientTime.After(ev.ReceivedAt.Add(5*time.Minute)) {
 		ev.ClientTime = ev.ReceivedAt
 	}
+	if !ev.VisitorCreated.IsZero() {
+		ev.VisitorCreated = ev.VisitorCreated.UTC()
+		if ev.VisitorCreated.After(ev.ReceivedAt.Add(5*time.Minute)) ||
+			ev.VisitorCreated.Before(ev.ReceivedAt.AddDate(-2, 0, 0)) {
+			ev.VisitorCreated = time.Time{}
+		}
+	}
 	if len(ev.URL) > 4096 || len(ev.Path) > 2048 || len(ev.Title) > 512 || ev.DurationMS < 0 || ev.ScrollDepth < 0 || ev.ScrollDepth > 100 {
 		return ev, fmt.Errorf("event fields exceed limits")
 	}
@@ -105,6 +112,11 @@ func (p Processor) Normalize(ev domain.Event, site domain.Site) (domain.Event, e
 	}
 	ev.URL, ev.Path, ev.Host = normalized, pathURL, host
 	source := classifySource(ev.Referrer, ev.Host)
+	if source.kind == "direct" || source.kind == "external" {
+		if campaign, ok := classifyLandingSearch(ev.URL); ok {
+			source = campaign
+		}
+	}
 	ev.Referrer, ev.SourcePath = source.page, source.page
 	ev.SourceType, ev.SourceDomain = source.kind, source.domain
 	ev.SearchEngine, ev.SearchKeyword = source.engine, source.term
@@ -287,6 +299,50 @@ func classifySource(raw, host string) referrerSource {
 	u.User, u.RawQuery, u.ForceQuery, u.Fragment, u.RawFragment = nil, "", false, "", ""
 	source.page = u.String()
 	return source
+}
+
+func classifyLandingSearch(rawURL string) (referrerSource, bool) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return referrerSource{}, false
+	}
+	values := u.Query()
+	source := strings.TrimSpace(values.Get("utm_source"))
+	medium := strings.ToLower(strings.TrimSpace(values.Get("utm_medium")))
+	term := firstQueryValue(values, "utm_term", "utm_keyword", "keyword", "kw", "wd", "q", "query")
+	if term == "" || (source == "" && medium != "organic" && medium != "search") {
+		return referrerSource{}, false
+	}
+	var rule *searchref.Rule
+	if source != "" {
+		rule = searchref.LookupAlias(source)
+		if rule == nil {
+			rule = searchref.Lookup(source)
+		}
+	}
+	if rule == nil {
+		return referrerSource{}, false
+	}
+	term = searchref.CleanTerm(term)
+	if term == "" || len(rule.Hosts) == 0 {
+		return referrerSource{}, false
+	}
+	domain := rule.Hosts[0]
+	return referrerSource{
+		kind: "search", domain: domain, page: "https://" + domain + "/",
+		engine: rule.Name, term: term,
+	}, true
+}
+
+func firstQueryValue(values url.Values, keys ...string) string {
+	for _, key := range keys {
+		for _, value := range values[key] {
+			if strings.TrimSpace(value) != "" {
+				return value
+			}
+		}
+	}
+	return ""
 }
 
 func classifyUserAgent(ua string) userAgentClassification {

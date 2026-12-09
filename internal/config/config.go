@@ -20,6 +20,8 @@ type Config struct {
 	RedisPassword            string
 	RedisDB                  int
 	RedisDetailTTL           time.Duration
+	RedisAggregateTTL        time.Duration
+	RedisDedupeTTL           time.Duration
 	RedisFlushInterval       time.Duration
 	RuntimeConfigPath        string
 	SessionSecret            string
@@ -77,13 +79,21 @@ func Load() (Config, error) {
 		redisDB = -1
 	}
 	cfg.RedisDB = redisDB
-	cfg.RedisDetailTTL, err = time.ParseDuration(env("GOSTAT_REDIS_DETAIL_TTL", "72h"))
+	cfg.RedisDetailTTL, err = time.ParseDuration(env("GOSTAT_REDIS_DETAIL_TTL", "24h"))
 	if err != nil || cfg.RedisDetailTTL < time.Hour {
 		return Config{}, errors.New("GOSTAT_REDIS_DETAIL_TTL must be a duration of at least 1h")
 	}
 	cfg.RedisFlushInterval, err = time.ParseDuration(env("GOSTAT_REDIS_FLUSH_INTERVAL", "1m"))
 	if err != nil || cfg.RedisFlushInterval < 10*time.Second {
 		return Config{}, errors.New("GOSTAT_REDIS_FLUSH_INTERVAL must be at least 10s")
+	}
+	cfg.RedisAggregateTTL, err = time.ParseDuration(env("GOSTAT_REDIS_AGGREGATE_TTL", "6h"))
+	if err != nil || cfg.RedisAggregateTTL < 5*time.Minute || cfg.RedisAggregateTTL < 3*cfg.RedisFlushInterval {
+		return Config{}, errors.New("GOSTAT_REDIS_AGGREGATE_TTL must be at least max(5m, 3× flush interval)")
+	}
+	cfg.RedisDedupeTTL, err = time.ParseDuration(env("GOSTAT_REDIS_DEDUPE_TTL", "1h"))
+	if err != nil || cfg.RedisDedupeTTL < 10*time.Minute {
+		return Config{}, errors.New("GOSTAT_REDIS_DEDUPE_TTL must be at least 10m")
 	}
 	if err := ApplyRuntimeFile(&cfg, runtimeConfigPath); err != nil {
 		return Config{}, err

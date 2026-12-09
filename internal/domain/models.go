@@ -82,6 +82,7 @@ type Event struct {
 	Title          string    `json:"title"`
 	ClientTime     time.Time `json:"client_time"`
 	VisitorID      string    `json:"visitor_id"`
+	VisitorCreated time.Time `json:"visitor_created_at"`
 	SessionID      string    `json:"session_id"`
 	Screen         string    `json:"screen"`
 	Language       string    `json:"language"`
@@ -112,43 +113,48 @@ type Event struct {
 }
 
 func (e Event) IngestMessage() map[string]any {
+	visitorCreated := ""
+	if !e.VisitorCreated.IsZero() {
+		visitorCreated = e.VisitorCreated.UTC().Format(time.RFC3339Nano)
+	}
 	return map[string]any{
-		"site_id":         strconv.FormatInt(e.SiteID, 10),
-		"analytics_epoch": strconv.FormatUint(e.AnalyticsEpoch, 10),
-		"timezone":        e.SiteTimezone,
-		"event_id":        e.EventID,
-		"page_view_id":    e.PageViewID,
-		"event_name":      e.EventName,
-		"time":            e.ReceivedAt.UTC().Format(time.RFC3339Nano),
-		"url":             e.URL,
-		"path":            e.Path,
-		"host":            e.Host,
-		"title":           e.Title,
-		"referrer":        e.Referrer,
-		"source_type":     e.SourceType,
-		"source_domain":   e.SourceDomain,
-		"source_path":     e.SourcePath,
-		"search_engine":   e.SearchEngine,
-		"search_keyword":  e.SearchKeyword,
-		"device":          e.Device,
-		"os":              e.OS,
-		"browser":         e.Browser,
-		"user_agent":      e.UserAgent,
-		"screen":          e.Screen,
-		"language":        e.Language,
-		"ip_hash":         e.IPHash,
-		"ip_address":      e.IP,
-		"ip_version":      strconv.Itoa(e.IPVersion),
-		"country":         e.GeoCountry,
-		"region":          e.GeoRegion,
-		"city":            e.GeoCity,
-		"district":        e.GeoDistrict,
-		"isp":             e.GeoISP,
-		"geo_status":      e.GeoStatus,
-		"is_robot":        strconv.FormatBool(e.IsRobot),
-		"duration_ms":     strconv.FormatInt(e.DurationMS, 10),
-		"scroll_depth":    strconv.Itoa(e.ScrollDepth),
-		"visitor_key":     e.VisitorID,
-		"session_key":     e.SessionID,
+		"site_id":            strconv.FormatInt(e.SiteID, 10),
+		"analytics_epoch":    strconv.FormatUint(e.AnalyticsEpoch, 10),
+		"timezone":           e.SiteTimezone,
+		"event_id":           e.EventID,
+		"page_view_id":       e.PageViewID,
+		"event_name":         e.EventName,
+		"time":               e.ReceivedAt.UTC().Format(time.RFC3339Nano),
+		"url":                e.URL,
+		"path":               e.Path,
+		"host":               e.Host,
+		"title":              e.Title,
+		"referrer":           e.Referrer,
+		"source_type":        e.SourceType,
+		"source_domain":      e.SourceDomain,
+		"source_path":        e.SourcePath,
+		"search_engine":      e.SearchEngine,
+		"search_keyword":     e.SearchKeyword,
+		"device":             e.Device,
+		"os":                 e.OS,
+		"browser":            e.Browser,
+		"user_agent":         e.UserAgent,
+		"screen":             e.Screen,
+		"language":           e.Language,
+		"ip_hash":            e.IPHash,
+		"ip_address":         e.IP,
+		"ip_version":         strconv.Itoa(e.IPVersion),
+		"country":            e.GeoCountry,
+		"region":             e.GeoRegion,
+		"city":               e.GeoCity,
+		"district":           e.GeoDistrict,
+		"isp":                e.GeoISP,
+		"geo_status":         e.GeoStatus,
+		"is_robot":           strconv.FormatBool(e.IsRobot),
+		"duration_ms":        strconv.FormatInt(e.DurationMS, 10),
+		"scroll_depth":       strconv.Itoa(e.ScrollDepth),
+		"visitor_key":        e.VisitorID,
+		"visitor_created_at": visitorCreated,
+		"session_key":        e.SessionID,
 	}
 }

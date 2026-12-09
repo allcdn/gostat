@@ -5,7 +5,7 @@ info:
   license: {name: 未声明许可证}
   description: |
     本文的范围限于采集、v2 概览和报表、区间摘要 CSV、管理端初始化、
-    全局留存配置与任务、就绪检查和监控指标。报表按共享响应及本轮变更的字段描述。
+    网站管理、全局留存配置与任务、就绪检查和监控指标。报表按共享响应及本轮变更的字段描述。
     管理接口使用 gostat_session 会话并返回 Cache-Control: no-store。站点查询还会校验当前用户的站点权限。
 security:
   - sessionCookie: []
@@ -129,10 +129,15 @@ paths:
       operationId: getReport
       summary: 按类型查询站点报表
       description: |
-        realtime 以服务端当前时刻为截止，跨本地午夜仍使用完整分钟窗口。visits 按会话开始时间筛选区间，
-        以最近活动时间及会话 ID 倒序翻页。recent_search 以会话入口时间及会话 ID 倒序翻页，
-        支持来源、客户端、地区、浏览器、系统、搜索词和新老访客筛选。两类报表的续页请求沿用原筛选并传回 next_cursor。
-        recent_search 也接受已有的 page 页码，无游标时返回匹配的记录总数。
+        realtime 的 Redis 统计使用最近已结束的 1/5/10/30 个分钟桶，跨本地午夜不截断；窗口以 coverage.start/end 为准。
+        筛选后的明细不足以可靠计算某项时，unavailable 标明不能显示的 summary、series 或 total，不把缺失值当作零。
+        visits 在 Redis 按最近活动时间选取区间，旧 MariaDB 按会话开始时间选取区间，两者均按最近活动时间及会话标识倒序排列。
+        recent_search 按会话入口时间及会话标识倒序排列，支持来源、客户端、地区、浏览器、系统、搜索词和新老访客筛选。
+        这两个报表在未传 cursor 时，用 page 和 page_size 直接定位当前站点、日期区间及筛选结果的第 N 页。确认越过末页返回 200 和空 rows。
+        Redis 定位最多核验 10000 个候选，旧 MariaDB 的定位查询最多检查 10000 行。即使无筛选，较大的 page_size 也可能触及上限。
+        非空页的 current_cursor 包含本页首行，next_cursor 用于继续向后读取。重载或返回已访问页时，沿用原站点、日期、筛选及 page_size。
+        游标锚定排序位置；新插入的较新会话不会推移该位置，已过期或重新活动的会话仍可能发生变化。
+        省略 page 和 cursor 的初始浏览以及旧游标续读沿用原有语义，稀疏访问明细可能返回空 rows 和可继续读取的 next_cursor。
         其余使用页码的报表按各自支持的维度和排序查询。查询和概览共享按用户计的限流额度。
         常用聚合报表可复用 30 秒内的服务端快照，命中保留原 updated_at。实时访客、访问明细、最近搜索和 IP 明细不使用快照。
       parameters:
@@ -162,6 +167,14 @@ paths:
         - {$ref: '#/components/parameters/Browser'}
         - {$ref: '#/components/parameters/OS'}
         - {$ref: '#/components/parameters/Keyword'}
+        - name: root_domain
+          in: query
+          description: domain 报表已展开的可注册主域名，例如 example.com 或 example.com.cn。省略时仅返回顶级域名汇总，其他报表忽略此参数。
+          schema: {type: string, maxLength: 255}
+        - name: root_page
+          in: query
+          description: domain 报表顶级域名列表页码，与子域名 page 分开。超过 500 返回 400 invalid_filter。
+          schema: {type: integer, minimum: 1, maximum: 500, default: 1}
         - {name: host, in: query, description: realtime、visits 的会话主机筛选。, schema: {type: string}}
         - {name: entry_path, in: query, description: realtime、visits 的入口页筛选，最多 2048 字节。, schema: {type: string}}
         - name: ip
@@ -172,13 +185,13 @@ paths:
           schema: {type: string, maxLength: 45}
         - name: page
           in: query
-          description: 页码分页适用，超过 500 返回 400 invalid_filter。
+          description: 页码分页适用，超过 500 返回 400 invalid_filter。visits、recent_search 仅在没有 cursor 时使用 page；显式指定页码时，无法在预算内定位返回 422。
           schema: {type: integer, minimum: 1, maximum: 500, default: 1}
         - name: page_size
           in: query
           description: 分页适用，非正值使用默认值，超过上限取 500。
           schema: {type: integer, minimum: 1, maximum: 500, default: 20}
-        - {name: cursor, in: query, description: visits、recent_search 的不透明游标，首屏省略。, schema: {type: string, maxLength: 512}}
+        - {name: cursor, in: query, description: visits、recent_search 的不透明游标，优先于 page。使用 current_cursor 重载本页或 next_cursor 继续向后读取。原存储模式的旧游标仍然有效。, schema: {type: string, maxLength: 512}}
         - name: window
           in: query
           description: realtime 的分钟数。其他值按 5 分钟处理。
@@ -201,6 +214,13 @@ paths:
           description: site_data_clearing，清空期间不读取该站点的报表。
           content:
             application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '422':
+          description: visits、recent_search 指定页超出扫描预算或所需明细已缺失，无法确认页位置。响应不包含部分报表。
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+                properties: {error: {const: page_seek_unavailable}}
         '429': {$ref: '#/components/responses/RateLimited'}
         '500': {$ref: '#/components/responses/ReportFailure'}
         '503': {$ref: '#/components/responses/AuthenticationUnavailable'}
@@ -319,11 +339,43 @@ paths:
             application/json: {schema: {$ref: '#/components/schemas/Error'}}
         '503': {$ref: '#/components/responses/AdminAccessUnavailable'}
 
+  /api/admin/sites:
+    post:
+      operationId: createSite
+      summary: 创建网站并授予创建人网站管理权限
+      security: [{sessionCookie: [], csrfCookie: [], csrfHeader: []}]
+      requestBody:
+        required: true
+        content:
+          application/json: {schema: {$ref: '#/components/schemas/SiteInput'}}
+      responses:
+        '201': {$ref: '#/components/responses/SiteSaved'}
+        '400': {$ref: '#/components/responses/InvalidSiteInput'}
+        '401': {$ref: '#/components/responses/SessionRequired'}
+        '403': {$ref: '#/components/responses/SiteWriteForbidden'}
+        '500': {$ref: '#/components/responses/SiteWriteFailure'}
+        '503': {$ref: '#/components/responses/SiteWriteUnavailable'}
+
+  /api/admin/sites/{siteID}/rotate-key:
+    post:
+      operationId: resetSiteKey
+      summary: 网站所有者重置采集密钥
+      security: [{sessionCookie: [], csrfCookie: [], csrfHeader: []}]
+      parameters: [{$ref: '#/components/parameters/SitePathID'}]
+      responses:
+        '200': {$ref: '#/components/responses/SiteSaved'}
+        '400': {$ref: '#/components/responses/InvalidSiteInput'}
+        '401': {$ref: '#/components/responses/SessionRequired'}
+        '403': {$ref: '#/components/responses/SiteWriteForbidden'}
+        '404': {$ref: '#/components/responses/SiteNotFound'}
+        '500': {$ref: '#/components/responses/SiteWriteFailure'}
+        '503': {$ref: '#/components/responses/SiteWriteUnavailable'}
+
   /api/admin/sites/{siteID}/clear-data:
     post:
       operationId: clearSiteData
       summary: 异步清空站点统计数据
-      description: 保留站点配置、成员、密钥、事件定义和报表收藏。清空期间暂停采集，旧代次事件不会回写。
+      description: 仅网站所有者确认后执行。保留站点配置、成员、密钥、事件定义和报表收藏。清空期间暂停采集，旧代次事件不会回写。进度查询使用 GET，不要重发 POST。
       security:
         - sessionCookie: []
           csrfCookie: []
@@ -343,17 +395,18 @@ paths:
               required: [confirmation]
               properties:
                 confirmation: {type: string, description: 必须与当前站点域名完全一致，不区分大小写。}
+                retry_job_id: {$ref: '#/components/schemas/PositiveID', description: 重试时指定已确认的失败任务。若任务已完成或状态变化则返回 409，不创建新任务。}
       responses:
         '202':
           description: 已创建清空任务；若同站点已有活动任务则返回现有任务。
           content:
             application/json: {schema: {$ref: '#/components/schemas/SiteDataClearJob'}}
         '400':
-          description: invalid_confirmation，域名确认不匹配。
+          description: invalid_site、invalid_confirmation 或 invalid_job，站点编号、域名确认或重试任务编号无效。
           content:
             application/json: {schema: {$ref: '#/components/schemas/Error'}}
         '401': {$ref: '#/components/responses/SessionRequired'}
-        '403': {$ref: '#/components/responses/SiteForbidden'}
+        '403': {$ref: '#/components/responses/SiteWriteForbidden'}
         '404': {$ref: '#/components/responses/SiteNotFound'}
         '409':
           description: site_clear_in_progress，已有任务但当前不可恢复。
@@ -363,11 +416,37 @@ paths:
           description: site_clear_failed。
           content:
             application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '503':
+          description: authentication_unavailable 表示无法读取会话；site_cache_cleanup_failed 表示准备未完成，请先读最新任务，再确认是否重试。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+
+  /api/admin/sites/{siteID}/clear-data/latest:
+    get:
+      operationId: getLatestSiteDataClearJob
+      summary: 只读查看本站最近一次清空任务（含已完成和失败的任务）
+      parameters: [{$ref: '#/components/parameters/SitePathID'}]
+      responses:
+        '200':
+          description: 返回任务当前进度，不创建或重试任务。准备阶段超过 30 秒仍未入队时显示为失败，可确认后按原任务号重试。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/SiteDataClearJob'}}
+        '204': {description: 当前用户是本站成员，站点尚无清空任务。}
+        '400': {$ref: '#/components/responses/InvalidSiteInput'}
+        '401': {$ref: '#/components/responses/SessionRequired'}
+        '404': {$ref: '#/components/responses/SiteNotFound'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500':
+          description: site_clear_job_failed，读取任务失败。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '503': {$ref: '#/components/responses/AuthenticationUnavailable'}
 
   /api/admin/sites/{siteID}/clear-data/{jobID}:
     get:
       operationId: getSiteDataClearJob
       summary: 查询站点统计清空任务
+      description: 仅本站成员可读；非成员、站点或任务不存在均返回 404，不创建或重试任务。
       parameters:
         - name: siteID
           in: path
@@ -382,11 +461,40 @@ paths:
           description: 清空任务状态和已处理行数。
           content:
             application/json: {schema: {$ref: '#/components/schemas/SiteDataClearJob'}}
+        '400':
+          description: invalid_site 或 invalid_job，站点或任务编号无效。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
         '401': {$ref: '#/components/responses/SessionRequired'}
-        '403': {$ref: '#/components/responses/SiteForbidden'}
         '404': {$ref: '#/components/responses/SiteNotFound'}
+        '429': {$ref: '#/components/responses/RateLimited'}
+        '500':
+          description: site_clear_job_failed，读取任务失败。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
+        '503': {$ref: '#/components/responses/AuthenticationUnavailable'}
 
   /api/admin/sites/{siteID}:
+    parameters: [{$ref: '#/components/parameters/SitePathID'}]
+    put:
+      operationId: updateSite
+      summary: 网站所有者更新名称、域名及时区
+      security: [{sessionCookie: [], csrfCookie: [], csrfHeader: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SiteInput'
+              required: [name, domain, timezone]
+      responses:
+        '200': {$ref: '#/components/responses/SiteSaved'}
+        '400': {$ref: '#/components/responses/InvalidSiteInput'}
+        '401': {$ref: '#/components/responses/SessionRequired'}
+        '403': {$ref: '#/components/responses/SiteWriteForbidden'}
+        '404': {$ref: '#/components/responses/SiteNotFound'}
+        '500': {$ref: '#/components/responses/SiteWriteFailure'}
+        '503': {$ref: '#/components/responses/SiteWriteUnavailable'}
     delete:
       operationId: deleteSite
       summary: 永久删除网站
@@ -395,16 +503,15 @@ paths:
         - sessionCookie: []
           csrfCookie: []
           csrfHeader: []
-      parameters:
-        - name: siteID
-          in: path
-          required: true
-          schema: {$ref: '#/components/schemas/PositiveID'}
       responses:
         '204': {description: 网站配置已永久删除，统计数据在后台继续清空。}
         '401': {$ref: '#/components/responses/SessionRequired'}
-        '403': {$ref: '#/components/responses/SiteForbidden'}
+        '403': {$ref: '#/components/responses/SiteWriteForbidden'}
         '404': {$ref: '#/components/responses/SiteNotFound'}
+        '503':
+          description: 会话读取或采集目录清理失败，本次操作未完成。
+          content:
+            application/json: {schema: {$ref: '#/components/schemas/Error'}}
 
   /api/admin/global-settings:
     get:
@@ -671,6 +778,7 @@ components:
       description: 部署单独配置的监控令牌。
 
   parameters:
+    SitePathID: {name: siteID, in: path, required: true, schema: {$ref: '#/components/schemas/PositiveID'}}
     SiteID:
       name: site_id
       in: query
@@ -711,6 +819,35 @@ components:
     Keyword: {name: keyword, in: query, description: 搜索词，最多 255 字节。, schema: {type: string, maxLength: 255}}
 
   responses:
+    SiteSaved:
+      description: 返回已保存的网站及当前用户在该网站的管理权限。
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/MemberSite'}}
+    InvalidSiteInput:
+      description: 网站编号、名称、域名或时区无效。
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/Error'}}
+    SiteWriteForbidden:
+      description: 网站写操作的权限不足或请求校验失败。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            properties: {error: {enum: [site_owner_required, csrf_failed]}}
+    SiteWriteFailure:
+      description: 网站配置或密钥未能保存。
+      content:
+        application/json: {schema: {$ref: '#/components/schemas/Error'}}
+    SiteWriteUnavailable:
+      description: site_cache_pending 表示网站配置已提交，返回 site，不要重复创建或重置。其余错误表示操作未完成。
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+            if: {properties: {error: {const: site_cache_pending}}}
+            then:
+              required: [site]
+              properties: {site: {$ref: '#/components/schemas/MemberSite'}}
     SessionRequired:
       description: unauthorized，管理会话缺失、无效或已过期。
       content:
@@ -807,6 +944,10 @@ components:
         event_id: {$ref: '#/components/schemas/EventID'}
         page_view_id: {$ref: '#/components/schemas/EventID'}
         visitor_id: {$ref: '#/components/schemas/EventID'}
+        visitor_created_at:
+          type: string
+          format: date-time
+          description: 浏览器持久化的匿名首次访问时间，仅用于 Redis 首次事实缺失或淘汰时兜底；服务端会限制可接受时间范围。
         session_id: {$ref: '#/components/schemas/EventID'}
         url: {type: string, maxLength: 4096, description: 输入最多 4096 字节。}
         path: {type: string, maxLength: 2048, description: 输入以及规范化后的页面路径 URL 均最多 2048 字节。}
@@ -849,8 +990,8 @@ components:
         accuracy: {type: string, enum: [exact, estimated, unavailable]}
         reason:
           type: string
-          description: archived_ip 为归档估算；incomplete_session_coverage 表示仅概况会话质量指标未核实。蜘蛛统计在时区重建或初次回填时为 spider_rollup_building；积压时以 spider_rollup_lag 标注已汇总部分；超出保存周期为 spider_retention。
-          enum: [incomplete_identity_coverage, incomplete_session_coverage, legacy_hour, archived_ip, joint_dimension_unavailable, detail_coverage_unavailable, spider_rollup_building, spider_rollup_lag, spider_retention]
+          description: archived_ip 为归档估算；daily_cohort_estimate 表示按完整每日新老分组和周期 UV 估算跨日新老访客；incomplete_session_coverage 表示仅概况会话质量指标未核实。蜘蛛统计在时区重建或初次回填时为 spider_rollup_building；积压时以 spider_rollup_lag 标注已汇总部分；超出保存周期为 spider_retention。
+          enum: [incomplete_identity_coverage, incomplete_session_coverage, legacy_hour, archived_ip, hourly_aggregate, hll_estimate, daily_hll_upper_bound, daily_cohort_estimate, redis_realtime, redis_realtime_filtered, redis_recent_detail, redis_detail_filtered, redis_aggregate, redis_hot_fallback, redis_eviction, joint_dimension_unavailable, detail_coverage_unavailable, spider_rollup_building, spider_rollup_lag, spider_retention, spider_hot_unavailable, spider_identity_unavailable]
       not:
         properties:
           state: {const: partial}
@@ -858,14 +999,16 @@ components:
         not:
           required: [reason]
           properties:
-            reason: {enum: [spider_rollup_lag, spider_retention]}
+            reason: {enum: [spider_rollup_lag, spider_retention, spider_hot_unavailable, spider_identity_unavailable, redis_eviction]}
     Unavailable:
       type: object
       description: |
         键为受影响的模块，值为原因；整体响应仍为 200。joint_dimension_unavailable 表示所需维度组合
         缺少联合事实（如跨日筛选交集或按另一维度分组）。detail_coverage_unavailable 表示无法用留存
         明细或小时桶核实覆盖。命中键时，模块中的零或空行不能当作查询结果。可核实的空交集保留为零。
-        当前期与对比期、各排行可独立判定，调用方按键处理。
+        当前期与对比期、各排行可独立判定，调用方按键处理。蜘蛛抓取的历史摘要缺少去重依据时，
+        spider_identity_unavailable 只标记受影响的页面数或 IP 数；抓取次数、种类和活动时间仍可用。
+        spider_hot_unavailable 表示实时增量不可读；如果已有落库记录仍返回持久化部分。
       propertyNames:
         enum:
           - summary
@@ -873,7 +1016,11 @@ components:
           - series
           - series.compare
           - rows
+          - total
           - spider
+          - spider.crawl_pages
+          - spider.crawler_ips
+          - spider.live
           - overview.today
           - overview.yesterday
           - overview.yesterday_at_now
@@ -890,7 +1037,7 @@ components:
           - overview.top_resolution
       additionalProperties:
         type: string
-        enum: [joint_dimension_unavailable, detail_coverage_unavailable, spider_rollup_building, spider_retention]
+        enum: [joint_dimension_unavailable, detail_coverage_unavailable, spider_rollup_building, spider_retention, spider_identity_unavailable, spider_hot_unavailable]
       examples:
         - rows: joint_dimension_unavailable
     Counts:
@@ -936,6 +1083,16 @@ components:
         end: {$ref: '#/components/schemas/Instant', description: 桶终点（不含）。}
         new_visitors: {$ref: '#/components/schemas/Count'}
         old_visitors: {$ref: '#/components/schemas/Count'}
+    VisitorDayCounts:
+      type: object
+      required: [start, end, state, new_visitors, old_visitors, unclassified_visitors]
+      properties:
+        start: {$ref: '#/components/schemas/Instant', description: 站点自然日对应的 UTC 起点（含）。}
+        end: {$ref: '#/components/schemas/Instant', description: 站点下一自然日对应的 UTC 终点（不含）。}
+        state: {type: string, enum: [complete, partial], description: 完整表示该日 PV 已全部分类；部分表示只返回已识别的访客和未分类差额。}
+        new_visitors: {$ref: '#/components/schemas/Count', description: 以该自然日零点分类的新访客数。}
+        old_visitors: {$ref: '#/components/schemas/Count', description: 以该自然日零点分类的老访客数。}
+        unclassified_visitors: {$ref: '#/components/schemas/Count', description: 站点 UV 中无法归入新访客或老访客的估计差额；完整日期为 0。}
     ReportRow:
       $ref: '#/components/schemas/Counts'
       description: |
@@ -957,6 +1114,8 @@ components:
         compare_uv: {$ref: '#/components/schemas/Count'}
         compare_ip: {$ref: '#/components/schemas/Count'}
         accuracy: {type: string, enum: [exact, estimated]}
+        uv_accuracy: {type: string, enum: [exact, estimated], description: 受访域名行的 UV 去重精度。}
+        ip_accuracy: {type: string, enum: [exact, estimated], description: 受访域名行的 IP 去重精度。}
         started_at: {$ref: '#/components/schemas/Instant'}
         ended_at: {$ref: '#/components/schemas/Instant', description: 会话行的最近活动时间。}
         page_views: {$ref: '#/components/schemas/Count'}
@@ -1069,8 +1228,43 @@ components:
         warnings: {type: array, items: {type: string}}
         window: {$ref: '#/components/schemas/RealtimeWindow'}
         total: {$ref: '#/components/schemas/Count', description: 仅在计算行总数的报表中出现。}
-        next_cursor: {type: string, description: visits、recent_search 还有下一页时返回。}
+        current_cursor: {type: string, maxLength: 512, description: visits、recent_search 非空页的稳定起点，作为 cursor 传回可重载本页。空页省略。}
+        next_cursor: {type: string, description: visits、recent_search 可以继续读取时返回。稀疏筛选可能需要续读才能确认后面是否还有匹配记录。}
         url_base: {type: string}
+        domain_root: {type: string, description: domain 报表当前选中的可注册主域名。}
+        domain_root_page: {type: integer, description: 顶级域名列表当前页码。}
+        domain_roots_total: {$ref: '#/components/schemas/Count', description: 顶级域名总数。}
+        domain_roots:
+          type: array
+          description: domain 报表的顶级域名汇总。先排序后分页，默认按 metric 降序，同值按规范化主机名升序；显式 sort 和 order 优先。
+          items:
+            type: object
+            required: [key, label, domains, pv, uv, ip, visits, share]
+            properties:
+              key: {type: string}
+              label: {type: string}
+              domains: {$ref: '#/components/schemas/Count', description: 该顶级域名下出现的受访域名数量。}
+              pv: {$ref: '#/components/schemas/Count', description: 该顶级域名下全部受访域名的 PV 总和。}
+              uv: {$ref: '#/components/schemas/Count', description: 跨子域名和跨日去重后的访客数。}
+              ip: {$ref: '#/components/schemas/Count', description: 跨子域名和跨日去重后的独立 IP。}
+              visits: {$ref: '#/components/schemas/Count', description: 该顶级域名下全部受访域名的访问次数总和。}
+              share: {type: number, description: 当前 metric 占全站汇总的比例。}
+              accuracy: {type: string, enum: [exact, estimated], description: 只有 UV 和 IP 两项均精确时为 exact。}
+              uv_accuracy: {type: string, enum: [exact, estimated]}
+              ip_accuracy: {type: string, enum: [exact, estimated]}
+        domain_roots_truncated:
+          type: boolean
+          description: 原始 host 统计键超过 5000 时为 true。先按周期 PV 降序、同值按原始键升序保留 5000 个键再分组；总数、汇总、排名及分页仅覆盖保留范围。
+        domain_root_summary:
+          $ref: '#/components/schemas/ReportRow'
+          description: 当前主域名和子域名的汇总。PV 与访问次数求和；UV/IP 分别跨子域名与跨日去重，对缺少完整身份覆盖的指标返回估算。
+        domain_root_self:
+          $ref: '#/components/schemas/ReportRow'
+          description: 仅主域名自身的访问。没有访问记录时不返回；与子页码无关，分页 rows 仍可能包含该行。
+        visitor_days:
+          type: array
+          description: 访客分类报表在周期去重不可核实时返回逐日证据。包含完整日期或仍有部分已识别访客的日期，并显式给出未分类差额；完全无证据的日期省略。不同日期不能相加作为周期去重人数。带访客筛选时不返回。
+          items: {$ref: '#/components/schemas/VisitorDayCounts'}
         spider:
           type: object
           required: [crawler_types, crawl_count, crawl_pages, crawler_ips]
@@ -1080,6 +1274,27 @@ components:
             crawl_pages: {$ref: '#/components/schemas/Count'}
             crawler_ips: {$ref: '#/components/schemas/Count'}
 
+    SiteInput:
+      type: object
+      additionalProperties: false
+      required: [name, domain]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 120}
+        domain: {type: string, minLength: 1, maxLength: 255, description: 不含协议、路径或查询参数的网站域名；不限制采集来源。}
+        timezone: {type: string, description: IANA 时区。新建时默认为 Asia/Shanghai；修改时必填。}
+    MemberSite:
+      type: object
+      required: [id, name, domain, timezone, public_key, can_manage, created_at, updated_at]
+      properties:
+        id: {$ref: '#/components/schemas/PositiveID'}
+        name: {type: string}
+        domain: {type: string}
+        timezone: {type: string, description: 站点 IANA 时区。}
+        public_key: {type: string, description: 采集使用的公开键。}
+        can_manage: {type: boolean, description: 仅网站所有者可修改网站、重置密钥、清空数据或删除网站，不等同于部署管理员。}
+        clearing_at: {$ref: '#/components/schemas/Instant', description: 清空任务进行中时存在，完成后移除。}
+        created_at: {$ref: '#/components/schemas/Instant'}
+        updated_at: {$ref: '#/components/schemas/Instant'}
     Bootstrap:
       type: object
       required: [user, sites, deployment_admin, geo_ready, csrf_token, base_url]
@@ -1093,18 +1308,9 @@ components:
             name: {type: string}
             created_at: {$ref: '#/components/schemas/Instant'}
         sites:
-          type: [array, 'null']
-          description: 只列当前账号可访问的站点，无站点时可为 null。
-          items:
-            required: [id, name, domain, timezone, public_key, created_at]
-            properties:
-              id: {$ref: '#/components/schemas/PositiveID'}
-              name: {type: string}
-              domain: {type: string}
-              timezone: {type: string, description: 站点 IANA 时区。}
-              public_key: {type: string, description: 采集使用的公开键。}
-              clearing_at: {$ref: '#/components/schemas/Instant', description: 清空任务进行中时存在，完成后移除。}
-              created_at: {$ref: '#/components/schemas/Instant'}
+          type: array
+          description: 只列当前账号可访问的网站，没有网站时返回空数组。
+          items: {$ref: '#/components/schemas/MemberSite'}
         deployment_admin: {type: boolean}
         geo_ready: {type: boolean, description: 地理地址库是否已加载。}
         csrf_token: {type: string}
@@ -1149,18 +1355,24 @@ components:
       required: [enabled, detail_ttl_seconds, flush_interval_seconds, persistence_required]
       properties:
         enabled: {type: boolean, description: 是否启用 Redis 热聚合。}
-        detail_ttl_seconds: {type: integer, minimum: 3600, description: Redis 会话和近期明细保留秒数。}
+        detail_ttl_seconds: {type: integer, minimum: 3600, description: Redis 会话、近期明细和最近搜索索引保留秒数。}
+        aggregate_ttl_seconds: {type: integer, minimum: 300, description: Redis 热聚合快照保留秒数。}
+        dedupe_ttl_seconds: {type: integer, minimum: 600, description: Redis 事件幂等键保留秒数。}
         flush_interval_seconds: {type: integer, minimum: 10, description: Redis 累计快照写入 MariaDB 的间隔秒数。}
         persistence_required: {type: boolean, description: 生产模式是否要求 Redis AOF。}
         aof_ready: {type: boolean, description: Redis AOF 当前是否可用；仅在运行时状态检查中返回。}
         aof_status: {type: string, enum: [ready, unavailable]}
+        maxmemory_policy: {type: string, description: Redis 当前淘汰策略；allkeys-lfu 等可淘汰策略需要监控热数据缺失。}
+        maxmemory: {type: integer, minimum: 0, description: Redis maxmemory 字节数，0 表示未限制。}
+        used_memory: {type: integer, minimum: 0, description: Redis 当前已用内存字节数。}
+        evicted_keys: {type: integer, minimum: 0, description: Redis 启动以来累计淘汰 Key 数。}
     SiteDataClearJob:
       type: object
       required: [id, site_id, status, deleted_rows, attempts, created_at]
       properties:
         id: {$ref: '#/components/schemas/PositiveID'}
         site_id: {$ref: '#/components/schemas/PositiveID'}
-        status: {type: string, enum: [scheduled, running, complete, failed]}
+        status: {type: string, enum: [preparing, scheduled, running, complete, failed]}
         deleted_rows: {$ref: '#/components/schemas/Count'}
         attempts: {type: integer, minimum: 1}
         created_at: {$ref: '#/components/schemas/Instant'}
@@ -1237,6 +1449,10 @@ components:
             dead: {$ref: '#/components/schemas/Count', description: Redis 死信流中最近 30 天的事件数，不表示当前待处理消息。}
             dead_retention_days: {type: integer, minimum: 1, description: 死信事件保留天数。}
             oldest_age_seconds: {type: number, minimum: 0}
+            maxmemory_policy: {type: string}
+            maxmemory: {type: integer, minimum: 0}
+            used_memory: {type: integer, minimum: 0}
+            evicted_keys: {type: integer, minimum: 0}
         aggregation: {$ref: '#/components/schemas/AggregationSettings'}
         counts:
           type: object

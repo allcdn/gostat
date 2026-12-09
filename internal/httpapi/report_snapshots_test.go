@@ -8,6 +8,36 @@ import (
 	"gostat/internal/domain"
 )
 
+func TestReportSnapshotCoverageEligibility(t *testing.T) {
+	const card = "overview.yesterday_at_now"
+	const gap = "detail_coverage_unavailable"
+	for _, tc := range []struct {
+		name, kind, reason string
+		missing            map[string]string
+		want               bool
+	}{
+		{"完整趋势", analytics.ReportTrend, "", nil, true},
+		{"昨日同刻", analytics.ReportOverview, "", map[string]string{card: gap}, true},
+		{"同时缺今日", analytics.ReportOverview, "", map[string]string{card: gap, "overview.today": gap}, false},
+		{"缺趋势", analytics.ReportOverview, "", map[string]string{"series": gap}, false},
+		{"非明细缺口", analytics.ReportOverview, "", map[string]string{card: "joint_dimension_unavailable"}, false},
+		{"独立报表", analytics.ReportTrend, "", map[string]string{card: gap}, false},
+		{"蜘蛛追赶汇总", analytics.ReportSpider, "spider_rollup_lag", nil, false},
+		{"蜘蛛读取失败", analytics.ReportSpider, "", map[string]string{"spider.live": "spider_hot_unavailable"}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := analytics.Report{Type: tc.kind, Unavailable: tc.missing}
+			r.Coverage.Reason = tc.reason
+			if tc.kind == analytics.ReportOverview {
+				r.Overview = &analytics.OverviewBlock{}
+			}
+			if got := reportSnapshotEligible(&r); got != tc.want {
+				t.Fatalf("可复用=%v，应为 %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestReportSnapshotIdentityAndPrivacy(t *testing.T) {
 	s := Server{ReportCache: NewReportCache(nil, "test")}
 	site := domain.Site{ID: 3, Timezone: "Asia/Shanghai"}

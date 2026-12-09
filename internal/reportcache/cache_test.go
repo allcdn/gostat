@@ -1,13 +1,98 @@
 package reportcache
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"gostat/internal/domain"
 )
+
+type observingWait struct {
+	context.Context
+	ready chan struct{}
+	once  sync.Once
+}
+
+func (w *observingWait) Done() <-chan struct{} {
+	w.once.Do(func() { close(w.ready) })
+	return w.Context.Done()
+}
+
+func TestOfflineFillIsolation(t *testing.T) {
+	for _, purge := range []bool{false, true} {
+		t.Run(fmt.Sprintf("purge=%t", purge), func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			c := New(nil, t.Name())
+			k := c.Key(domain.Site{ID: 3}, 1, "today", nil)
+			started, release := make(chan struct{}), make(chan struct{})
+			var calls atomic.Int32
+			load := func(ctx context.Context) (Value, bool, error) {
+				n := calls.Add(1)
+				if n == 1 {
+					close(started)
+					select {
+					case <-release:
+					case <-ctx.Done():
+						return Value{}, false, ctx.Err()
+					}
+				}
+				return Value{At: time.Now(), Data: json.RawMessage(fmt.Sprintf(`{"pv":%d}`, n))}, true, nil
+			}
+			read := func(ctx context.Context) <-chan string {
+				out := make(chan string, 1)
+				go func() {
+					v, status, err := c.Load(ctx, k, time.Now(), load)
+					if err != nil || status != Bypass {
+						out <- fmt.Sprintf("%s/%v", status, err)
+						return
+					}
+					out <- string(v.Data)
+				}()
+				return out
+			}
+			first := read(ctx)
+			<-started
+			w := &observingWait{Context: ctx, ready: make(chan struct{})}
+			second := read(w)
+			select {
+			case <-w.ready:
+			case got := <-second:
+				t.Fatalf("同一报表没有等待首个请求：%s", got)
+			case <-ctx.Done():
+				t.Fatal(ctx.Err())
+			}
+			if purge {
+				c.Purge(ctx, 3)
+				if got := <-read(ctx); got != `{"pv":2}` {
+					t.Fatalf("清空后复用了旧结果：%s", got)
+				}
+			}
+			close(release)
+			if got := <-first; got != `{"pv":1}` {
+				t.Fatal(got)
+			}
+			want := `{"pv":1}`
+			if purge {
+				want = `{"pv":3}`
+			}
+			if got := <-second; got != want {
+				t.Fatalf("等待者读到 %s，预期 %s", got, want)
+			}
+			before := calls.Load()
+			<-read(ctx)
+			if calls.Load() != before+1 {
+				t.Fatal("Redis 离线时保留了已完成的快照")
+			}
+		})
+	}
+}
 
 func TestKeyScopeAndCapacity(t *testing.T) {
 	c := New(nil, "private-namespace")

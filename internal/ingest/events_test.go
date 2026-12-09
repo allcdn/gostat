@@ -108,6 +108,33 @@ func TestClassifySourceReturnsAbsoluteURL(t *testing.T) {
 	}
 }
 
+func TestNormalizeCampaignSearchFallback(t *testing.T) {
+	ev, err := (Processor{}).Normalize(domain.Event{
+		EventID: "campaign-event", PageViewID: "campaign-view", VisitorID: "visitor-campaign", SessionID: "session-campaign",
+		EventName: "page_view", URL: "https://site.example.test/landing?utm_source=baidu&utm_term=%E6%90%9C%E7%B4%A2",
+	}, domain.Site{ID: 1, Timezone: "Asia/Shanghai"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev.SourceType != "search" || ev.SourceDomain != "baidu.com" || ev.SearchEngine != "百度" || ev.SearchKeyword != "搜索" {
+		t.Fatalf("campaign source = %#v", ev)
+	}
+}
+
+func TestNormalizeVisitorCreatedClampsFutureValue(t *testing.T) {
+	future := time.Now().UTC().Add(time.Hour)
+	ev, err := (Processor{}).Normalize(domain.Event{
+		EventID: "visitor-time-event", PageViewID: "visitor-time-view", VisitorID: "visitor-time", SessionID: "session-time",
+		EventName: "page_view", URL: "https://example.com/", VisitorCreated: future,
+	}, domain.Site{ID: 1, Timezone: "Asia/Shanghai"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ev.VisitorCreated.IsZero() {
+		t.Fatalf("future visitor_created_at was accepted: %s", ev.VisitorCreated)
+	}
+}
+
 func TestNormalizeSourcePathDropsQueryButKeepsAbsoluteURL(t *testing.T) {
 	p := Processor{HMACSecret: []byte("01234567890123456789012345678901")}
 	ev, err := p.Normalize(domain.Event{

@@ -103,7 +103,6 @@ func (s *Server) ensureRuntimeDefaults() {
 	if s.ExportRatePerMinute <= 0 {
 		s.ExportRatePerMinute = config.DefaultExportRate
 	}
-	s.setRuntimeLimits(s.runtimeLimitDefaults())
 }
 
 func (s *Server) requestID(next http.Handler) http.Handler {

@@ -1,0 +1,4 @@
+-- 成员序号和位图在同一事务提交；重复抓取只更新次数，不再重读整个日桶。
+ALTER TABLE spider_daily
+  ADD COLUMN IF NOT EXISTS hot_page_pos SMALLINT UNSIGNED NOT NULL DEFAULT 0,
+  ADD COLUMN IF NOT EXISTS hot_ip_pos SMALLINT UNSIGNED NOT NULL DEFAULT 0;

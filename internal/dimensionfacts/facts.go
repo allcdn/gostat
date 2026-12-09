@@ -77,7 +77,7 @@ func Build(e Event) []Fact {
 		}
 		switch name {
 		case "host":
-			key = AbsoluteKey(key, e.URL)
+			key = AbsoluteHostKey(key, e.URL)
 			label = key
 		case "page":
 			key = StripQuery(key)
@@ -89,7 +89,7 @@ func Build(e Event) []Fact {
 				label = key
 			}
 		case "source_domain":
-			key = AbsoluteKey(key, e.URL)
+			key = AbsoluteHostKey(key, e.URL)
 			label = key
 		case "source_path":
 			key = StripQuery(key)
@@ -117,6 +117,24 @@ func AbsoluteKey(key, rawURL string) string {
 		return key
 	}
 	return parsed.Scheme + "://" + strings.Trim(key, "/")
+}
+
+// AbsoluteHostKey 将域名维度转换为协议头加主机名，拒绝把页面路径混入域名键。
+func AbsoluteHostKey(key, rawURL string) string {
+	host := domain.CanonicalHost(key)
+	if host == "" {
+		host = domain.CanonicalHost(rawURL)
+	}
+	if host == "" {
+		return ""
+	}
+	scheme := "https"
+	if parsed, err := url.Parse(strings.TrimSpace(rawURL)); err == nil {
+		if parsed.Scheme == "http" || parsed.Scheme == "https" {
+			scheme = parsed.Scheme
+		}
+	}
+	return scheme + "://" + host
 }
 
 func StripQuery(value string) string {

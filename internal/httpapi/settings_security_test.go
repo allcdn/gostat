@@ -65,6 +65,31 @@ func TestRuntimePasswordsStayWithConfiguredDestination(t *testing.T) {
 	}
 }
 
+func TestSavingEquivalentConnectionsDoesNotRequireRestart(t *testing.T) {
+	s := &Server{
+		DBDSN:     "owner:fixture@tcp(db:3306)/stats?loc=UTC&timeout=2s&parseTime=true&charset=utf8mb4",
+		RedisAddr: "cache:6379", RuntimeConfigPath: t.TempDir() + "/connections.json",
+	}
+	settings, pending, err := s.configuredConnections()
+	if err != nil || pending {
+		t.Fatalf("initial restart_required=%t, err=%v", pending, err)
+	}
+	if err := config.SaveRuntimeSettings(s.RuntimeConfigPath, settings); err != nil {
+		t.Fatal(err)
+	}
+	_, pending, err = s.configuredConnections()
+	if err != nil || pending {
+		t.Fatalf("unchanged connections: restart_required=%t, err=%v", pending, err)
+	}
+	settings.Database.Password = "updated-fixture"
+	if err := config.SaveRuntimeSettings(s.RuntimeConfigPath, settings); err != nil {
+		t.Fatal(err)
+	}
+	if _, pending, err := s.configuredConnections(); err != nil || !pending {
+		t.Fatalf("changed credential: restart_required=%t, err=%v", pending, err)
+	}
+}
+
 func TestCSVSiteNameText(t *testing.T) {
 	for _, name := range []string{"=1", "  +1", "-1", "@name", "\ttext", " \n=1", "\ufeff＝1", "＋1", "－1", "＠name"} {
 		if csvSiteName(name) != "'"+name {

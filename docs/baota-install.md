@@ -46,9 +46,11 @@ chmod 700 data
 | `GOSTAT_ADDR` | 保持 `127.0.0.1:18081`，不要直接监听公网网卡 |
 | `GOSTAT_BASE_URL` | 改为真实 HTTPS 统计域名，例如 `https://stats.example.com` |
 | `GOSTAT_DB_DSN` | 填写已创建的 MariaDB 地址、库名、用户名和密码，保留 `parseTime=true`、`loc=UTC`、`charset=utf8mb4` 等连接参数 |
-| `GOSTAT_REDIS_ADDR`、`GOSTAT_REDIS_PASSWORD`、`GOSTAT_REDIS_DB` | 按宝塔 Redis 实例配置；Redis 8 必须启用 AOF |
+| `GOSTAT_REDIS_ADDR`、`GOSTAT_REDIS_PASSWORD`、`GOSTAT_REDIS_DB` | 按宝塔 Redis 实例配置；Redis 8 必须启用 AOF。允许 `allkeys-lfu` 时需接受淘汰造成热数据缺失；无损采集要求关键队列独立 Redis 并使用 `noeviction` |
 | `GOSTAT_REDIS_AGGREGATION` | 默认 `true`，采集热写和报表持久化模式 |
-| `GOSTAT_REDIS_DETAIL_TTL` | Redis 会话/近期明细保留时间，默认 `72h` |
+| `GOSTAT_REDIS_DETAIL_TTL` | Redis 会话/近期明细和最近搜索保留时间，默认 `24h` |
+| `GOSTAT_REDIS_AGGREGATE_TTL` | Redis 热聚合快照保留时间，默认 `6h`，必须至少为 Flusher 间隔的 3 倍 |
+| `GOSTAT_REDIS_DEDUPE_TTL` | 事件幂等去重键保留时间，默认 `1h` |
 | `GOSTAT_REDIS_FLUSH_INTERVAL` | Redis 聚合批量覆盖 MariaDB 的间隔，默认 `1m` |
 | `GOSTAT_ADMIN_USERNAME`、`GOSTAT_ADMIN_PASSWORD` | 首次启动前设置独立管理员用户名和密码。生产模式会拒绝默认密码 `admin123` |
 | `GOSTAT_SESSION_SECRET` | 粘贴一条独立的 `openssl rand -hex 32` 输出 |
@@ -60,6 +62,20 @@ chmod 700 data
 程序启动时自动读取当前应用目录的 `gostat.env`。文件每行使用 `KEY=VALUE`，支持空行、整行 `#` 注释、可选 `export` 前缀和成对的单双引号；不会执行 Shell 命令或变量展开。已存在的进程环境变量优先于文件配置，可通过 `GOSTAT_ENV_FILE=/其他路径/gostat.env` 指定其他文件。不要把真实凭据提交到 Git、放入网站公开目录或发送到日志中。程序写入 `data/runtime-config.json` 的 MariaDB/Redis/IP 库连接优先于环境文件，修改连接配置后需重启程序。
 
 启用 `GOSTAT_TRUST_PROXY_HEADERS` 时必须同时配置 `GOSTAT_TRUSTED_PROXY_CIDRS`；直接运行且没有反向代理时应将该开关设为 `false`。
+
+### Redis allkeys-lfu
+
+允许 Redis 淘汰热数据时可使用以下策略，但必须理解其边界：
+
+```conf
+maxmemory 3221225472
+requirepass <REDIS_PASSWORD>
+maxclients 10000
+maxmemory-policy allkeys-lfu
+maxmemory-samples 10
+```
+
+`allkeys-lfu` 达到内存上限后可能淘汰采集 Stream、热聚合、会话或 HLL。程序会跳过已缺失的热 Key，避免 Flusher 用零值覆盖 MariaDB，并在报表 warnings 和运行状态中提示淘汰；未消费事件和已淘汰明细仍可能缺失。要求采集无损时，应将关键队列和当日热聚合放到独立 Redis，并设置 `maxmemory-policy noeviction`。`maxclients 10000` 还需要系统的文件描述符上限足够，否则实际连接数会被 `ulimit -n` 限制。
 
 ## 手动启动
 
@@ -138,6 +154,8 @@ arm64 包名相应替换。压缩包不包含 `gostat.env` 和 `data/`，因此�
 新版本会在启动时和每天检查一次未来日期，并自动补齐至少未来 32 个自然日。如果数据库曾在过渡版本中建立月分区，`029` 会读取每张时间表实际最早日期并自动重建为日分区。迁移器在 `027` 与 `029` 同批执行时会跳过年月分区这一中间步骤，避免全新库或首次升级时重复重建。它不会自动删除分区；保存周期和站点清空仍按批次删除数据，以保证 UV/IP 身份覆盖和站点清空状态正确。**现有站点仍不需要手工导入 SQL、重录统计数据或清空 Redis**。如果迁移被中断，先查看当前 MariaDB 进程和磁盘余量，保留原数据库，再重新启动新程序继续升级；不要在迁移未完成时启动旧写入进程。
 
 升级到含迁移 `032` 和 `033` 的 Redis 热聚合版本时，会新增 `metric_hll_days`、`ip_daily` 和每日估算列，并按日分区。升级前必须停止旧版采集进程，确认 Redis AOF 已开启且回放正常，再启动一个使用 `GOSTAT_REDIS_AGGREGATION=true` 的新进程。旧版 MariaDB 明细表保留用于历史兼容和清理，但新采集不再写入逐 PV 行。启动后等待至少一个 `GOSTAT_REDIS_FLUSH_INTERVAL`，检查 `/api/ready`、Redis Stream 长度、Flusher 日志和报表聚合是否有值。
+
+迁移 `034` 和 `035` 在原有蜘蛛日摘要表中添加快照检查点和去重进度。升级时同样先停止旧进程；新程序启动会自动执行迁移，无需手工导入 SQL 或清空 Redis。已有抓取次数仍可查；仅有次数、没有去重依据的历史记录不会被补成精确页面数或 IP 数。
 
 不要混跑新旧版本的采集进程。若回退到不维护概况小时摘要的旧二进制并恢复了采集，再升回新版前应先停止写入，请数据库管理员将受旧写入影响的会话开始小时标记为未核验（`hourly_metrics.card_sessions=NULL`），让新版按明细重新核对。不要删除会话或小时汇总。
 

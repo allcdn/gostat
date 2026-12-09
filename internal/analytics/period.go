@@ -2,9 +2,7 @@ package analytics
 
 import (
 	"context"
-	"crypto/sha256"
 	"database/sql"
-	"encoding/hex"
 	"fmt"
 	"time"
 
@@ -48,6 +46,13 @@ type periodBucket struct {
 	maxUV, maxIP, maxNew, maxOld int64
 	sumNew                       int64
 	closed, duration             int64
+	hllDays                      []hllDay
+}
+
+type hllDay struct {
+	day    time.Time
+	scope  string
+	uv, ip int64
 }
 
 // 宽度为零表示整个请求周期；否则，时间桶从周期首个本地日期开始划分，最后一个桶可能较短。
@@ -87,8 +92,19 @@ func (s *Store) periodBuckets(ctx context.Context, siteID int64, start, end time
 			args = append(args, encoded, f.Value)
 		}
 	}
-	rows, err := s.reader().QueryContext(ctx, `SELECT bucket_date,pv,uv,ip,visits,`+stats+` FROM `+table+
-		` d WHERE site_id=? AND bucket_date>=? AND bucket_date<?`+extra+` ORDER BY bucket_date`, args...)
+	counts, joins := "d.uv,d.ip", ""
+	if s.hllOnly {
+		scope := "'site'"
+		if len(filters) > 0 {
+			scope = "CONCAT('dim:',d.dimension,':',LOWER(HEX(d.dimension_hash)))"
+		}
+		joins = " LEFT JOIN metric_hll_days v ON v.site_id=d.site_id AND v.bucket_date=d.bucket_date AND v.kind='v' AND v.scope=" + scope +
+			" LEFT JOIN metric_hll_days i ON i.site_id=d.site_id AND i.bucket_date=d.bucket_date AND i.kind='i' AND i.scope=" + scope
+		counts = "GREATEST(d.uv,COALESCE(v.estimate,0)),GREATEST(d.ip,COALESCE(i.estimate,0))"
+		stats += "," + scope
+	}
+	rows, err := s.reader().QueryContext(ctx, `SELECT d.bucket_date,pv,`+counts+`,visits,`+stats+` FROM `+table+
+		` d`+joins+` WHERE d.site_id=? AND d.bucket_date>=? AND d.bucket_date<?`+extra+` ORDER BY d.bucket_date`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("read period aggregates: %w", err)
 	}
@@ -98,7 +114,12 @@ func (s *Store) periodBuckets(ctx context.Context, siteID int64, start, end time
 	for rows.Next() {
 		var day time.Time
 		var pv, uv, ip, visits, fresh, old, closed, duration int64
-		if err := rows.Scan(&day, &pv, &uv, &ip, &visits, &fresh, &old, &closed, &duration); err != nil {
+		var scope string
+		dest := []any{&day, &pv, &uv, &ip, &visits, &fresh, &old, &closed, &duration}
+		if s.hllOnly {
+			dest = append(dest, &scope)
+		}
+		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
 		day = civilDate(day, start.Location())
@@ -115,6 +136,9 @@ func (s *Store) periodBuckets(ctx context.Context, siteID int64, start, end time
 			positions[slot] = position
 		}
 		b := &buckets[position]
+		if s.hllOnly {
+			b.hllDays = append(b.hllDays, hllDay{day, scope, uv, ip})
+		}
 		if b.days == 0 || !day.Before(b.last) {
 			b.days++
 		}
@@ -147,8 +171,11 @@ func (s *Store) periodBuckets(ctx context.Context, siteID int64, start, end time
 		b.Coverage = &Coverage{Start: b.first, End: b.last, State: "partial", Accuracy: "estimated", Reason: "incomplete_identity_coverage"}
 	}
 	if s.hllOnly {
-		if err := s.mergeMetricHLLBuckets(ctx, siteID, start, end, width, filters, positions, buckets); err != nil {
-			return nil, err
+		for i := range buckets {
+			s.mergeMetricHLL(ctx, siteID, &buckets[i])
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 		}
 		return buckets, nil
 	}
@@ -211,81 +238,50 @@ func (s *Store) periodBuckets(ctx context.Context, siteID int64, start, end time
 	return buckets, nil
 }
 
-// mergeMetricHLLBuckets 合并每日估算值；Redis 仍在明细周期内时优先做跨日 PFCOUNT。
-func (s *Store) mergeMetricHLLBuckets(ctx context.Context, siteID int64, start, end time.Time, width int, filters []dimensionFilter, positions map[int]int, buckets []periodBucket) error {
-	scope := "site"
-	if len(filters) == 1 {
-		filter := filters[0]
-		digest := sha256.Sum256([]byte(filter.Value))
-		scope = "dim:" + filter.Dimension + ":" + hex.EncodeToString(digest[:])
+func (s *Store) mergeMetricHLL(ctx context.Context, siteID int64, b *periodBucket) {
+	b.UV, b.IP = b.visitorDays, b.ipDays
+	b.Coverage.Reason = "hll_estimate"
+	if len(b.hllDays) > 1 {
+		b.Coverage.Reason = "daily_hll_upper_bound"
+		if s.hot != nil && len(b.hllDays) == b.days && b.days == naturalDays(b.first, b.last.AddDate(0, 0, -1)) {
+			s.mergeHotHLL(ctx, siteID, b)
+		}
 	}
-	from, until := start.Format(dateLayout), end.Format(dateLayout)
-	rows, err := s.reader().QueryContext(ctx, `SELECT bucket_date,kind,estimate
-		FROM metric_hll_days WHERE site_id=? AND scope=? AND bucket_date>=? AND bucket_date<?
-		ORDER BY bucket_date,kind`, siteID, scope, from, until)
+	b.NewVisitors = min(b.sumNew, b.UV)
+	b.OldVisitors = max(0, b.UV-b.NewVisitors)
+}
+
+// PFCOUNT 会忽略缺失的 Key。UV 和 IP 分别与已落库的逐日估算核对，再合并跨日草图。
+func (s *Store) mergeHotHLL(ctx context.Context, siteID int64, b *periodBucket) {
+	scope := b.hllDays[0].scope
+	uvOK, ipOK := true, true
+	for _, d := range b.hllDays {
+		if d.scope != scope {
+			return
+		}
+		uv, ip, err := s.hot.ReadHLLRange(ctx, siteID, d.day, d.day.AddDate(0, 0, 1), scope)
+		if err != nil {
+			return
+		}
+		uvOK, ipOK = uvOK && uv == d.uv, ipOK && ip == d.ip
+		if !uvOK && !ipOK {
+			return
+		}
+	}
+	uv, ip, err := s.hot.ReadHLLRange(ctx, siteID, b.first, b.last, scope)
 	if err != nil {
-		return fmt.Errorf("read metric HLL: %w", err)
+		return
 	}
-	defer rows.Close()
-	merged := make(map[int]map[string]int64)
-	for rows.Next() {
-		var day time.Time
-		var kind string
-		var estimate int64
-		if err := rows.Scan(&day, &kind, &estimate); err != nil {
-			return err
-		}
-		slot := periodIndex(start, civilDate(day, start.Location()), width)
-		if _, ok := positions[slot]; !ok {
-			continue
-		}
-		if merged[slot] == nil {
-			merged[slot] = make(map[string]int64)
-		}
-		if estimate > merged[slot][kind] {
-			merged[slot][kind] = estimate
-		}
+	uvOK, ipOK = uvOK && uv >= b.maxUV, ipOK && ip >= b.maxIP
+	if uvOK {
+		b.UV = uv
 	}
-	if err := rows.Err(); err != nil {
-		return err
+	if ipOK {
+		b.IP = ip
 	}
-	for slot, kinds := range merged {
-		idx, ok := positions[slot]
-		if !ok {
-			continue
-		}
-		b := &buckets[idx]
-		if estimate := kinds["v"]; estimate > 0 {
-			b.UV = max(b.UV, estimate)
-		}
-		if estimate := kinds["i"]; estimate > 0 {
-			b.IP = max(b.IP, estimate)
-		}
-		b.NewVisitors = min(b.sumNew, b.UV)
-		b.OldVisitors = max(0, b.UV-b.NewVisitors)
-		b.Coverage.Accuracy = "estimated"
+	if uvOK && ipOK {
 		b.Coverage.Reason = "hll_estimate"
 	}
-	if s.hot != nil {
-		for i := range buckets {
-			b := &buckets[i]
-			uv, ip, err := s.hot.ReadHLLRange(ctx, siteID, b.start, b.end, scope)
-			if err != nil {
-				return err
-			}
-			if uv > 0 {
-				b.UV = max(b.UV, uv)
-			}
-			if ip > 0 {
-				b.IP = max(b.IP, ip)
-			}
-			b.NewVisitors = min(b.sumNew, b.UV)
-			b.OldVisitors = max(0, b.UV-b.NewVisitors)
-			b.Coverage.Accuracy = "estimated"
-			b.Coverage.Reason = "hll_estimate"
-		}
-	}
-	return nil
 }
 
 func periodIdentityQuery(siteID int64, start, end time.Time, width int, filters []dimensionFilter, classify bool) (string, []any) {

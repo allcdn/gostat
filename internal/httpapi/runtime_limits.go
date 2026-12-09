@@ -90,10 +90,17 @@ func (s *Server) runtimeLimitSnapshot() domain.RuntimeLimits {
 	return limits
 }
 
-func (s *Server) setRuntimeLimits(limits domain.RuntimeLimits) {
+func (s *Server) persistRuntimeLimits(ctx context.Context, limits domain.RuntimeLimits) error {
+	// 串行保存并应用限额；数据库写入期间，其他请求仍可读取上次成功的配置。
+	s.runtimeLimitsSaveMu.Lock()
+	defer s.runtimeLimitsSaveMu.Unlock()
+	if err := s.Store.SaveRuntimeLimits(ctx, limits); err != nil {
+		return err
+	}
 	s.runtimeLimitsMu.Lock()
 	s.runtimeLimits = limits
 	s.runtimeLimitsMu.Unlock()
+	return nil
 }
 
 func (s *Server) runtimeUsage(kind string) *usageWindow {
@@ -126,6 +133,7 @@ func (s *Server) runtimeStatus(w http.ResponseWriter, r *http.Request) {
 	if s.Queue != nil {
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		status, err := s.Queue.Status(ctx)
+		stats, statsErr := s.Queue.RuntimeStats(ctx)
 		cancel()
 		if err == nil {
 			queueStatus = map[string]any{
@@ -133,6 +141,12 @@ func (s *Server) runtimeStatus(w http.ResponseWriter, r *http.Request) {
 				"dead": status.Dead, "dead_retention_days": redisrepo.DeadLetterRetentionDays,
 				"oldest_age_seconds": status.OldestAge.Seconds(),
 			}
+		}
+		if statsErr == nil {
+			queueStatus["maxmemory_policy"] = stats.MaxMemoryPolicy
+			queueStatus["maxmemory"] = stats.MaxMemory
+			queueStatus["used_memory"] = stats.UsedMemory
+			queueStatus["evicted_keys"] = stats.EvictedKeys
 		}
 	}
 	var users, sites int64
@@ -197,11 +211,10 @@ func (s *Server) updateRuntimeLimits(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, "invalid_runtime_limits", err.Error())
 		return
 	}
-	if err := s.Store.SaveRuntimeLimits(r.Context(), limits); err != nil {
+	if err := s.persistRuntimeLimits(r.Context(), limits); err != nil {
 		jsonError(w, http.StatusInternalServerError, "runtime_limits_error", "保存访问限流设置失败，请稍后重试")
 		return
 	}
-	s.setRuntimeLimits(limits)
 	userID := userFrom(r).ID
 	s.Store.Audit(r.Context(), userID, "runtime.limits.update", "global", 0,
 		`{"collect":`+strconv.Itoa(limits.CollectRatePerMinute)+

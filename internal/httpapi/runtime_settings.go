@@ -76,7 +76,11 @@ func (s *Server) saveRuntimeSettings(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, "runtime_settings_error", "保存连接设置失败，请稍后重试")
 		return
 	}
-	_, pending, _ := s.configuredConnections()
+	_, pending, err := s.configuredConnections()
+	if err != nil {
+		jsonError(w, http.StatusInternalServerError, "runtime_settings_error", "连接设置已写入，但读取确认失败，请刷新后检查")
+		return
+	}
 	s.Store.Audit(r.Context(), userFrom(r).ID, "runtime.connections.update", "global", 0, `{"restart_required":`+strconv.FormatBool(pending)+`}`)
 	writeJSON(w, http.StatusOK, map[string]any{"saved": true, "restart_required": pending, "checks": checks})
 }

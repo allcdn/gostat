@@ -40,6 +40,19 @@ func TestLoadValidatesRedisDB(t *testing.T) {
 	}
 }
 
+func TestLoadUsesCompactRedisTTLDefaults(t *testing.T) {
+	t.Setenv("GOSTAT_SESSION_SECRET", "01234567890123456789012345678901")
+	t.Setenv("GOSTAT_IP_HMAC_SECRET", "01234567890123456789012345678901")
+	t.Setenv("GOSTAT_ADMIN_PASSWORD", "test-password")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.RedisDetailTTL != 24*time.Hour || cfg.RedisAggregateTTL != 6*time.Hour || cfg.RedisDedupeTTL != time.Hour {
+		t.Fatalf("redis TTL defaults = detail=%s aggregate=%s dedupe=%s", cfg.RedisDetailTTL, cfg.RedisAggregateTTL, cfg.RedisDedupeTTL)
+	}
+}
+
 func TestLoadUsesUsernameDefaults(t *testing.T) {
 	t.Setenv("GOSTAT_SESSION_SECRET", "01234567890123456789012345678901")
 	t.Setenv("GOSTAT_IP_HMAC_SECRET", "01234567890123456789012345678901")

@@ -3,12 +3,15 @@ package mariadb
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"time"
 
 	"gostat/internal/domain"
 )
 
 const RetentionVersionKey = "retention_job_id"
+
+var ErrRetentionVersionConflict = errors.New("retention settings changed")
 
 type RetentionJob struct {
 	ID          int64      `json:"id"`
@@ -82,6 +85,10 @@ func LockRetentionPolicy(ctx context.Context, tx *sql.Tx) (domain.GlobalSettings
 }
 
 func (s *Store) ScheduleGlobalSettings(ctx context.Context, settings domain.GlobalSettings) (RetentionJob, error) {
+	return s.SaveRetentionSettings(ctx, settings, nil, 0, "")
+}
+
+func (s *Store) SaveRetentionSettings(ctx context.Context, settings domain.GlobalSettings, expectedVersion *int64, userID int64, auditMetadata string) (RetentionJob, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return RetentionJob{}, err
@@ -90,6 +97,9 @@ func (s *Store) ScheduleGlobalSettings(ctx context.Context, settings domain.Glob
 	prev, err := lockRetentionVersion(ctx, tx)
 	if err != nil {
 		return RetentionJob{}, err
+	}
+	if expectedVersion != nil && *expectedVersion != prev {
+		return RetentionJob{}, ErrRetentionVersionConflict
 	}
 	var now time.Time
 	if err := tx.QueryRowContext(ctx, `SELECT UTC_TIMESTAMP(3)`).Scan(&now); err != nil {
@@ -118,6 +128,12 @@ func (s *Store) ScheduleGlobalSettings(ctx context.Context, settings domain.Glob
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE app_settings SET setting_value=?,updated_at=? WHERE setting_key=?`, id, now, RetentionVersionKey); err != nil {
 		return RetentionJob{}, err
+	}
+	if userID > 0 {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO audit_logs(user_id,action,target_type,target_id,metadata_json,created_at)
+			VALUES(?,'global.retention.update','retention_job',?,?,?)`, userID, id, auditMetadata, now); err != nil {
+			return RetentionJob{}, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return RetentionJob{}, err

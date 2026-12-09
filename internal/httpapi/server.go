@@ -48,6 +48,7 @@ type Server struct {
 	Analytics                *analytics.Store
 	RuntimeConfigPath        string
 	runtimeSettingsMu        sync.Mutex
+	runtimeLimitsSaveMu      sync.Mutex
 	runtimeLimitsMu          sync.RWMutex
 	runtimeLimits            domain.RuntimeLimits
 	collectUsage             usageWindow
@@ -61,6 +62,8 @@ type Server struct {
 	RedisDB                  int
 	RedisAggregation         bool
 	RedisDetailTTL           time.Duration
+	RedisAggregateTTL        time.Duration
+	RedisDedupeTTL           time.Duration
 	RedisFlushInterval       time.Duration
 	GeoIPDBPath              string
 	BaseURL                  string
@@ -148,6 +151,7 @@ func (s *Server) Handler() http.Handler {
 		admin.Put("/api/admin/sites/{siteID}", s.updateSite)
 		admin.Post("/api/admin/sites/{siteID}/rotate-key", s.rotateSiteKey)
 		admin.Post("/api/admin/sites/{siteID}/clear-data", s.clearSiteData)
+		admin.Get("/api/admin/sites/{siteID}/clear-data/latest", s.limitedRead("query", s.siteDataClearJob))
 		admin.Get("/api/admin/sites/{siteID}/clear-data/{jobID}", s.limitedRead("query", s.siteDataClearJob))
 		admin.Delete("/api/admin/sites/{siteID}", s.deleteSite)
 		admin.Post("/api/admin/password", s.changePassword)
@@ -537,20 +541,39 @@ func (s *Server) globalSettings(w http.ResponseWriter, r *http.Request) {
 func (s *Server) aggregationStatus(ctx context.Context, checkPersistence bool) map[string]any {
 	detailTTL := s.RedisDetailTTL
 	if detailTTL <= 0 {
-		detailTTL = 72 * time.Hour
+		detailTTL = 24 * time.Hour
 	}
 	flushInterval := s.RedisFlushInterval
 	if flushInterval <= 0 {
 		flushInterval = time.Minute
 	}
+	aggregateTTL := s.RedisAggregateTTL
+	if aggregateTTL <= 0 {
+		aggregateTTL = 6 * time.Hour
+	}
+	dedupeTTL := s.RedisDedupeTTL
+	if dedupeTTL <= 0 {
+		dedupeTTL = time.Hour
+	}
 	status := map[string]any{
 		"enabled":                s.RedisAggregation,
 		"detail_ttl_seconds":     int64(detailTTL / time.Second),
+		"aggregate_ttl_seconds":  int64(aggregateTTL / time.Second),
+		"dedupe_ttl_seconds":     int64(dedupeTTL / time.Second),
 		"flush_interval_seconds": int64(flushInterval / time.Second),
 		"persistence_required":   s.RedisAggregation,
 	}
 	if !checkPersistence || !s.RedisAggregation || s.Queue == nil {
 		return status
+	}
+	statsCtx, statsCancel := context.WithTimeout(ctx, 800*time.Millisecond)
+	stats, statsErr := s.Queue.RuntimeStats(statsCtx)
+	statsCancel()
+	if statsErr == nil {
+		status["maxmemory_policy"] = stats.MaxMemoryPolicy
+		status["maxmemory"] = stats.MaxMemory
+		status["used_memory"] = stats.UsedMemory
+		status["evicted_keys"] = stats.EvictedKeys
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
 	defer cancel()
@@ -566,11 +589,12 @@ func (s *Server) aggregationStatus(ctx context.Context, checkPersistence bool) m
 
 func (s *Server) updateGlobalSettings(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		RawEventRetentionDays  *int `json:"raw_event_retention_days"`
-		DetailRetentionDays    *int `json:"detail_retention_days"`
-		AggregateRetentionDays *int `json:"aggregate_retention_days"`
-		IPFactRetentionDays    *int `json:"ip_fact_retention_days"`
-		VisitorRetentionDays   *int `json:"visitor_retention_days"`
+		ConfigVersion          *int64 `json:"config_version"`
+		RawEventRetentionDays  *int   `json:"raw_event_retention_days"`
+		DetailRetentionDays    *int   `json:"detail_retention_days"`
+		AggregateRetentionDays *int   `json:"aggregate_retention_days"`
+		IPFactRetentionDays    *int   `json:"ip_fact_retention_days"`
+		VisitorRetentionDays   *int   `json:"visitor_retention_days"`
 	}
 	if err := decodeJSON(r, &body); err != nil {
 		jsonError(w, http.StatusBadRequest, "invalid_request", "请求格式无效")
@@ -592,13 +616,20 @@ func (s *Server) updateGlobalSettings(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, "invalid_retention", err.Error())
 		return
 	}
-	job, err := s.Store.ScheduleGlobalSettings(r.Context(), settings)
+	if body.ConfigVersion != nil && *body.ConfigVersion < 0 {
+		jsonError(w, http.StatusBadRequest, "invalid_retention", "配置版本无效")
+		return
+	}
+	job, err := s.Store.SaveRetentionSettings(r.Context(), settings, body.ConfigVersion, userFrom(r).ID, globalSettingsAuditMetadata(settings))
+	if errors.Is(err, mariadb.ErrRetentionVersionConflict) {
+		jsonError(w, http.StatusConflict, "retention_version_conflict", "保存周期已被修改，请重新读取设置后再保存")
+		return
+	}
 	if err != nil {
 		jsonError(w, http.StatusInternalServerError, "settings_error", "更新数据保存周期失败，请稍后重试")
 		return
 	}
 	settings.UpdatedAt = job.ScheduledAt
-	s.Store.Audit(r.Context(), userFrom(r).ID, "global.retention.update", "retention_job", job.ID, globalSettingsAuditMetadata(settings))
 	writeJSON(w, http.StatusOK, map[string]any{"retention": settings, "config_version": job.ID, "job_id": job.ID})
 }
 
@@ -692,12 +723,7 @@ func (s *Server) createSite(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, "create_site_error", "创建站点失败")
 		return
 	}
-	if s.Queue != nil {
-		if err := s.Queue.PutSite(r.Context(), site); err != nil {
-			slog.WarnContext(r.Context(), "site cache refresh failed after create", "site_id", site.ID, "error", err)
-		}
-	}
-	writeJSON(w, http.StatusCreated, site)
+	s.siteSaved(w, r, http.StatusCreated, site)
 }
 
 func normalizeSiteFields(name, domainName, timezone string) (string, string, string, error) {
@@ -751,6 +777,10 @@ func (s *Server) siteFromQuery(w http.ResponseWriter, r *http.Request) (domain.S
 func (s *Server) export(w http.ResponseWriter, r *http.Request) {
 	site, _, err := s.siteFromQuery(w, r)
 	if err != nil {
+		return
+	}
+	if site.ClearingAt != nil {
+		jsonError(w, http.StatusConflict, "site_data_clearing", "站点数据正在清空，请稍后重试")
 		return
 	}
 	filter, _, err := s.v2Filter(r, site)

@@ -48,10 +48,10 @@ func TestSiteMetricsAccountScope(t *testing.T) {
 	for _, id := range []int64{clearing, deleted} {
 		exec(`INSERT INTO daily_metrics(site_id,bucket_date,pv,updated_at) VALUES(?,UTC_DATE()-INTERVAL 1 DAY,33,UTC_TIMESTAMP(3))`, id)
 	}
-	if _, err := store.ScheduleSiteDataClear(ctx, other.ID, clearing); err != nil {
+	if _, err := store.ScheduleSiteDataClear(ctx, other.ID, clearing, "clearing.test", nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.HardDeleteSite(ctx, other.ID, deleted); err != nil {
+	if err := store.HardDeleteSite(ctx, other.ID, deleted, nil); err != nil {
 		t.Fatal(err)
 	}
 	const endpoint = "/api/admin/v2/site-metrics?site_ids="

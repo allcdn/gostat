@@ -123,26 +123,9 @@ func Step(ctx context.Context, db *sql.DB, site int64) (bool, error) {
 }
 
 func writeGroups(ctx context.Context, tx *sql.Tx, site int64, gs groups) error {
-	ids, err := dictionary(ctx, tx, site, gs, true)
-	if err != nil {
-		return err
-	}
-	type wordKey struct {
-		dayKey
-		kind int
-		word uint64
-	}
-	words := map[wordKey]uint64{}
 	var rows []dayKey
-	for k, g := range gs {
+	for k := range gs {
 		rows = append(rows, k)
-		for m := range g.members {
-			id := ids[m]
-			if id == 0 {
-				return errors.New("missing spider member")
-			}
-			words[wordKey{k, m.kind, id >> 6}] |= uint64(1) << (id & 63)
-		}
 	}
 	for batch := range slices.Chunk(rows, 128) {
 		args := make([]any, 0, len(batch)*6)
@@ -153,6 +136,29 @@ func writeGroups(ctx context.Context, tx *sql.Tx, site int64, gs groups) error {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO spider_daily(site_id,bucket_date,browser,crawls,first_at,last_at) VALUES `+values("(?,?,?,?,?,?)", len(batch))+
 			" ON DUPLICATE KEY UPDATE crawls=crawls+VALUES(crawls),first_at=LEAST(first_at,VALUES(first_at)),last_at=GREATEST(last_at,VALUES(last_at))", args...); err != nil {
 			return err
+		}
+	}
+	return writeMembers(ctx, tx, site, gs)
+}
+
+func writeMembers(ctx context.Context, tx *sql.Tx, site int64, gs groups) error {
+	ids, err := dictionary(ctx, tx, site, gs, true)
+	if err != nil {
+		return err
+	}
+	type wordKey struct {
+		dayKey
+		kind int
+		word uint64
+	}
+	words := map[wordKey]uint64{}
+	for k, g := range gs {
+		for m := range g.members {
+			id := ids[m]
+			if id == 0 {
+				return errors.New("missing spider member")
+			}
+			words[wordKey{k, m.kind, id >> 6}] |= uint64(1) << (id & 63)
 		}
 	}
 	keys := make([]wordKey, 0, len(words))

@@ -6,7 +6,7 @@ import (
 )
 
 // 先比较全部来源，再在数据库中分页，避免按各周期的前若干名截断来源。
-func (s *Store) sourceRiseRows(ctx context.Context, filter Filter, current, previous resolvedFilter, metric string) ([]ReportRow, int64, error) {
+func (s *Store) sourceRiseRows(ctx context.Context, filter Filter, current, previous resolvedFilter, metric, direction string) ([]ReportRow, int64, error) {
 	limit, offset, err := normalizePagination(filter)
 	if err != nil {
 		return nil, 0, err
@@ -38,7 +38,7 @@ func (s *Store) sourceRiseRows(ctx context.Context, filter Filter, current, prev
 		ELSE ROUND(100*(CAST(` + metric + ` AS DECIMAL(30,0))-CAST(compare_` + metric + ` AS DECIMAL(30,0)))/compare_` + metric + `,2) END change_pct
 		FROM totals WHERE ` + metric + `+compare_` + metric + `>=5
 	), ranked AS (
-		SELECT scored.*,ROW_NUMBER() OVER (ORDER BY change_pct DESC,` + metric + ` DESC,dimension_key ASC) position,
+		SELECT scored.*,ROW_NUMBER() OVER (ORDER BY change_pct ` + direction + `,` + metric + ` DESC,dimension_key ASC) position,
 		COUNT(*) OVER () total_rows FROM scored
 	)
 	SELECT dimension_key,label,pv,uv,ip,visits,compare_uv,compare_ip,compare_visits,change_pct,accurate,position,total_rows
@@ -76,22 +76,17 @@ func (s *Store) sourceRiseRows(ctx context.Context, filter Filter, current, prev
 
 func (s *Store) sourceRiseRangeQuery(ctx context.Context, r resolvedFilter, filters []dimensionFilter) (string, []any, error) {
 	dimensions := []string{"source_domain"}
-	if s.hllOnly {
-		where := "site_id=? AND bucket_date>=? AND bucket_date<? AND dimension='source_domain'"
-		args := []any{r.SiteID, r.StartAt.Format(dateLayout), r.EndAt.Format(dateLayout)}
-		for _, filter := range filters {
-			where += " AND dimension_hash=UNHEX(SHA2(?,256))"
-			args = append(args, filter.Value)
-		}
-		return `SELECT 'source_domain' dimension,dimension_key,MAX(label) label,SUM(pv) pv,MAX(uv) uv,MAX(ip) ip,SUM(visits) visits,0 accurate
-			FROM dimension_daily WHERE ` + where + ` GROUP BY dimension_key`, args, nil
-	}
 	if len(filters) > 0 {
 		if err := s.requireDetail(ctx, r, r.StartAt, r.EndAt); err != nil {
 			return "", nil, err
 		}
 		query, args, err := jointDimensionQuery(r, filters, dimensions)
 		return "SELECT q.*,1 accurate FROM (" + query + ") q", args, err
+	}
+	if s.hllOnly {
+		return `SELECT 'source_domain' dimension,dimension_key,MAX(label) label,SUM(pv) pv,SUM(uv) uv,SUM(ip) ip,SUM(visits) visits,0 accurate
+			FROM dimension_daily WHERE site_id=? AND bucket_date>=? AND bucket_date<? AND dimension='source_domain'
+			GROUP BY dimension_key`, []any{r.SiteID, r.StartAt.Format(dateLayout), r.EndAt.Format(dateLayout)}, nil
 	}
 	applied, err := s.identityCutover(ctx)
 	if err != nil {

@@ -98,6 +98,71 @@ func TestUpdateReplacesValidatedDatabaseAndKeepsItOnFailure(t *testing.T) {
 	}
 }
 
+func TestUpdateScheduleSurvivesPathChange(t *testing.T) {
+	dir := t.TempDir()
+	statePath := filepath.Join(dir, "schedule.json")
+	old, err := NewUpdater(New(filepath.Join(dir, "old.ipdb")), statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	due := time.Date(2000, 1, 2, 3, 4, 5, 0, time.UTC)
+	future := due.AddDate(200, 0, 0)
+	saved := old.state
+	saved.IntervalHours, saved.NextUpdateAt = 24, &future
+	saved.Version, saved.ETag, saved.Checksum = "old version", "old etag", "old checksum"
+	saved.Result, saved.LastUpdatedAt, saved.LastCheckedAt = "updated", &due, &due
+	r := New(filepath.Join(dir, "new.ipdb"))
+	if err := old.save(saved); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // Restart before the first update has written the new path to disk.
+		restarted, err := NewUpdater(r, statePath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if next := restarted.Status().NextUpdateAt; next == nil || !next.Equal(future) {
+			t.Fatalf("path change moved a future deadline: got %v, want %v", next, future)
+		}
+	}
+	saved.NextUpdateAt = &due
+	if err := old.save(saved); err != nil {
+		t.Fatal(err)
+	}
+	u, err := NewUpdater(r, statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status := u.Status()
+	if status.NextUpdateAt == nil || !status.NextUpdateAt.Equal(due) || status.IntervalHours != 24 {
+		t.Fatalf("path change postponed the saved deadline: got %v, want %v", status.NextUpdateAt, due)
+	}
+	if status.Path != r.path || status.Result != "" || status.LastUpdatedAt != nil || status.LastCheckedAt != nil || u.state.ETag != "" || u.state.Version != "" || u.state.Checksum != "" {
+		t.Fatalf("new path inherited old database status: %+v", u.state)
+	}
+	fixture := ipdbFixture(t)
+	u.client.Transport = transportFunc(func(req *http.Request) (*http.Response, error) {
+		if strings.HasSuffix(req.URL.Path, "/version") {
+			return testResponse(http.StatusOK, []byte("new version")), nil
+		}
+		return testResponse(http.StatusOK, fixture), nil
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() { defer close(done); u.Run(ctx) }()
+	t.Cleanup(func() { cancel(); <-done })
+	status = waitForUpdate(t, u, "updated") // No manual Start: the saved deadline was due.
+	if status.Version != "new version" || status.LastCheckedAt == nil || status.NextUpdateAt == nil || !status.NextUpdateAt.Equal(status.LastCheckedAt.Add(24*time.Hour)) {
+		t.Fatalf("unexpected automatic update status: %+v", status)
+	}
+	if err := u.SetInterval(0); err != nil {
+		t.Fatal(err)
+	}
+	disabled, err := NewUpdater(New(filepath.Join(dir, "third.ipdb")), statePath)
+	if err != nil || disabled.Status().IntervalHours != 0 || disabled.Status().NextUpdateAt != nil {
+		t.Fatalf("path change enabled a disabled schedule: %v", err)
+	}
+}
+
 func waitForUpdate(t *testing.T, u *Updater, result string) UpdateStatus {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)

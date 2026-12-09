@@ -99,13 +99,22 @@ SELECT setting_value FROM app_settings WHERE setting_key='deployment_admin_user_
 
 - 未就绪时检查终端或 `gostat.log`，确认 `gostat.env`、MariaDB、Redis、运行权限和端口。
 - Redis 不可用时采集返回 `503`，不会同步降级写 MariaDB。
+- Redis 淘汰单个站点配置后，采集进程只在共享版本标记与本地副本一致时继续接收。配置和标记同时丢失时等待后台刷新目录（正常每 5 分钟），不启用未核实或已重置的密钥。
 - 主流满 200 万条时拒绝新采集；事件连续处理 5 次仍失败后进入死信，死信满 10 万条时保留在 pending 等待恢复。
 - 死信默认保留 30 天，消费器启动后立即清理过期记录，并每小时检查一次。“设置 → 系统运行与限额”中的失败事件表示该窗口内仍保留的死信数量，不表示当前队列仍有同样多的错误；清理失败不会阻断采集，并按分钟退避重试。新死信带 `_error_code`：`page_view_missing` 表示离开事件找不到页面浏览，`processing_timeout` 表示处理超时，`processing_failed` 表示其他安全化后的处理失败。
 - 已识别机器人的 `page_leave` 不进入采集队列；升级前已入队的机器人离开事件会被直接确认，启动时还会定向清理 `event_name=page_leave`、`is_robot=true`、`_error_code=page_view_missing` 的历史死信。其他真实访客离开事件和其他失败原因不受影响。
 - 只读检查最近死信：`redis-cli XREVRANGE '{gostat:events}:dead' + - COUNT 20`。死信可能包含站点业务字段，不要输出到公开日志；重新投递前必须先确认原因和修复状态。
 - `appendfsync everysec` 下，HTTP `204` 只表示 Redis 接收事件，断电可能丢失尚未刷盘的数据。
-- 历史趋势读取 MariaDB 日/小时/维度聚合和每日 HLL 估算；实时、访问明细、最近搜索和当前蜘蛛读取 Redis 热键。响应慢时检查 readiness、慢查询、日期范围、Redis 内存和 Stream 积压。
+- Redis 使用 `allkeys-lfu` 时，内存达到上限后可能淘汰采集 Stream、热聚合或会话。程序会跳过已缺失的热 Key，不把空值覆盖到 MariaDB，并标记实时/近期报表可能不完整；需要无损采集时请将关键队列放到独立 `noeviction` Redis。
+- 排查淘汰风险：`redis-cli INFO memory`、`redis-cli INFO stats | grep evicted_keys`、`redis-cli XLEN gostat:events`。如果 `evicted_keys` 持续增长，应增加内存、缩短 Redis 明细周期或拆分关键队列与报表缓存，不要手工删除 Stream。
+- 趋势图中断不等于零流量。日汇总来自 MariaDB，尚未落库的日期可从 Redis 热聚合补入，同一天不会算两次。只有日汇总、没有小时记录时，可在趋势页切换为“按天”；比较周期缺数据时不计算变化率。
+- 新老访客以网站时区的所选周期为准。例如某人周一首次到访、周二再次到访，只看周二算老访客，查看整周仍算新访客。旧统计只有流量汇总、缺少可靠首次来访或周期去重依据时，仍可查看流量；访客分类显示覆盖不足，可查看能核实的单日人数，不累加代替全周期结果。延长 Redis 保存期不能恢复已过期的明细。
+- 实时访客、访问明细和最近搜索读取有界的近期会话记录。报表定位不到指定页时保留当前页，可继续逐页浏览或缩小筛选范围。响应慢时检查 readiness、慢查询、日期范围、Redis 内存和 Stream 积压。
+- 蜘蛛报表使用 MariaDB 日摘要和未落库的 Redis 增量。实时部分暂不可读时仍能查看已落库的抓取次数和时间；缺少页面或 IP 去重依据时，对应指标显示为“—”，不累加每日唯一数冒充跨日精确值。见[蜘蛛快照的升级、上限与口径](spider-snapshots.md)。
+- IP 地址明细以站点时区的自然日执行保存策略，不等待后台清理才隐藏过期数据。历史会话不返回地址；实时会话按最后观测该地址的页面浏览时间判断，离开事件不会延长可见期限。
 - Redis 热聚合模式必须开启 AOF；MariaDB Flusher 每 `GOSTAT_REDIS_FLUSH_INTERVAL` 覆盖聚合，失败时保留脏索引重试，不要手工清空 Redis 来“修复”报表。
+- Redis 明细默认保留 `24h`，热聚合快照默认 `6h`，事件去重默认 `1h`。缩短 `GOSTAT_REDIS_DETAIL_TTL` 会减少会话和搜索索引占用，但会缩短访问明细和最近搜索的可回查窗口；修改 `GOSTAT_REDIS_AGGREGATE_TTL` 时必须保证它至少覆盖 Flusher 间隔的 3 倍。
+- 升级或修改 TTL 后重启程序，启动任务会用 `SCAN` 分批把已有 `gostat:*` Key 收敛到新 TTL；旧的 `visitor` Hash 会迁移为 `visitor-first` 字符串后删除。Redis 不会自动回溯修改旧 Key，因此不能只改环境变量而不重启。
 - 数据库迁移使用 `GET_LOCK('gostat_schema_migrations')` 防止多实例并发执行，日分区补建使用 `GET_LOCK('gostat_partition_maintenance')`。运行日志出现分区检查告警时，`pMAXVALUE` 仍会接住写入；恢复数据库权限或锁等待后，每日任务会继续补建。
 
 ## 上线验收

@@ -196,21 +196,41 @@ func (s *Store) DeleteAuthSession(ctx context.Context, key string) error {
 	return err
 }
 
-func (s *Store) SitesForUser(ctx context.Context, userID int64) ([]domain.Site, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT s.id,s.name,s.domain,s.timezone,s.public_key,s.analytics_epoch,s.clearing_at,s.created_at,s.updated_at FROM sites s JOIN site_members m ON m.site_id=s.id WHERE m.user_id=? ORDER BY s.id`, userID)
+type MemberSite struct {
+	domain.Site
+	CanManage bool `json:"can_manage"`
+}
+
+var ErrSiteOwnerRequired = errors.New("site owner required")
+
+const memberSiteSelect = `SELECT s.id,s.name,s.domain,s.timezone,s.public_key,s.analytics_epoch,s.clearing_at,s.created_at,s.updated_at,m.role='owner'
+	FROM sites s JOIN site_members m ON m.site_id=s.id WHERE m.user_id=?`
+
+func (s *Store) SitesForUser(ctx context.Context, userID int64) ([]MemberSite, error) {
+	rows, err := s.db.QueryContext(ctx, memberSiteSelect+" ORDER BY s.id", userID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var sites []domain.Site
+	sites := make([]MemberSite, 0)
 	for rows.Next() {
-		site, err := scanSite(rows)
+		var canManage bool
+		site, err := scanSite(rows, &canManage)
 		if err != nil {
 			return nil, err
 		}
-		sites = append(sites, site)
+		sites = append(sites, MemberSite{Site: site, CanManage: canManage})
 	}
 	return sites, rows.Err()
+}
+
+func lockOwnedSite(ctx context.Context, tx *sql.Tx, userID, siteID int64) (domain.Site, error) {
+	var owner bool
+	site, err := scanSite(tx.QueryRowContext(ctx, memberSiteSelect+" AND s.id=? FOR UPDATE", userID, siteID), &owner)
+	if err == nil && !owner {
+		return domain.Site{}, ErrSiteOwnerRequired
+	}
+	return site, err
 }
 
 func (s *Store) SiteForUser(ctx context.Context, userID, siteID int64) (domain.Site, error) {
@@ -252,8 +272,30 @@ func (s *Store) SiteByPublicKey(ctx context.Context, key string) (domain.Site, e
 
 // AllSiteConfigs 供后台预热 Redis 站点目录，不进入采集请求路径。
 func (s *Store) AllSiteConfigs(ctx context.Context) ([]domain.Site, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id,name,domain,timezone,public_key,analytics_epoch,clearing_at,created_at,updated_at
-		FROM sites ORDER BY id`)
+	return scanSiteConfigs(s.db.QueryContext(ctx, allSiteConfigsSelect))
+}
+
+const allSiteConfigsSelect = `SELECT id,name,domain,timezone,public_key,analytics_epoch,clearing_at,created_at,updated_at
+	FROM sites FORCE INDEX (PRIMARY) ORDER BY id`
+
+// RefreshSiteConfigs 在全量目录替换完成前保护已读站点及主键间隙，避免覆盖并发编辑、换密钥和新建。
+func (s *Store) RefreshSiteConfigs(ctx context.Context, replace func(context.Context, []domain.Site) error) error {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	sites, err := scanSiteConfigs(tx.QueryContext(ctx, allSiteConfigsSelect+" LOCK IN SHARE MODE"))
+	if err != nil {
+		return err
+	}
+	if err := replace(ctx, sites); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func scanSiteConfigs(rows *sql.Rows, err error) ([]domain.Site, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -281,24 +323,26 @@ func (s *Store) CreateSite(ctx context.Context, userID int64, name, domainName, 
 	if err != nil {
 		return domain.Site{}, err
 	}
+	defer tx.Rollback()
 	res, err := tx.ExecContext(ctx, `INSERT INTO sites(name,domain,timezone,public_key,created_at,updated_at) VALUES(?,?,?,?,?,?)`, name, domainName, timezone, publicKey, now, now)
 	if err != nil {
-		_ = tx.Rollback()
 		return domain.Site{}, err
 	}
 	id, err := res.LastInsertId()
 	if err != nil {
-		_ = tx.Rollback()
 		return domain.Site{}, err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO site_members(site_id,user_id,role,created_at) VALUES(?,?,'owner',?)`, id, userID, now); err != nil {
-		_ = tx.Rollback()
 		return domain.Site{}, err
 	}
-	if err := tx.Commit(); err != nil {
+	site, err := readSiteByID(ctx, tx, id)
+	if err != nil {
 		return domain.Site{}, err
 	}
-	return s.SiteForUser(ctx, userID, id)
+	if err := auditSiteChange(ctx, tx, userID, site.ID, "site.create"); err != nil {
+		return domain.Site{}, err
+	}
+	return site, tx.Commit()
 }
 
 func (s *Store) GlobalSettings(ctx context.Context) (domain.GlobalSettings, error) {
@@ -361,31 +405,73 @@ func (s *Store) UpdateGlobalSettings(ctx context.Context, settings domain.Global
 }
 
 func (s *Store) UpdateSite(ctx context.Context, userID, siteID int64, name, domainName, timezone string) (domain.Site, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE sites s JOIN site_members m ON m.site_id=s.id
-		SET s.name=?,s.domain=?,s.timezone=?,s.updated_at=UTC_TIMESTAMP(3)
-		WHERE s.id=? AND m.user_id=?`, name, domainName, timezone, siteID, userID)
-	if err != nil {
-		return domain.Site{}, err
-	}
-	affected, _ := res.RowsAffected()
-	if affected == 0 {
-		return domain.Site{}, sql.ErrNoRows
-	}
-	return s.SiteForUser(ctx, userID, siteID)
+	return s.changeSite(ctx, userID, siteID, "site.update", nil,
+		`UPDATE sites SET name=?,domain=?,timezone=?,updated_at=UTC_TIMESTAMP(3) WHERE id=?`, name, domainName, timezone, siteID)
 }
 
-func (s *Store) RotateSiteKey(ctx context.Context, userID, siteID int64, key string) (domain.Site, error) {
-	res, err := s.db.ExecContext(ctx, `UPDATE sites s JOIN site_members m ON m.site_id=s.id
-		SET s.public_key=?,s.updated_at=UTC_TIMESTAMP(3)
-		WHERE s.id=? AND m.user_id=?`, key, siteID, userID)
+func (s *Store) RotateSiteKey(ctx context.Context, userID, siteID int64, key string, retire func(context.Context, string) error) (domain.Site, error) {
+	return s.changeSite(ctx, userID, siteID, "site.key.rotate", retire,
+		`UPDATE sites SET public_key=?,updated_at=UTC_TIMESTAMP(3) WHERE id=?`, key, siteID)
+}
+
+const siteByIDSelect = `SELECT id,name,domain,timezone,public_key,analytics_epoch,clearing_at,created_at,updated_at FROM sites WHERE id=?`
+
+func readSiteByID(ctx context.Context, tx *sql.Tx, siteID int64) (domain.Site, error) {
+	return scanSite(tx.QueryRowContext(ctx, siteByIDSelect, siteID))
+}
+
+func auditSiteChange(ctx context.Context, tx *sql.Tx, userID, siteID int64, action string) error {
+	_, err := tx.ExecContext(ctx, `INSERT INTO audit_logs(user_id,action,target_type,target_id,metadata_json,created_at)
+		VALUES(?,?,'site',?,'',UTC_TIMESTAMP(3))`, userID, action, siteID)
+	return err
+}
+
+func (s *Store) changeSite(ctx context.Context, userID, siteID int64, action string, retire func(context.Context, string) error, query string, args ...any) (domain.Site, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return domain.Site{}, err
 	}
-	affected, _ := res.RowsAffected()
-	if affected == 0 {
-		return domain.Site{}, sql.ErrNoRows
+	defer tx.Rollback()
+	previous, err := lockOwnedSite(ctx, tx, userID, siteID)
+	if err != nil {
+		return domain.Site{}, err
 	}
-	return s.SiteForUser(ctx, userID, siteID)
+	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+		return domain.Site{}, err
+	}
+	site, err := readSiteByID(ctx, tx, siteID)
+	if err != nil {
+		return domain.Site{}, err
+	}
+	if err := auditSiteChange(ctx, tx, userID, siteID, action); err != nil {
+		return domain.Site{}, err
+	}
+	if retire != nil {
+		if err := retire(ctx, previous.PublicKey); err != nil {
+			return domain.Site{}, err
+		}
+	}
+	return site, tx.Commit()
+}
+
+// PublishSiteConfig 在更新采集目录时锁定当前站点，防止慢请求在删除或换密钥后写回旧配置。
+func (s *Store) PublishSiteConfig(ctx context.Context, siteID int64, publish func(context.Context, domain.Site) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	site, err := scanSite(tx.QueryRowContext(ctx, siteByIDSelect+" LOCK IN SHARE MODE", siteID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := publish(ctx, site); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) UpdatePassword(ctx context.Context, userID int64, previous, hash []byte) error {

@@ -121,23 +121,24 @@
   <dialog class="modal modal-compact" id="clear-site-data-dialog" aria-labelledby="clear-site-data-title">
     <div class="modal-head">
       <h2 id="clear-site-data-title">清空统计数据</h2>
-      <button class="modal-close" data-close-dialog="clear-site-data-dialog" type="button" aria-label="关闭清空数据确认">×</button>
+      <button class="modal-close" data-close-dialog="clear-site-data-dialog" type="button" aria-label="关闭清空数据弹窗">×</button>
     </div>
     <div class="modal-body">
       <form id="clear-site-data-form" class="form-stack">
-        <div class="clear-data-warning">
-          <strong>此操作会永久删除统计数据</strong>
-          <p>站点 <b id="clear-data-site-name"></b> 的 PV、UV、IP、访问明细、来源、地域、终端和聚合数据都会被删除。</p>
+        <p>网站：<b id="clear-data-site-name"></b></p>
+        <div class="clear-data-progress" id="clear-data-progress" role="status">
+          <div><span id="clear-data-status"></span><strong id="clear-data-count"></strong></div>
+          <p id="clear-data-pause" hidden>清空期间该站点会暂停采集，完成后自动恢复。关闭弹窗不会中断任务。</p>
         </div>
-        <label>输入网站域名以确认<input id="clear-data-confirmation" maxlength="255" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder=""></label>
-        <div class="clear-data-progress" id="clear-data-progress" role="status" hidden>
-          <div><span id="clear-data-status">等待执行</span><strong id="clear-data-count">已处理 0 条</strong></div>
-          <p>清空期间该站点会暂停采集，完成后自动恢复。</p>
+        <div id="clear-data-fields" class="form-stack" hidden>
+          <div class="clear-data-warning"><strong>此操作会永久删除统计数据</strong><p>本站的 PV、UV、IP、访问明细、来源、地域、终端和聚合数据都会被删除。</p></div>
+          <label>输入网站域名以确认<input id="clear-data-confirmation" required disabled maxlength="255" autocomplete="off" autocapitalize="none" spellcheck="false"></label>
         </div>
         <p class="form-error" role="alert"></p>
         <div class="form-actions clear-data-actions">
-          <button class="outline-button" type="button" data-close-dialog="clear-site-data-dialog">取消</button>
-          <button class="solid-button danger-delete" id="confirm-clear-site-data" type="submit">清空统计数据</button>
+          <button class="outline-button" type="button" data-close-dialog="clear-site-data-dialog">关闭</button>
+          <button class="outline-button" id="refresh-clear-data" type="button" hidden>重新读取进度</button>
+          <button class="solid-button danger-delete" id="confirm-clear-site-data" type="submit" hidden disabled>清空统计数据</button>
         </div>
       </form>
     </div>

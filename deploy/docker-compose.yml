@@ -20,6 +20,7 @@ services:
 
   redis:
     image: redis:8.0-alpine
+    # 生产若允许淘汰，必须阅读 docs/performance.md 的 allkeys-lfu 限制。
     command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory-policy", "noeviction"]
     volumes:
       - redis-data:/data
@@ -76,7 +77,9 @@ services:
       GOSTAT_REDIS_ADDR: "redis:6379"
       GOSTAT_REDIS_DB: ${GOSTAT_REDIS_DB:-0}
       GOSTAT_REDIS_AGGREGATION: ${GOSTAT_REDIS_AGGREGATION:-true}
-      GOSTAT_REDIS_DETAIL_TTL: ${GOSTAT_REDIS_DETAIL_TTL:-72h}
+      GOSTAT_REDIS_DETAIL_TTL: ${GOSTAT_REDIS_DETAIL_TTL:-24h}
+      GOSTAT_REDIS_AGGREGATE_TTL: ${GOSTAT_REDIS_AGGREGATE_TTL:-6h}
+      GOSTAT_REDIS_DEDUPE_TTL: ${GOSTAT_REDIS_DEDUPE_TTL:-1h}
       GOSTAT_REDIS_FLUSH_INTERVAL: ${GOSTAT_REDIS_FLUSH_INTERVAL:-1m}
       GOSTAT_SESSION_SECRET: ${GOSTAT_SESSION_SECRET:?set GOSTAT_SESSION_SECRET in .env}
       GOSTAT_IP_HMAC_SECRET: ${GOSTAT_IP_HMAC_SECRET:?set GOSTAT_IP_HMAC_SECRET in .env}

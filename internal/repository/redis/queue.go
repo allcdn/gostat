@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"gostat/internal/domain"
 )
 
 const (
@@ -36,6 +38,8 @@ type Queue struct {
 	cleanupMu            sync.Mutex
 	cleanupCursor        string
 	cleanupActive        atomic.Bool
+	siteMu               sync.RWMutex
+	sites                map[string]domain.Site
 }
 
 func Open(ctx context.Context, addr, password string, db int) (*Queue, error) {
@@ -52,6 +56,7 @@ func Open(ctx context.Context, addr, password string, db int) (*Queue, error) {
 		client: client, stream: StreamName, dead: DeadLetterStream,
 		limit: 2_000_000, deadLimit: 100_000,
 		lease: 2 * time.Minute, backoff: 5 * time.Second, poll: time.Second,
+		sites: make(map[string]domain.Site),
 	}, nil
 }
 

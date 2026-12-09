@@ -1,12 +1,17 @@
 [
-  {"name":"百度","hosts":["baidu.com","www.baidu.com","www1.baidu.com"],"paths":["/","/baidu","/s","/sf/vsearch"],"keys":["wd","word"]},
-  {"name":"百度","hosts":["m.baidu.com","wap.baidu.com"],"paths":["/","*/s","/baidu","/sf/vsearch"],"keys":["word","wd"]},
-  {"name":"百度","hosts":["image.baidu.com"],"paths":["/search/index","/search/flip"],"keys":["word"]},
-  {"name":"搜狗","hosts":["sogou.com","www.sogou.com"],"paths":["/","/web","/sogou"],"keys":["query","q"]},
-  {"name":"搜狗","hosts":["m.sogou.com","wap.sogou.com"],"paths":["/","/web","/web/searchlist.jsp","/web/sl"],"keys":["keyword","query","q"]},
-  {"name":"神马","hosts":["sm.cn","m.sm.cn","so.m.sm.cn","m.sp.sm.cn","yz.m.sm.cn"],"paths":["/","/s"],"keys":["q"]},
-  {"name":"夸克","hosts":["quark.sm.cn","quark.cn","www.quark.cn"],"paths":["/","/s"],"keys":["q"]},
-  {"name":"360搜索","hosts":["so.com","www.so.com","m.so.com","so.360.cn"],"paths":["/","/s","/index.php"],"keys":["q"]},
-  {"name":"Bing","hosts":["bing.com","www.bing.com","m.bing.com","cn.bing.com","global.bing.com"],"paths":["/","/search","/images/search","/videos/search","/news/search"],"keys":["q","Q"]},
-  {"name":"Google","hosts":["google.com","www.google.com","google.com.hk","www.google.com.hk","google.com.tw","www.google.com.tw"],"paths":["/","/search","/webhp"],"keys":["q"]}
+  {"name":"百度","aliases":["baidu","百度","baidu.com"],"hosts":["baidu.com","www.baidu.com","www1.baidu.com"],"paths":["/","/baidu","/s","*/s","/sf/vsearch"],"keys":["wd","word","keyword"]},
+  {"name":"百度","aliases":["m.baidu","wap.baidu"],"hosts":["m.baidu.com","wap.baidu.com"],"paths":["/","*/s","/baidu","/sf/vsearch"],"keys":["word","wd","keyword"]},
+  {"name":"百度","aliases":["image.baidu"],"hosts":["image.baidu.com"],"paths":["/search/index","/search/flip"],"keys":["word","keyword"]},
+  {"name":"搜狗","aliases":["sogou","搜狗","sogou.com"],"hosts":["sogou.com","www.sogou.com"],"paths":["/","/web","/sogou","*/s"],"keys":["query","q","keyword"]},
+  {"name":"搜狗","aliases":["m.sogou","wap.sogou"],"hosts":["m.sogou.com","wap.sogou.com"],"paths":["/","/web","/web/searchlist.jsp","/web/sl"],"keys":["keyword","query","q"]},
+  {"name":"神马","aliases":["shenma","神马","sm.cn"],"hosts":["sm.cn","m.sm.cn","so.m.sm.cn","m.sp.sm.cn","yz.m.sm.cn"],"paths":["/","/s"],"keys":["q","keyword"]},
+  {"name":"夸克","aliases":["quark","夸克","quark.cn"],"hosts":["quark.sm.cn","quark.cn","www.quark.cn","m.quark.cn"],"paths":["/","/s"],"keys":["q","keyword"]},
+  {"name":"360搜索","aliases":["360","so.com","haosou"],"hosts":["so.com","www.so.com","m.so.com","so.360.cn"],"paths":["/","/s","/index.php"],"keys":["q","keyword"]},
+  {"name":"Bing","aliases":["bing","必应"],"hosts":["bing.com","www.bing.com","m.bing.com","cn.bing.com","global.bing.com"],"paths":["/","/search","/images/search","/videos/search","/news/search"],"keys":["q","Q","keyword"]},
+  {"name":"Google","aliases":["google","谷歌"],"hosts":["google.com","www.google.com","google.com.hk","www.google.com.hk","google.com.tw","www.google.com.tw"],"paths":["/","/search","/webhp"],"keys":["q","keyword"]},
+  {"name":"今日头条","aliases":["toutiao","头条","so.toutiao.com"],"hosts":["toutiao.com","www.toutiao.com","m.toutiao.com","so.toutiao.com","search.toutiao.com"],"paths":["/","/search","*/search"],"keys":["keyword","q","query"]},
+  {"name":"小红书","aliases":["xiaohongshu","小红书"],"hosts":["xiaohongshu.com","www.xiaohongshu.com","m.xiaohongshu.com"],"paths":["/","/search_result","*/search_result"],"keys":["keyword","q"]},
+  {"name":"知乎","aliases":["zhihu","知乎"],"hosts":["zhihu.com","www.zhihu.com","m.zhihu.com"],"paths":["/search"],"keys":["q","keyword"]},
+  {"name":"微博搜索","aliases":["weibo","微博","s.weibo.com"],"hosts":["s.weibo.com","weibo.com"],"paths":["/","/s"],"keys":["q","keyword"]},
+  {"name":"Yahoo","aliases":["yahoo","雅虎"],"hosts":["search.yahoo.com","search.yahoo.co.jp","yahoo.com"],"paths":["/search","/"],"keys":["p","q","keyword"]}
 ]

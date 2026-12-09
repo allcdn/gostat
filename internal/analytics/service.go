@@ -21,11 +21,16 @@ type Store struct {
 
 type hotReader interface {
 	ReadRealtime(context.Context, int64, time.Time, time.Time) (hotstats.RealtimeSummary, error)
+	ReadRealtimeSessionPage(context.Context, int64, time.Time, time.Time, int, int) (hotstats.RealtimeSessionPage, error)
 	ReadSessions(context.Context, int64, time.Time, time.Time, int) ([]hotstats.SessionRow, error)
-	ReadSessionsPage(context.Context, int64, time.Time, time.Time, int, time.Time) ([]hotstats.SessionRow, error)
+	ReadVisitsBatch(context.Context, int64, time.Time, time.Time, hotstats.VisitPosition, int, bool) (hotstats.VisitBatch, error)
+	ReadRecentSearchPage(context.Context, int64, time.Time, time.Time, hotstats.VisitPosition, int, int, func([]hotstats.SessionRow) []hotstats.SessionRow) (hotstats.RecentSearchPage, error)
 	ReadSpider(context.Context, int64, time.Time, time.Time) ([]hotstats.SpiderRow, error)
+	ReadVisitorDays(context.Context, int64, time.Time, time.Time) (map[string]hotstats.VisitorDay, error)
 	CountSessions(context.Context, int64, time.Time, time.Time) (int64, error)
 	ReadHLLRange(context.Context, int64, time.Time, time.Time, string) (int64, int64, error)
+	ReadSiteAggregateRange(context.Context, int64, time.Time, time.Time, string, string) (hotstats.AggregateRange, error)
+	EvictedKeys(context.Context) (uint64, error)
 }
 
 type queryReader interface {

@@ -67,6 +67,120 @@ func mustPublish(t *testing.T, q *Queue, values map[string]any) string {
 	return id
 }
 
+func TestCachedSiteFallsBackToMemoryAfterRedisEviction(t *testing.T) {
+	q := testQueue(t)
+	site := domain.Site{
+		ID: 91, Name: "缓存站点", Domain: "cache.example", Timezone: "UTC",
+		PublicKey: "cache-fallback-site", AnalyticsEpoch: 3,
+	}
+	if err := q.PutSite(t.Context(), site); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = q.DeleteSite(context.Background(), site.PublicKey)
+	})
+	if err := q.client.Del(t.Context(), q.siteKey(site.PublicKey)).Err(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := q.CachedSite(t.Context(), site.PublicKey)
+	if err != nil || got.ID != site.ID || got.PublicKey != site.PublicKey {
+		t.Fatalf("cached site fallback = %+v err=%v", got, err)
+	}
+	q.forgetSite(site.PublicKey)
+	if _, err := q.CachedSite(t.Context(), site.PublicKey); !errors.Is(err, redis.Nil) {
+		t.Fatalf("expected Redis miss after forgetting memory fallback, got %v", err)
+	}
+}
+
+func TestCollectorDoesNotReuseChangedOrRevokedDirectoryFromMemory(t *testing.T) {
+	writer, collector := testQueue(t), testQueue(t)
+	ctx := t.Context()
+	site := domain.Site{ID: time.Now().UnixNano(), PublicKey: rand.Text(), Timezone: "UTC"}
+	id := strconv.FormatInt(site.ID, 10)
+	t.Cleanup(func() {
+		_ = writer.DeleteSite(context.Background(), site.PublicKey)
+		_ = writer.client.Del(context.Background(), "gostat:site-epoch:"+id, "gostat:site-block:"+id).Err()
+	})
+	for _, change := range []string{"update", "revoke", "clear"} {
+		if err := writer.PutSite(ctx, site); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := collector.CachedSite(ctx, site.PublicKey); err != nil {
+			t.Fatal(err)
+		}
+		switch change {
+		case "update":
+			site.Timezone = "Asia/Shanghai"
+			if err := writer.PutSite(ctx, site); err != nil {
+				t.Fatal(err)
+			}
+			if err := writer.client.Del(ctx, writer.siteKey(site.PublicKey)).Err(); err != nil {
+				t.Fatal(err)
+			}
+		case "revoke":
+			if err := writer.DeleteSite(ctx, site.PublicKey); err != nil {
+				t.Fatal(err)
+			}
+		case "clear":
+			if err := writer.PurgeSite(ctx, site.PublicKey, site.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := collector.CachedSite(ctx, site.PublicKey); !errors.Is(err, redis.Nil) {
+			t.Fatalf("%s: 另一采集进程不应沿用旧站点配置，err=%v", change, err)
+		}
+	}
+}
+
+func TestRuntimeStatsReportsRedisMemoryPolicy(t *testing.T) {
+	q := testQueue(t)
+	stats, err := q.RuntimeStats(t.Context())
+	if err != nil || stats.MaxMemoryPolicy == "" || stats.UsedMemory <= 0 {
+		t.Fatalf("runtime stats = %+v err=%v", stats, err)
+	}
+	configured, err := q.client.ConfigGet(t.Context(), "maxmemory-policy").Result()
+	if err != nil || stats.MaxMemoryPolicy != fmt.Sprint(configured["maxmemory-policy"]) {
+		t.Fatalf("policy = %q configured=%v err=%v", stats.MaxMemoryPolicy, configured, err)
+	}
+}
+
+func TestNormalizeTTLsUpdatesExistingKeysAndMigratesLegacyVisitors(t *testing.T) {
+	q := testQueue(t)
+	legacy := "gostat:visitor:2:legacy-visitor"
+	newKey := "gostat:visitor-first:2:legacy-visitor"
+	aggregate := "gostat:agg:day:2:" + time.Now().UTC().AddDate(0, 0, -3).Format(time.DateOnly)
+	t.Cleanup(func() {
+		_ = q.client.Del(context.Background(), legacy, newKey, aggregate).Err()
+	})
+	if err := q.client.HSet(t.Context(), legacy, "first_seen", "2026-12-01T00:00:00Z").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.client.Expire(t.Context(), legacy, 72*time.Hour).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.client.HSet(t.Context(), aggregate, "pv", 1).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.client.Expire(t.Context(), aggregate, 72*time.Hour).Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := q.NormalizeTTLs(t.Context(), TTLPolicy{
+		DetailTTL: 24 * time.Hour, AggregateTTL: 6 * time.Hour, DedupeTTL: time.Hour,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if typ, err := q.client.Type(t.Context(), newKey).Result(); err != nil || typ != "string" {
+		t.Fatalf("migrated visitor type=%q err=%v", typ, err)
+	}
+	if exists, err := q.client.Exists(t.Context(), legacy).Result(); err != nil || exists != 0 {
+		t.Fatalf("legacy visitor remains exists=%d err=%v", exists, err)
+	}
+	ttl, err := q.client.TTL(t.Context(), aggregate).Result()
+	if err != nil || ttl > 6*time.Hour || ttl <= 0 {
+		t.Fatalf("aggregate TTL=%s err=%v", ttl, err)
+	}
+}
+
 func take(t *testing.T, q *Queue, owner string, n int) []redis.XMessage {
 	t.Helper()
 	streams, err := q.client.XReadGroup(t.Context(), &redis.XReadGroupArgs{

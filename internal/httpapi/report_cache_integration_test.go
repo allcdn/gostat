@@ -3,6 +3,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -14,9 +15,58 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"gostat/internal/analytics"
+	"gostat/internal/hotstats"
 	"gostat/internal/reportcache"
 	"gostat/internal/repository/mariadb"
 )
+
+func TestDashboardCacheKeepsHistoricalCardGap(t *testing.T) {
+	addr := os.Getenv("GOSTAT_TEST_REDIS_ADDR")
+	if addr == "" {
+		t.Skip("未指定隔离 Redis")
+	}
+	db, ns := bootstrapTestStore(t)
+	_, session := reportTestSession(t, db)
+	client := redis.NewClient(&redis.Options{Addr: addr, DB: 11, MaxRetries: -1})
+	defer client.Close()
+	s := &Server{Store: db, Analytics: analytics.NewWithBaseURL(db.DB(), "").EnableHLLOnly(), ReportCache: NewReportCache(client, ns)}
+	handler := s.Handler()
+	// 让站点处于白天，避免两次实际 HTTP 查询之间恰好跨越自然日。
+	now := time.Now().UTC()
+	zone := "UTC"
+	if now.Hour() < 6 || now.Hour() >= 18 {
+		zone = "Etc/GMT-12"
+	}
+	loc, err := time.LoadLocation(zone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.DB().ExecContext(t.Context(), "UPDATE sites SET timezone=? WHERE id=1", zone); err != nil {
+		t.Fatal(err)
+	}
+	today := now.In(loc)
+	for _, day := range []time.Time{today.AddDate(0, 0, -1), today} {
+		_, err := db.DB().ExecContext(t.Context(), "INSERT INTO daily_metrics(site_id,bucket_date,pv,uv,ip,visits,new_visitors,updated_at) VALUES(1,?,1,1,1,1,1,?)", day.Format(time.DateOnly), day.Add(-time.Minute).UTC())
+		if err != nil {
+			t.Fatal(err)
+		}
+		// 本例只缺昨日同刻的小时明细；两个自然日的访客分类都有已核实的 PV 覆盖。
+		if _, err := db.DB().ExecContext(t.Context(), `INSERT INTO dimension_daily(site_id,bucket_date,dimension,dimension_hash,dimension_key,label,pv,uv,ip,visits,updated_at)
+			VALUES(1,?,?,UNHEX(SHA2('new',256)),'new','new',1,1,1,1,?)`, day.Format(time.DateOnly), hotstats.VisitorCohortDimension, day.Add(-time.Minute).UTC()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := "/api/admin/v2/overview?site_id=1&view=dashboard&start=" + today.AddDate(0, 0, -29).Format(time.DateOnly) + "&end=" + today.Format(time.DateOnly)
+	first := adminRequest(handler, http.MethodGet, path, session, "", false)
+	var report analytics.Report
+	if err := json.Unmarshal(first.Body.Bytes(), &report); err != nil || first.Code != http.StatusOK || report.Overview == nil || report.Summary.PV != 2 || len(report.Unavailable) != 1 || report.Unavailable["overview.yesterday_at_now"] != "detail_coverage_unavailable" {
+		t.Fatalf("日摘要或昨日同刻覆盖标记不符：HTTP %d，PV=%d，缺失=%v，err=%v", first.Code, report.Summary.PV, report.Unavailable, err)
+	}
+	second := adminRequest(handler, http.MethodGet, path, session, "", false)
+	if first.Header().Get("X-Gostat-Cache") != reportcache.Miss || second.Header().Get("X-Gostat-Cache") != reportcache.Hit || second.Header().Get("Cache-Control") != "no-store" || second.Code != http.StatusOK || !bytes.Equal(first.Body.Bytes(), second.Body.Bytes()) {
+		t.Fatalf("昨日同刻缺少明细时应复用同一带提示的概况快照，首次 %s，再次 %s", first.Header().Get("X-Gostat-Cache"), second.Header().Get("X-Gostat-Cache"))
+	}
+}
 
 func TestCachedSiteListAndDashboard(t *testing.T) {
 	addr := os.Getenv("GOSTAT_TEST_REDIS_ADDR")

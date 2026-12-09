@@ -194,7 +194,8 @@ func (s *Store) loadSeries(ctx context.Context, filter resolvedFilter, report *R
 	if width == 0 {
 		hourly := func(r resolvedFilter, module string, expected int64) ([]SeriesPoint, error) {
 			points, err := s.hourlySeries(ctx, r)
-			if err != nil || report == nil {
+			// 趋势在选定日报来源后单独核对小时覆盖，已落库的桶不能在这里丢失。
+			if err != nil || report == nil || report.Type == ReportTrend {
 				return points, err
 			}
 			var pv int64
@@ -202,10 +203,11 @@ func (s *Store) loadSeries(ctx context.Context, filter resolvedFilter, report *R
 				pv += point.PV
 			}
 			if pv != expected {
-				report.markUnavailable(errDetailCoverage.Error(), module)
-				if module == "series" && report.Type == ReportTrend {
-					report.markUnavailable(errDetailCoverage.Error(), "rows")
+				if report.Type == ReportOverview && (s.hllOnly || s.hot != nil) {
+					// 概况趋势会在读完小时桶后尝试用 Redis 补齐，不能在这里提前清空。
+					return points, nil
 				}
+				report.markUnavailable(errDetailCoverage.Error(), module)
 				return []SeriesPoint{}, nil
 			}
 			return points, nil
@@ -372,6 +374,10 @@ func (s *Store) hourlySeries(ctx context.Context, filter resolvedFilter) ([]Seri
 			return nil, err
 		}
 	}
+	if s.hllOnly && filter.ReportType == ReportTrend {
+		// 聚合模式没有逐 PV 事实可供拆分跨越本地日界的 UTC 小时。
+		return points, nil
+	}
 	for _, edge := range edges {
 		out, err := s.partialSummary(ctx, filter.SiteID, edge.Start.In(filter.Loc), edge.End.In(filter.Loc), nil, classify)
 		if err != nil {
@@ -429,17 +435,8 @@ func (s *Store) dimensionRows(
 			return out, total, err
 		}
 	}
-	if s.hllOnly {
-		out, err := s.hllDimensionRows(ctx, resolved, dimensions, filters, column, direction, limit, offset)
-		if err != nil {
-			return nil, Summary{}, err
-		}
-		s.formatPathRows(out)
-		s.applyRowShares(out, total, filter.Metric)
-		return out, total, nil
-	}
 	if len(filters) == 1 && filters[0].encodedTextKey() != "" {
-		// 当前维度就是筛选条件；摘要已经对不同存储键的成员做过统一去重。
+		// 当前维度就是筛选条件；摘要已按标签合并原文和编码键，两种存储模式都只有这一行。
 		out := []ReportRow{}
 		if offset == 0 && total.PV > 0 {
 			f := filters[0]
@@ -451,6 +448,15 @@ func (s *Store) dimensionRows(
 			out = append(out, row)
 			s.applyRowShares(out, total, filter.Metric)
 		}
+		return out, total, nil
+	}
+	if s.hllOnly {
+		out, err := s.hllDimensionRows(ctx, resolved, dimensions, filters, column, direction, limit, offset)
+		if err != nil {
+			return nil, Summary{}, err
+		}
+		s.formatPathRows(out)
+		s.applyRowShares(out, total, filter.Metric)
 		return out, total, nil
 	}
 	applied, err := s.identityCutover(ctx)
@@ -845,8 +851,9 @@ func (s *Store) landingRows(ctx context.Context, filter Filter, resolved resolve
 	if err != nil {
 		return nil, err
 	}
-	if s.hllOnly {
-		out, err := s.hllDimensionRows(ctx, resolved, []string{"entry_path"}, filters, column, direction, limit, offset)
+	// 入口路径汇总没有设备等交叉维度；筛选页必须使用下方经覆盖核验的入口明细。
+	if s.hllOnly && len(filters) == 0 {
+		out, err := s.hllDimensionRows(ctx, resolved, []string{"entry_path"}, nil, column, direction, limit, offset)
 		if err != nil {
 			return nil, err
 		}
@@ -896,20 +903,40 @@ func (s *Store) trend(ctx context.Context, filter Filter) (Report, error) {
 	if s == nil || s.db == nil {
 		return Report{}, ErrNilDatabase
 	}
-	s, resolved, release, err := s.resolveReport(ctx, filter, false)
+	s, resolved, release, err := s.resolveReport(ctx, filter, true)
 	if err != nil {
 		return Report{}, err
 	}
 	defer release()
-	report := s.newReport(ReportTrend, filter)
-	report.UpdatedAt = resolved.Now.UTC()
-	report.Coverage = newCoverage(resolved)
-	report.Columns = trendReportColumns
-	err = s.fillSummary(ctx, &report, resolved)
+	report, err := s.trendPeriod(ctx, resolved)
 	if err != nil {
 		return Report{}, err
 	}
-	if err := s.fillSeries(ctx, &report, resolved); err != nil {
+	report.Compare = strings.TrimSpace(filter.Compare)
+	report.UpdatedAt = resolved.Now.UTC()
+	report.Columns = trendReportColumns
+	report.Series, err = s.attachComparisonSeries(ctx, resolved, report.Series, func(previous resolvedFilter) ([]SeriesPoint, error) {
+		previous.Granularity = report.Granularity
+		baseline, err := s.trendPeriod(ctx, previous)
+		if err != nil {
+			return nil, err
+		}
+		b := baseline.Summary
+		report.Summary.ComparePV, report.Summary.CompareUV = b.PV, b.UV
+		report.Summary.CompareIP, report.Summary.CompareVisits = b.IP, b.Visits
+		report.Summary.CompareBounceRate, report.Summary.CompareAvgDuration = b.BounceRate, b.AvgDuration
+		report.Summary.CompareCoverage = b.Coverage
+		for _, module := range []string{"summary", "series"} {
+			if reason := baseline.Unavailable[module]; reason != "" {
+				report.markUnavailable(reason, module+".compare")
+			}
+		}
+		for _, warning := range baseline.Warnings {
+			report.Warnings = append(report.Warnings, "对比周期："+warning)
+		}
+		return baseline.Series, nil
+	})
+	if err != nil {
 		return Report{}, err
 	}
 	report.Rows = make([]ReportRow, 0, len(report.Series))
@@ -1109,7 +1136,7 @@ func (s *Store) Realtime(ctx context.Context, filter Filter) (Report, error) {
 // Visits 使用稳定游标返回历史会话，游标基于最近一次服务端接收的活动和数据库 ID。
 // 这种方式可避免偏移量扫描和计数查询。
 func (s *Store) Visits(ctx context.Context, filter Filter) (Report, error) {
-	if s != nil && s.hot != nil {
+	if s != nil && (s.hot != nil || s.hllOnly) {
 		return s.hotVisitsReport(ctx, filter)
 	}
 	if s == nil || s.db == nil {
@@ -1126,20 +1153,22 @@ func (s *Store) Visits(ctx context.Context, filter Filter) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
-	limit := filter.PageSize
-	if limit <= 0 {
-		limit = DefaultPageSize
+	p, err := parseDetailPage(ReportVisits, filter)
+	if err != nil {
+		return Report{}, err
 	}
-	if limit > MaxPageSize {
-		limit = MaxPageSize
+	limit := p.limit
+	boundary, cursorArgs, err := p.sqlBoundary("s.last_seen_at")
+	if err != nil {
+		return Report{}, err
 	}
-	var cursorAt time.Time
-	var cursorID int64
-	if filter.Cursor != "" {
-		cursorAt, cursorID, err = decodeVisitCursor(filter.Cursor)
+	if p.seek {
+		var release func()
+		s, release, err = s.readSnapshot(ctx)
 		if err != nil {
 			return Report{}, err
 		}
+		defer release()
 	}
 
 	report := s.newReport(ReportVisits, filter)
@@ -1163,17 +1192,15 @@ func (s *Store) Visits(ctx context.Context, filter Filter) (Report, error) {
 		LEFT JOIN visitor_first_seen v ON v.site_id=s.site_id AND v.visitor_key=s.visitor_key
 		WHERE s.site_id=? AND s.started_at>=? AND s.started_at<? AND s.is_robot=0`
 	args := []any{filter.SiteID, resolved.StartAt.UTC(), resolved.EndAt.UTC()}
-	if filter.Cursor != "" {
-		query += ` AND (s.last_seen_at<? OR (s.last_seen_at=? AND s.id<?))`
-		args = append(args, cursorAt, cursorAt, cursorID)
-	}
+	query += boundary
+	args = append(args, cursorArgs...)
 	query += realtimeWhere(filters)
 	args = append(args, realtimeArgs(filters)...)
-	query += ` ORDER BY s.last_seen_at DESC,s.id DESC LIMIT ?`
-	args = append(args, limit+1)
-	rows, err := s.reader().QueryContext(ctx, query, args...)
+	query += ` ORDER BY s.last_seen_at DESC,s.id DESC LIMIT ? OFFSET ?`
+	args = append(args, limit+1, p.skip())
+	rows, err := s.reader().QueryContext(ctx, p.boundSQL(query), args...)
 	if err != nil {
-		return Report{}, fmt.Errorf("load visit rows: %w", err)
+		return Report{}, fmt.Errorf("load visit rows: %w", p.checkSQL(ctx, s, err))
 	}
 	defer rows.Close()
 	var lastSeenAt time.Time
@@ -1209,6 +1236,9 @@ func (s *Store) Visits(ctx context.Context, filter Filter) (Report, error) {
 		row.FirstSourceDomain = firstSourceDomain.String
 		row.FirstReferrer = firstReferrer.String
 		lastSeenAt, lastID = lastSeen, sessionID
+		if len(report.Rows) == 0 {
+			report.CurrentCursor = p.current(ReportVisits, encodeVisitCursor(lastSeen, sessionID))
+		}
 		s.formatSessionURLs(&row)
 		row.Key = strconv.FormatInt(sessionID, 10)
 		row.StartedAt = started.In(resolved.Loc).Format(time.RFC3339Nano)
@@ -1222,9 +1252,9 @@ func (s *Store) Visits(ctx context.Context, filter Filter) (Report, error) {
 		contexts = append(contexts, sessionVisitContext{sessionID: sessionID, visitorKey: visitorKey, startedAt: started})
 	}
 	if err := rows.Err(); err != nil {
-		return Report{}, err
+		return Report{}, p.checkSQL(ctx, s, err)
 	}
-	if err := rows.Close(); err != nil {
+	if err := p.checkSQL(ctx, s, rows.Close()); err != nil {
 		return Report{}, err
 	}
 	visitNumbers, err := s.loadDailyVisitNumbers(ctx, filter.SiteID, resolved.Loc, contexts)
@@ -1741,8 +1771,8 @@ func (s *Store) IPReport(ctx context.Context, filter Filter) (Report, error) {
 		start = cutoff
 	}
 	var totalRows int64
-	report.TotalRows = &totalRows
 	if !start.Before(resolved.EndAt) {
+		report.TotalRows = &totalRows
 		return report, nil
 	}
 	filters, err := activeDimensionFilters(filter)
@@ -1752,8 +1782,11 @@ func (s *Store) IPReport(ctx context.Context, filter Filter) (Report, error) {
 	from := " FROM page_views p"
 	if len(filters) > 0 {
 		if err := s.requireDetail(ctx, resolved, resolved.StartAt, resolved.EndAt); err != nil {
-			err = report.rowsError("rows", err)
-			return report, err
+			if reason := unavailableReason(err); reason != "" {
+				report.markUnavailable(reason, "rows", "total")
+				return report, nil
+			}
+			return Report{}, err
 		}
 		from = detailJoins
 	}
@@ -1803,6 +1836,7 @@ func (s *Store) IPReport(ctx context.Context, filter Filter) (Report, error) {
 	if err := rows.Err(); err != nil {
 		return Report{}, err
 	}
+	report.TotalRows = &totalRows
 	return report, nil
 }
 
@@ -1888,6 +1922,9 @@ func (s *Store) SpiderReport(ctx context.Context, filter Filter) (Report, error)
 func (s *Store) Visitor(ctx context.Context, filter Filter) (Report, error) {
 	if s == nil || s.db == nil {
 		return Report{}, ErrNilDatabase
+	}
+	if s.hllOnly {
+		return s.visitorCohortReport(ctx, filter)
 	}
 	s, resolved, release, err := s.resolveReport(ctx, filter, false)
 	if err != nil {
@@ -2124,26 +2161,37 @@ func (s *Store) Source(ctx context.Context, filter Filter) (Report, error) {
 
 // recentSearchReport 按会话入口时间返回最近可识别的搜索访问。
 func (s *Store) recentSearchReport(ctx context.Context, filter Filter) (Report, error) {
-	if s != nil && s.hot != nil {
-		return s.hotRecentSearchReport(ctx, filter)
-	}
 	if s == nil || s.db == nil {
 		return Report{}, ErrNilDatabase
+	}
+	if s.hot != nil || s.hllOnly {
+		return s.hotRecentSearchReport(ctx, filter)
+	}
+	p, err := parseDetailPage(ReportRecentSearch, filter)
+	if err != nil {
+		return Report{}, err
+	}
+	boundary, cursorArgs, err := p.sqlBoundary("s.started_at")
+	if err != nil {
+		return Report{}, err
 	}
 	s, resolved, release, err := s.resolveReport(ctx, filter, false)
 	if err != nil {
 		return Report{}, err
 	}
 	defer release()
+	if p.seek {
+		s, release, err = s.readSnapshot(ctx)
+		if err != nil {
+			return Report{}, err
+		}
+		defer release()
+	}
 	report := s.newReport(ReportRecentSearch, filter)
 	report.UpdatedAt = resolved.Now.UTC()
 	report.Coverage = newCoverage(resolved)
 	report.Columns = reportColumns
 	if err := s.fillSummary(ctx, &report, resolved); err != nil {
-		return Report{}, err
-	}
-	limit, offset, err := normalizePagination(filter)
-	if err != nil {
 		return Report{}, err
 	}
 	filters, err := activeDimensionFilters(filter)
@@ -2173,39 +2221,43 @@ func (s *Store) recentSearchReport(ctx context.Context, filter Filter) (Report, 
 		}
 	}
 	query := `SELECT s.id,s.started_at,s.entry_search_keyword,s.entry_source_domain,s.entry_referrer,` + sessionReportHost + ",s.entry_path" + from
-	if filter.Cursor != "" {
-		at, id, err := decodeVisitCursor(filter.Cursor)
-		if err != nil {
-			return Report{}, err
-		}
-		query += " AND (s.started_at<? OR (s.started_at=? AND s.id<?))"
-		args = append(args, at, at, id)
-		offset = 0
+	if p.cursor != "" {
+		query += boundary
+		args = append(args, cursorArgs...)
 	} else {
 		// 首屏和旧版页码客户端沿用总条数。游标续页只读取下一页所需的记录。
 		var total int64
-		if err := s.reader().QueryRowContext(ctx, "SELECT COUNT(*)"+from, args...).Scan(&total); err != nil {
+		err := s.reader().QueryRowContext(ctx, p.boundSQL("SELECT COUNT(*)"+from+" LIMIT 1"), args...).Scan(&total)
+		err = p.checkSQL(ctx, s, err)
+		switch {
+		case errors.Is(err, ErrPageSeekUnavailable):
+			report.markUnavailable(errDetailCoverage.Error(), "total")
+		case err != nil:
 			return Report{}, err
+		default:
+			report.TotalRows = &total
 		}
-		report.TotalRows = &total
 	}
 	query += " ORDER BY s.started_at DESC,s.id DESC LIMIT ? OFFSET ?"
-	args = append(args, limit+1, offset)
-	rows, err := s.reader().QueryContext(ctx, query, args...)
+	args = append(args, p.limit+1, p.skip())
+	rows, err := s.reader().QueryContext(ctx, p.boundSQL(query), args...)
 	if err != nil {
-		return Report{}, fmt.Errorf("load recent searches: %w", err)
+		return Report{}, fmt.Errorf("load recent searches: %w", p.checkSQL(ctx, s, err))
 	}
 	defer rows.Close()
 	var lastID int64
 	var startedAt time.Time
 	for rows.Next() {
-		if len(report.Rows) == limit {
+		if len(report.Rows) == p.limit {
 			report.NextCursor = encodeVisitCursor(startedAt, lastID)
 			break
 		}
 		row := ReportRow{Dimension: "search_keyword"}
 		if err := rows.Scan(&lastID, &startedAt, &row.Keyword, &row.SourceDomain, &row.Referrer, &row.Host, &row.EntryPath); err != nil {
 			return Report{}, err
+		}
+		if len(report.Rows) == 0 {
+			report.CurrentCursor = p.current(ReportRecentSearch, encodeVisitCursor(startedAt, lastID))
 		}
 		row.Key, row.Label = strconv.FormatInt(lastID, 10), row.Keyword
 		row.StartedAt = startedAt.UTC().Format(time.RFC3339Nano)
@@ -2217,6 +2269,9 @@ func (s *Store) recentSearchReport(ctx context.Context, filter Filter) (Report, 
 		report.Rows = append(report.Rows, row)
 	}
 	if err := rows.Err(); err != nil {
+		return Report{}, p.checkSQL(ctx, s, err)
+	}
+	if err := p.checkSQL(ctx, s, rows.Close()); err != nil {
 		return Report{}, err
 	}
 	// 会话入口明细仍可单独查询，即使多维汇总超出可用范围。
@@ -2251,7 +2306,8 @@ func (s *Store) sourceRiseReport(ctx context.Context, filter Filter) (Report, er
 	if metric != "visits" && metric != "uv" && metric != "ip" {
 		return Report{}, fmt.Errorf("%w: source rise requires visits, uv or ip", ErrInvalidFilter)
 	}
-	if _, _, err := normalizeSort(filter, dimensionSortColumns, metric); err != nil {
+	_, direction, err := normalizeSort(filter, dimensionSortColumns, metric)
+	if err != nil {
 		return Report{}, err
 	}
 	previous, ok, err := comparisonRange(resolved)
@@ -2261,7 +2317,7 @@ func (s *Store) sourceRiseReport(ctx context.Context, filter Filter) (Report, er
 	if !ok {
 		return Report{}, fmt.Errorf("%w: source rise requires a comparison period", ErrInvalidFilter)
 	}
-	rows, total, err := s.sourceRiseRows(ctx, filter, resolved, previous, metric)
+	rows, total, err := s.sourceRiseRows(ctx, filter, resolved, previous, metric, direction)
 	if err != nil {
 		err = report.rowsError("rows", err)
 		return report, err
@@ -2288,7 +2344,15 @@ func (s *Store) Pages(ctx context.Context, filter Filter) (Report, error) {
 	if s == nil || s.db == nil {
 		return Report{}, ErrNilDatabase
 	}
-	s, resolved, release, err := s.resolveReport(ctx, filter, false)
+	if filter.ReportType == ReportDomain {
+		root, err := normalizeDomainRoot(filter.RootDomain)
+		if err != nil {
+			return Report{}, err
+		}
+		filter.RootDomain = root
+	}
+	// 域名映射、日计数和身份覆盖必须取自同一个只读快照。
+	s, resolved, release, err := s.resolveReport(ctx, filter, filter.ReportType == ReportDomain)
 	if err != nil {
 		return Report{}, err
 	}
@@ -2308,11 +2372,11 @@ func (s *Store) Pages(ctx context.Context, filter Filter) (Report, error) {
 	if err := s.fillSeries(ctx, &report, resolved); err != nil {
 		return Report{}, err
 	}
-	dimension := "page"
 	if reportType == ReportDomain {
-		dimension = "host"
+		err := s.fillDomainTree(ctx, &report, resolved)
+		return report, err
 	}
-	report.Rows, _, err = s.dimensionRows(ctx, reportType, filter, resolved, report.Summary, []string{dimension}, "pv")
+	report.Rows, _, err = s.dimensionRows(ctx, reportType, filter, resolved, report.Summary, []string{"page"}, "pv")
 	if err := report.rowsError("rows", err); err != nil {
 		return Report{}, err
 	}

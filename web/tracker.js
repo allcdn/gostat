@@ -30,14 +30,25 @@
 
   var cookieSuffix = siteKey.slice(0, 12);
   var visitorCookie = "gostat_v_" + cookieSuffix;
+  var visitorFirstCookie = "gostat_vf_" + cookieSuffix;
   var storageKey = "gostat:visitor:" + siteKey;
+  var visitorFirstKey = "gostat:visitor-first:" + siteKey;
   var visitorId = storageGet("local", storageKey);
-  if (!validClientID(visitorId)) visitorId = readCookie(visitorCookie);
+  var visitorReplaced = false;
   if (!validClientID(visitorId)) {
+    visitorId = readCookie(visitorCookie);
+  }
+  if (!validClientID(visitorId)) {
+    visitorReplaced = true;
     visitorId = randomID();
   }
   storageSet("local", storageKey, visitorId);
   writeCookie(visitorCookie, visitorId, 2 * 365 * 24 * 60 * 60);
+  var visitorCreated = Number(storageGet("local", visitorFirstKey));
+  if (!validVisitorCreated(visitorCreated)) visitorCreated = Number(readCookie(visitorFirstCookie));
+  if (visitorReplaced || !validVisitorCreated(visitorCreated)) visitorCreated = Date.now();
+  storageSet("local", visitorFirstKey, String(visitorCreated));
+  writeCookie(visitorFirstCookie, String(visitorCreated), 2 * 365 * 24 * 60 * 60);
   var sessionKey = "gostat:session:" + siteKey;
   var sessionCookie = "gostat_s_" + cookieSuffix;
   var sessionAtCookie = sessionCookie + "_at";
@@ -83,13 +94,14 @@
       event_id: randomID(),
       page_view_id: pageViewId,
       event_name: name,
-      url: location.origin + location.pathname,
+      url: campaignURL(),
       path: location.pathname,
       host: collectedHost,
       referrer: pageReferrer,
       title: truncate(document.title, 160),
       client_time: new Date().toISOString(),
       visitor_id: visitorId,
+      visitor_created_at: new Date(visitorCreated).toISOString(),
       session_id: sessionId,
       screen: window.screen.width + "x" + window.screen.height,
       language: navigator.language || "",
@@ -111,16 +123,21 @@
 
   // 搜索规则（自动生成）
   var searchRules = [
-    {"hosts":["baidu.com","www.baidu.com","www1.baidu.com"],"paths":["/","/baidu","/s","/sf/vsearch"],"keys":["wd","word"]},
-    {"hosts":["m.baidu.com","wap.baidu.com"],"paths":["/","*/s","/baidu","/sf/vsearch"],"keys":["word","wd"]},
-    {"hosts":["image.baidu.com"],"paths":["/search/index","/search/flip"],"keys":["word"]},
-    {"hosts":["sogou.com","www.sogou.com"],"paths":["/","/web","/sogou"],"keys":["query","q"]},
+    {"hosts":["baidu.com","www.baidu.com","www1.baidu.com"],"paths":["/","/baidu","/s","*/s","/sf/vsearch"],"keys":["wd","word","keyword"]},
+    {"hosts":["m.baidu.com","wap.baidu.com"],"paths":["/","*/s","/baidu","/sf/vsearch"],"keys":["word","wd","keyword"]},
+    {"hosts":["image.baidu.com"],"paths":["/search/index","/search/flip"],"keys":["word","keyword"]},
+    {"hosts":["sogou.com","www.sogou.com"],"paths":["/","/web","/sogou","*/s"],"keys":["query","q","keyword"]},
     {"hosts":["m.sogou.com","wap.sogou.com"],"paths":["/","/web","/web/searchlist.jsp","/web/sl"],"keys":["keyword","query","q"]},
-    {"hosts":["sm.cn","m.sm.cn","so.m.sm.cn","m.sp.sm.cn","yz.m.sm.cn"],"paths":["/","/s"],"keys":["q"]},
-    {"hosts":["quark.sm.cn","quark.cn","www.quark.cn"],"paths":["/","/s"],"keys":["q"]},
-    {"hosts":["so.com","www.so.com","m.so.com","so.360.cn"],"paths":["/","/s","/index.php"],"keys":["q"]},
-    {"hosts":["bing.com","www.bing.com","m.bing.com","cn.bing.com","global.bing.com"],"paths":["/","/search","/images/search","/videos/search","/news/search"],"keys":["q","Q"]},
-    {"hosts":["google.com","www.google.com","google.com.hk","www.google.com.hk","google.com.tw","www.google.com.tw"],"paths":["/","/search","/webhp"],"keys":["q"]}
+    {"hosts":["sm.cn","m.sm.cn","so.m.sm.cn","m.sp.sm.cn","yz.m.sm.cn"],"paths":["/","/s"],"keys":["q","keyword"]},
+    {"hosts":["quark.sm.cn","quark.cn","www.quark.cn","m.quark.cn"],"paths":["/","/s"],"keys":["q","keyword"]},
+    {"hosts":["so.com","www.so.com","m.so.com","so.360.cn"],"paths":["/","/s","/index.php"],"keys":["q","keyword"]},
+    {"hosts":["bing.com","www.bing.com","m.bing.com","cn.bing.com","global.bing.com"],"paths":["/","/search","/images/search","/videos/search","/news/search"],"keys":["q","Q","keyword"]},
+    {"hosts":["google.com","www.google.com","google.com.hk","www.google.com.hk","google.com.tw","www.google.com.tw"],"paths":["/","/search","/webhp"],"keys":["q","keyword"]},
+    {"hosts":["toutiao.com","www.toutiao.com","m.toutiao.com","so.toutiao.com","search.toutiao.com"],"paths":["/","/search","*/search"],"keys":["keyword","q","query"]},
+    {"hosts":["xiaohongshu.com","www.xiaohongshu.com","m.xiaohongshu.com"],"paths":["/","/search_result","*/search_result"],"keys":["keyword","q"]},
+    {"hosts":["zhihu.com","www.zhihu.com","m.zhihu.com"],"paths":["/search"],"keys":["q","keyword"]},
+    {"hosts":["s.weibo.com","weibo.com"],"paths":["/","/s"],"keys":["q","keyword"]},
+    {"hosts":["search.yahoo.com","search.yahoo.co.jp","yahoo.com"],"paths":["/search","/"],"keys":["p","q","keyword"]}
   ];
   // 搜索规则结束
 
@@ -147,6 +164,17 @@
     return "";
   }
 
+  function cleanSearchValue(term) {
+    if (!term) return "";
+    // 移动搜索入口可能额外编码一次中文，解码后再统一检查内容和长度。
+    if (/%[c-f][0-9a-f]/i.test(term)) {
+      try { term = decodeURIComponent(term); } catch (_) { return ""; }
+    }
+    if (/[\x00-\x1f\x7f-\x9f@\ufffd]|[0-9]{7,}|\b[0-9]{3}(?:[- .]|\) ?)[0-9]{3,4}[- .][0-9]{4}\b|%[0-9a-f]{2}|https?:\/\/|(?:^|[^a-z0-9_])(?:password|passwd|token|access_token|refresh_token|api[_-]?key|secret|session|email|phone)=/i.test(term)) return "";
+    term = term.trim();
+    return Array.from(term).length <= 255 ? term : "";
+  }
+
   function searchParam(url) {
     var host = url.hostname.toLowerCase().replace(/\.$/, "");
     var path = url.pathname.toLowerCase().replace(/\/+$/, "") || "/";
@@ -160,13 +188,8 @@
           var term = values[v];
           if (!term.trim()) continue;
           if (term.indexOf("\ufffd") !== -1) term = legacySearchTerm(url, rule.keys[k], v);
-          // 只还原额外编码过一次的 UTF-8，随后再检查隐私和字符上限。
-          if (/%[c-f][0-9a-f]/i.test(term)) {
-            try { term = decodeURIComponent(term); } catch (_) { return; }
-          }
-          if (/[\x00-\x1f\x7f-\x9f@\ufffd]|[0-9]{7,}|\b[0-9]{3}(?:[- .]|\) ?)[0-9]{3,4}[- .][0-9]{4}\b|%[0-9a-f]{2}|https?:\/\/|(?:^|[^a-z0-9_])(?:password|passwd|token|access_token|refresh_token|api[_-]?key|secret|session|email|phone)=/i.test(term)) return;
-          term = term.trim();
-          if (Array.from(term).length <= 255 && term) return [rule.keys[k], term];
+          term = cleanSearchValue(term);
+          if (term) return [rule.keys[k], term];
           return;
         }
       }
@@ -188,6 +211,16 @@
     } catch (_) { return ""; }
   }
 
+  function campaignURL() {
+    var clean = new URL(location.origin + location.pathname);
+    var params = new URL(location.href).searchParams;
+    ["utm_source", "utm_medium", "utm_term", "utm_keyword"].forEach(function (key) {
+      var value = cleanSearchValue(params.get(key));
+      if (value) clean.searchParams.set(key, value);
+    });
+    return clean.href;
+  }
+
   function leave() {
     if (sentLeave) return;
     sentLeave = true;
@@ -205,6 +238,12 @@
     if (window.crypto && window.crypto.getRandomValues) window.crypto.getRandomValues(bytes);
     else for (var i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
     return Array.prototype.map.call(bytes, function (b) { return b.toString(16).padStart(2, "0"); }).join("");
+  }
+
+  function validVisitorCreated(value) {
+    var at = Number(value);
+    var now = Date.now();
+    return Number.isFinite(at) && at > 0 && at <= now + 5 * 60 * 1000 && now - at <= 2 * 365 * 24 * 60 * 60 * 1000;
   }
 
   function storageGet(kind, key) {

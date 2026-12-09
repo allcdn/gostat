@@ -35,6 +35,7 @@ func (c Consumer) Handle(ctx context.Context, msg redis.XMessage) error {
 		return errors.New("invalid receive time")
 	}
 	received = received.UTC()
+	epoch := uint64Must(msg.Values, "analytics_epoch")
 	name := stringField(msg.Values, "event_name")
 	if name == "page_leave" {
 		// 已入队的机器人离开事件同样无需处理，直接确认可清空升级前的 pending。
@@ -48,12 +49,12 @@ func (c Consumer) Handle(ctx context.Context, msg redis.XMessage) error {
 		pageID := stringField(msg.Values, "page_view_id")
 		if c.Hot != nil {
 			return c.Hot.ApplyPageLeave(ctx, hotstats.Event{
-				SiteID: siteID, SiteTimezone: stringField(msg.Values, "timezone"),
-				EventID: stringField(msg.Values, "event_id"), SessionKey: stringField(msg.Values, "session_key"),
+				SiteID: siteID, SiteTimezone: stringField(msg.Values, "timezone"), AnalyticsEpoch: &epoch,
+				EventID: stringField(msg.Values, "event_id"), SessionKey: sessionKey, PageViewID: pageID,
 				Time: received, DurationMS: int64Must(msg.Values, "duration_ms"), ScrollDepth: intMust(msg.Values, "scroll_depth"),
 			})
 		}
-		err := c.Store.ApplySessionPageLeave(ctx, siteID, uint64Must(msg.Values, "analytics_epoch"), sessionKey, pageID, stringField(msg.Values, "event_id"), int64Must(msg.Values, "duration_ms"), intMust(msg.Values, "scroll_depth"), received)
+		err := c.Store.ApplySessionPageLeave(ctx, siteID, epoch, sessionKey, pageID, stringField(msg.Values, "event_id"), int64Must(msg.Values, "duration_ms"), intMust(msg.Values, "scroll_depth"), received)
 		if errors.Is(err, mariadb.ErrStaleSiteEpoch) {
 			return nil
 		}
@@ -64,7 +65,7 @@ func (c Consumer) Handle(ctx context.Context, msg redis.XMessage) error {
 	}
 	ev := mariadb.IngestEvent{
 		SiteID:         siteID,
-		AnalyticsEpoch: uint64Must(msg.Values, "analytics_epoch"),
+		AnalyticsEpoch: epoch,
 		Timezone:       stringField(msg.Values, "timezone"),
 		EventID:        stringField(msg.Values, "event_id"),
 		PageViewID:     stringField(msg.Values, "page_view_id"),
@@ -101,18 +102,20 @@ func (c Consumer) Handle(ctx context.Context, msg redis.XMessage) error {
 		VisitorKey:     stringField(msg.Values, "visitor_key"),
 		SessionKey:     stringField(msg.Values, "session_key"),
 	}
+	visitorCreated, _ := time.Parse(time.RFC3339Nano, stringField(msg.Values, "visitor_created_at"))
 	switch ev.EventName {
 	case "page_view":
 		if c.Hot != nil {
 			if ev.IsRobot {
 				return c.Hot.ApplySpiderEvent(ctx, hotstats.Event{
-					SiteID: siteID, SiteTimezone: ev.Timezone, EventID: ev.EventID, Time: ev.Time,
+					SiteID: siteID, SiteTimezone: ev.Timezone, AnalyticsEpoch: &epoch, EventID: ev.EventID, Time: ev.Time,
 					Path: ev.Path, Browser: ev.Browser, IPHash: ev.IPHash,
 				})
 			}
 			return c.Hot.ApplyPageView(ctx, hotstats.Event{
-				SiteID: siteID, SiteTimezone: ev.Timezone, EventID: ev.EventID, PageViewID: ev.PageViewID,
-				VisitorKey: ev.VisitorKey, SessionKey: ev.SessionKey, Time: ev.Time, URL: ev.URL, Path: ev.Path,
+				SiteID: siteID, SiteTimezone: ev.Timezone, AnalyticsEpoch: &epoch, EventID: ev.EventID, PageViewID: ev.PageViewID,
+				VisitorKey: ev.VisitorKey, VisitorCreated: visitorCreated, SessionKey: ev.SessionKey,
+				Time: ev.Time, URL: ev.URL, Path: ev.Path,
 				Host: ev.Host, Title: ev.Title, SourceType: ev.SourceType, SourcePath: ev.SourcePath,
 				SourceDomain: ev.SourceDomain, SearchEngine: ev.SearchEngine, SearchKeyword: ev.SearchKeyword,
 				Device: ev.Device, OS: ev.OS, Browser: ev.Browser, Screen: ev.Screen, Language: ev.Language,

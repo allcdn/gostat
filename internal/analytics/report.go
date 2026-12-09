@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"gostat/internal/domain"
 )
 
 const (
@@ -20,12 +22,13 @@ const (
 )
 
 var (
-	ErrInvalidDateRange = errors.New("invalid report date range")
-	ErrDateRangeTooLong = errors.New("report date range exceeds 366 days")
-	ErrInvalidSort      = errors.New("invalid report sort")
-	ErrPageOutOfRange   = errors.New("report page exceeds limit")
-	ErrNilDatabase      = errors.New("analytics database is nil")
-	ErrInvalidFilter    = errors.New("invalid report filter")
+	ErrInvalidDateRange    = errors.New("invalid report date range")
+	ErrDateRangeTooLong    = errors.New("report date range exceeds 366 days")
+	ErrInvalidSort         = errors.New("invalid report sort")
+	ErrPageOutOfRange      = errors.New("report page exceeds limit")
+	ErrNilDatabase         = errors.New("analytics database is nil")
+	ErrInvalidFilter       = errors.New("invalid report filter")
+	ErrPageSeekUnavailable = errors.New("page_seek_unavailable")
 )
 
 const (
@@ -91,6 +94,7 @@ type Filter struct {
 	Sort        string    `json:"sort,omitempty"`
 	Order       string    `json:"order,omitempty"`
 	Page        int       `json:"page,omitempty"`
+	RootPage    int       `json:"root_page,omitempty"`
 	PageSize    int       `json:"page_size,omitempty"`
 	Cursor      string    `json:"cursor,omitempty"`
 	Now         time.Time `json:"-"`
@@ -109,6 +113,7 @@ type Filter struct {
 	IP          string `json:"ip,omitempty"`
 	VisitorType string `json:"visitor_type,omitempty"`
 	Keyword     string `json:"keyword,omitempty"`
+	RootDomain  string `json:"root_domain,omitempty"`
 	Window      int    `json:"window,omitempty"`
 }
 
@@ -154,6 +159,8 @@ type SeriesPoint struct {
 
 type ReportRow struct {
 	Accuracy          string   `json:"accuracy,omitempty"`
+	UVAccuracy        string   `json:"uv_accuracy,omitempty"`
+	IPAccuracy        string   `json:"ip_accuracy,omitempty"`
 	Rank              int      `json:"rank"`
 	Key               string   `json:"key"`
 	Label             string   `json:"label"`
@@ -242,23 +249,47 @@ type OverviewRankings struct {
 }
 
 type Report struct {
-	Type        string            `json:"type"`
-	Unavailable map[string]string `json:"unavailable,omitempty"`
-	Granularity string            `json:"granularity,omitempty"`
-	Summary     Summary           `json:"summary"`
-	Series      []SeriesPoint     `json:"series"`
-	Rows        []ReportRow       `json:"rows"`
-	Columns     []Column          `json:"columns"`
-	Overview    *OverviewBlock    `json:"overview,omitempty"`
-	Compare     string            `json:"compare,omitempty"`
-	UpdatedAt   time.Time         `json:"updated_at"`
-	Coverage    Coverage          `json:"coverage"`
-	Warnings    []string          `json:"warnings,omitempty"`
-	Window      int               `json:"window,omitempty"`
-	TotalRows   *int64            `json:"total,omitempty"`
-	NextCursor  string            `json:"next_cursor,omitempty"`
-	URLBase     string            `json:"url_base,omitempty"`
-	Spider      *SpiderSummary    `json:"spider,omitempty"`
+	Type                 string            `json:"type"`
+	Unavailable          map[string]string `json:"unavailable,omitempty"`
+	Granularity          string            `json:"granularity,omitempty"`
+	Summary              Summary           `json:"summary"`
+	Series               []SeriesPoint     `json:"series"`
+	Rows                 []ReportRow       `json:"rows"`
+	Columns              []Column          `json:"columns"`
+	Overview             *OverviewBlock    `json:"overview,omitempty"`
+	Compare              string            `json:"compare,omitempty"`
+	UpdatedAt            time.Time         `json:"updated_at"`
+	Coverage             Coverage          `json:"coverage"`
+	Warnings             []string          `json:"warnings,omitempty"`
+	Window               int               `json:"window,omitempty"`
+	TotalRows            *int64            `json:"total,omitempty"`
+	NextCursor           string            `json:"next_cursor,omitempty"`
+	CurrentCursor        string            `json:"current_cursor,omitempty"`
+	URLBase              string            `json:"url_base,omitempty"`
+	Spider               *SpiderSummary    `json:"spider,omitempty"`
+	DomainRoot           string            `json:"domain_root,omitempty"`
+	DomainRoots          []DomainRoot      `json:"domain_roots,omitempty"`
+	DomainRootsTruncated bool              `json:"domain_roots_truncated,omitempty"`
+	DomainRootPage       int               `json:"domain_root_page,omitempty"`
+	DomainRootsTotal     int64             `json:"domain_roots_total,omitempty"`
+	DomainRootSummary    *ReportRow        `json:"domain_root_summary,omitempty"`
+	DomainRootSelf       *ReportRow        `json:"domain_root_self,omitempty"`
+
+	VisitorDays []VisitorDayCounts `json:"visitor_days,omitempty"`
+}
+
+type DomainRoot struct {
+	Key        string  `json:"key"`
+	Label      string  `json:"label"`
+	Domains    int64   `json:"domains"`
+	PV         int64   `json:"pv"`
+	UV         int64   `json:"uv"`
+	IP         int64   `json:"ip"`
+	Visits     int64   `json:"visits"`
+	Share      float64 `json:"share"`
+	Accuracy   string  `json:"accuracy,omitempty"`
+	UVAccuracy string  `json:"uv_accuracy,omitempty"`
+	IPAccuracy string  `json:"ip_accuracy,omitempty"`
 }
 
 type SpiderSummary struct {
@@ -538,25 +569,17 @@ func (s *Store) absoluteHostKey(value string) string {
 	if value == "" {
 		return ""
 	}
-	parsed, err := url.Parse(value)
-	if err == nil && parsed.IsAbs() && parsed.Host != "" {
-		return parsed.Scheme + "://" + parsed.Host
+	scheme := "https"
+	if parsed, err := url.Parse(value); err == nil && parsed.Scheme != "" {
+		scheme = parsed.Scheme
+	} else if base, err := url.Parse(s.urlBase); err == nil && base.Scheme != "" {
+		scheme = base.Scheme
 	}
-	if strings.HasPrefix(value, "//") {
-		scheme := "https"
-		if base, err := url.Parse(s.urlBase); err == nil && base.Scheme != "" {
-			scheme = base.Scheme
-		}
-		return scheme + ":" + value
+	host := domain.CanonicalHost(value)
+	if host == "" {
+		return ""
 	}
-	if strings.Contains(value, "://") {
-		return value
-	}
-	base, err := url.Parse(s.urlBase)
-	if err != nil || base.Scheme == "" {
-		return value
-	}
-	return base.Scheme + "://" + strings.Trim(value, "/")
+	return scheme + "://" + host
 }
 
 func averageDuration(durationMS int64, sessions int64) float64 {
@@ -603,6 +626,10 @@ func (s *Store) V2Overview(ctx context.Context, filter Filter) (Report, error) {
 	report := s.newReport(ReportOverview, filter)
 	report.UpdatedAt = resolved.Now.UTC()
 	report.Columns = reportColumns
+	filters, err := activeDimensionFilters(filter)
+	if err != nil {
+		return Report{}, err
+	}
 
 	if err := s.fillSummary(ctx, &report, resolved); err != nil {
 		return Report{}, err
@@ -610,20 +637,26 @@ func (s *Store) V2Overview(ctx context.Context, filter Filter) (Report, error) {
 	if err := s.fillSeries(ctx, &report, resolved); err != nil {
 		return Report{}, err
 	}
+	if len(filters) == 0 && (s.hllOnly || s.hot != nil) && report.Coverage.Accuracy != "unavailable" {
+		if err := s.recoverSiteTrend(ctx, resolved, &report); err != nil {
+			return Report{}, err
+		}
+	}
 
 	todayStart := dateAt(resolved.Now, resolved.Loc)
 	nowEnd := resolved.Now
 	yesterdayStart := todayStart.AddDate(0, 0, -1)
-	filters, err := activeDimensionFilters(filter)
-	if err != nil {
-		return Report{}, err
-	}
 	report.Overview = &OverviewBlock{}
 	card := func(module string, start, end time.Time) (Summary, error) {
-		if len(filters) == 0 {
-			return s.cardSummary(ctx, filter.SiteID, start, end)
+		var value Summary
+		var err error
+		if len(filters) == 0 && s.hllOnly && start.Equal(todayStart) && end.After(start) {
+			value, err = s.currentDayCard(ctx, filter.SiteID, start, end)
+		} else if len(filters) == 0 {
+			value, err = s.cardSummary(ctx, filter.SiteID, start, end)
+		} else {
+			value, err = s.scopedSummary(ctx, resolved, start, end, filters, true)
 		}
-		value, err := s.scopedSummary(ctx, resolved, start, end, filters, true)
 		if err == nil && value.Coverage.Accuracy == "unavailable" {
 			report.markUnavailable(value.Coverage.Reason, module)
 		}
@@ -649,6 +682,7 @@ func (s *Store) V2Overview(ctx context.Context, filter Filter) (Report, error) {
 			report.markUnavailable(reason, "overview.forecast")
 		} else {
 			report.Overview.Forecast = scaleSummary(report.Overview.Today, float64(todayStart.AddDate(0, 0, 1).Sub(todayStart))/float64(elapsed))
+			report.Overview.Forecast.Coverage = report.Overview.Today.Coverage
 		}
 	}
 
@@ -660,6 +694,11 @@ func (s *Store) V2Overview(ctx context.Context, filter Filter) (Report, error) {
 	}
 	report.Overview.NewVisitors = report.Summary.NewVisitors
 	report.Overview.OldVisitors = report.Summary.OldVisitors
+	if s.hllOnly {
+		if err := s.applyOverviewCohorts(ctx, &report, resolved, filters); err != nil {
+			return Report{}, err
+		}
+	}
 	return report, nil
 }
 

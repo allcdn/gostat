@@ -34,6 +34,108 @@ function frontEnd() {
   return evaluate;
 }
 
+function pager(html, scope, max) {
+  const navs = (html.match(/<nav\b[^>]*>[\s\S]*?<\/nav>/g) || []).filter(nav => nav.includes('data-page-jump="' + scope + '"'));
+  assert.equal(navs.length, 1, 'expected one pagination nav for ' + scope);
+  const [nav] = navs;
+  assert.match(nav, /^<nav\b[^>]*\bclass="(?:[^" ]+ )*pagination(?: [^"]*)?"/);
+  const form = (nav.match(/<form\b[^>]*>[\s\S]*?<\/form>/g) || []).find(tag => tag.includes('data-page-jump="' + scope + '"'));
+  assert.ok(form, 'missing jump form for ' + scope);
+  assert.match(form, /^<form\b[^>]*\bclass="(?:[^" ]+ )*pagination-jump(?: [^"]*)?"/);
+  const input = (form.match(/<input\b[^>]*>/g) || []).find(tag => tag.includes('name="page"'));
+  assert.ok(input, 'missing target page input for ' + scope);
+  if (max !== undefined) assert.ok(input.includes('max="' + max + '"'), 'wrong jump limit for ' + scope + ': ' + input);
+  return nav;
+}
+
+function pageButtonEnabled(nav, scope, value) {
+  const tag = (nav.match(/<button\b[^>]*>/g) || []).find(button => button.includes('data-' + scope + '-page="' + value + '"'));
+  return Boolean(tag) && !/\sdisabled(?:\s|=|>)/.test(tag);
+}
+
+function noPageActions(html) {
+  assert.doesNotMatch(html, /\bdata-(?:report-page|root-page|visits-page|page-jump)=/);
+}
+
+async function openReportLink(evaluate, key, query) {
+  const url = new URL(evaluate('routeURL(' + JSON.stringify(key) + ')'), 'https://stats.example.com');
+  url.search = new URLSearchParams({start: '2026-11-01', end: '2026-11-07', ...query});
+  const calls = await evaluate(`(async () => {
+    state.initialized = true;
+    state.sites = [state.site];
+    setSidebar = closeSiteMenu = updateChrome = () => {};
+    const queries = [];
+    loadReport = () => queries.push(new URLSearchParams(reportQuery()));
+    history = {state: null, replaceState(value, _, path) { this.state = value; window.location = new URL(path, window.location); }};
+    window.location = new URL(${JSON.stringify(url.href)});
+    await route();
+    return queries;
+  })()`);
+  assert.equal(evaluate('state.route'), key);
+  assert.equal(calls.length, 1, key);
+  return {
+    address: new URL(evaluate('routeURL(state.route)'), url).searchParams,
+    request: calls[0],
+  };
+}
+
+test("分页页码只接受上限内的正整数，直达与游标显示可指定不同上限", () => {
+  const evaluate = frontEnd();
+  const parse = evaluate('parsePageNumber');
+  const max = evaluate('MAX_REPORT_PAGE');
+  for (const value of [1, '1', '12', max, String(max)]) assert.equal(parse(value), Number(value));
+  for (const value of ['', ' ', '\t', ' 2', '2 ', 0, '0', -1, '2.5', '1e2', '2x', null, undefined,
+    Infinity, String(max + 1), '9007199254740992']) {
+    assert.equal(parse(value), null, String(value));
+  }
+  assert.equal(parse('3', 3), 3);
+  assert.equal(parse('4', 3), null);
+  assert.equal(parse(String(max + 1), Number.MAX_SAFE_INTEGER), max + 1);
+  assert.equal(parse('9007199254740992', Number.MAX_SAFE_INTEGER), null);
+});
+
+test("分页链接只有在游标报表才能用超出跳页上限的显示页码", async () => {
+  const evaluate = frontEnd();
+  const page = String(evaluate('MAX_REPORT_PAGE') + 1);
+  const deep = await openReportLink(evaluate, 'visits', {page, cursor: 'anchor'});
+  assert.equal(deep.address.get('page'), page);
+  assert.equal(deep.request.get('cursor'), 'anchor');
+  assert.equal(deep.request.has('page'), false);
+  const ordinary = await openReportLink(evaluate, 'pages', {page, cursor: 'anchor'});
+  assert.equal(ordinary.request.has('cursor'), false);
+  assert.equal(ordinary.request.get('page') || '1', '1');
+});
+
+test("分页跳转按当前分组的总数校验，合法提交只加载目标页", async () => {
+  const domains = {root_page: 2, root_domain: "example.test"};
+  const counts = {total: 61, domain_roots_total: 45};
+  for (const [key, query, payload, scope, last, expected] of [
+    ["domains", domains, counts, "report", 4, {page: "4", root_page: "2", root_domain: "example.test"}],
+    ["domains", domains, counts, "root", 3, {root_page: "3"}],
+    ["visits", {cursor: "old", host: "example.test"}, {total: 31}, "visits", 2, {page: "2", host: "example.test", cursor: null}],
+  ]) {
+    const evaluate = frontEnd();
+    await openReportLink(evaluate, key, query);
+    evaluate('state.payload = ' + JSON.stringify(payload));
+    const requests = evaluate('const calls = []; loadReport = () => calls.push(new URLSearchParams(reportQuery())); calls');
+    const handle = evaluate('handleWorkspaceSubmit');
+    const submit = (value, max = last) => {
+      let prevented = false;
+      const input = {value: String(value), max: String(max), setCustomValidity() {}, reportValidity() { return false; }};
+      handle({target: {dataset: {pageJump: scope}, elements: {namedItem: name => name === 'page' ? input : null}},
+        preventDefault() { prevented = true; }});
+      assert.ok(prevented, scope);
+    };
+    submit(last + 1);
+    // 即使表单仍显示旧上限，也不能请求超过当前总数的页码。
+    submit(last + 1, last + 1);
+    assert.equal(requests.length, 0, scope);
+    submit(last);
+    assert.equal(requests.length, 1, scope);
+    for (const [param, value] of Object.entries(expected)) assert.equal(requests[0].get(param), value, scope + ': ' + param);
+  }
+});
+
 test("report navigation shows workspace links and the active report group", () => {
   const evaluate = frontEnd();
   evaluate(`state.route = "visits"; state.deploymentAdmin = true; state.expanded.add("traffic"); renderNavigation()`);
@@ -75,6 +177,168 @@ test("mobile navigation hides report sections outside report routes", () => {
   assert.match(navigation, /访问明细/);
 });
 
+test("host labels stay at the origin while page links keep their paths", () => {
+  const evaluate = frontEnd();
+  assert.equal(evaluate('hostURL("https://80sys.net/www.qpg5.net")'), "https://80sys.net");
+  assert.equal(evaluate('hostURL("80sys.net/www.qpg5.net")'), "https://80sys.net");
+  assert.equal(evaluate('hostURL("https://80sys.net:8443/www.qpg5.net")'), "https://80sys.net:8443");
+  assert.equal(evaluate('fullURL("/www.qpg5.net")'), "https://example.com/www.qpg5.net");
+  const domainCell = evaluate(`tableCell({
+    key: "https://80sys.net/www.qpg5.net",
+    label: "https://80sys.net/www.qpg5.net",
+    dimension: "host"
+  }, {key: "label"}, 0)`);
+  assert.match(domainCell, /https:\/\/80sys\.net/);
+  assert.doesNotMatch(domainCell, /www\.qpg5\.net/);
+});
+
+test("domain report lists sorted collapsed roots and expands one subdomain tree", () => {
+  const evaluate = frontEnd();
+  const query = new URLSearchParams(evaluate(`
+    state.route = "domains";
+    state.domainRoot = "example.com";
+    reportQuery();
+  `));
+  assert.equal(query.get("root_domain"), "example.com");
+  assert.match(evaluate('routeURL("domains")'), /root_domain=example\.com/);
+  const pagedQuery = new URLSearchParams(evaluate(`
+    state.rootPage = 2;
+    reportQuery();
+  `));
+  assert.equal(pagedQuery.get("root_page"), "2");
+  assert.match(evaluate('routeURL("domains")'), /root_page=2/);
+  const roots = `[
+    {key: "example.com", label: "example.com", domains: 4, pv: 18, uv: 7, ip: 5, visits: 7, share: .45, accuracy: "exact"},
+    {key: "example.net", label: "example.net", domains: 1, pv: 6, uv: 3, ip: 2, visits: 2, share: .15, accuracy: "exact"}
+  ]`;
+  const collapsed = evaluate(`domainTreeTable([], {domain_root: "", domain_roots: ${roots}})`);
+  assert.match(collapsed, /data-domain-root-toggle="example.com"[^>]*aria-expanded="false"/);
+  assert.match(collapsed, /data-domain-root-toggle="example.net"[^>]*aria-expanded="false"/);
+  assert.match(collapsed, /顶级域名汇总 · 4 个域名 · 精确去重/);
+  assert.match(collapsed, /<td data-label="独立 IP">5<\/td><td data-label="访客数（UV）">7<\/td><td data-label="浏览量（PV）">18<\/td><td data-label="访问次数">7<\/td>/);
+  assert.doesNotMatch(collapsed, /data-domain-node="www.example.com"/);
+  assert.doesNotMatch(evaluate(`JSON.stringify({hasControl: typeof domainRootControl})`), /function/);
+
+  const tree = evaluate(`domainTreeTable([
+    {key: "https://example.com", label: "https://example.com", dimension: "host", pv: 4, uv: 3, ip: 2, visits: 2, share: .1},
+    {key: "https://www.example.com", label: "https://www.example.com", dimension: "host", pv: 8, uv: 5, ip: 4, visits: 3, share: .2},
+    {key: "https://dev.api.example.com", label: "https://dev.api.example.com", dimension: "host", pv: 6, uv: 4, ip: 3, visits: 2, share: .15}
+  ], {domain_root: "example.com", domain_roots: ${roots}})`);
+  assert.match(tree, /data-domain-root-toggle="example.com"[^>]*aria-expanded="true"/);
+  assert.match(tree, /data-domain-root-toggle="example.net"[^>]*aria-expanded="false"/);
+  assert.match(tree, /data-domain-toggle="api.example.com"/);
+  assert.match(tree, /data-domain-node="www.example.com"/);
+  assert.match(tree, /aria-level="2"/);
+  assert.match(tree, /--domain-depth:2/);
+  assert.match(tree, /https:\/\/dev\.api\.example\.com/);
+  assert.match(tree, /顶级域名汇总 · 4 个域名 · 精确去重/);
+  assert.match(tree, /domain-tree-metric-empty" data-label=[^>]*>—/);
+
+  const nestedCollapsed = evaluate(`
+    state.collapsedDomainNodes.add("api.example.com");
+    domainTreeTable([
+      {key: "https://dev.api.example.com", label: "dev", dimension: "host", pv: 6, uv: 4, ip: 3, visits: 2}
+    ], {domain_root: "example.com", domain_roots: ${roots}})
+  `);
+  assert.match(nestedCollapsed, /data-domain-toggle="api.example.com"[^>]*aria-expanded="false"/);
+  assert.doesNotMatch(nestedCollapsed, /data-domain-toggle="dev.api.example.com"/);
+
+  const pagination = evaluate(`domainRootPagination({domain_roots: Array(20).fill({key: "x"}), domain_roots_total: 45, domain_root_page: 2})`);
+  assert.match(pagination, /顶级域名第 21–40 个 · 共 45 个/);
+  assert.match(pagination, /data-root-page="1"/);
+  assert.match(pagination, /data-root-page="3"/);
+});
+
+test("域名树分页把子跳页放在展开根与第一条子行之间，根控件在表外", async () => {
+  const evaluate = frontEnd();
+  const draw = async (rootCount, childCount, childPage) => {
+    const rootPage = rootCount > 20 ? 2 : 1;
+    const selected = 'last.test';
+    const {address, request} = await openReportLink(evaluate, 'domains', {page: childPage, root_page: rootPage, root_domain: selected});
+    for (const params of [address, request]) {
+      assert.equal(Number(params.get('page') || 1), childPage);
+      assert.equal(Number(params.get('root_page') || 1), rootPage);
+      assert.equal(params.get('root_domain'), selected);
+    }
+    const roots = [{key: selected, domains: childCount}];
+    if (rootCount > 1) roots.unshift({key: 'first.test', domains: 1});
+    const payload = {domain_roots: roots, domain_roots_total: rootCount, domain_root_page: rootPage, domain_root: selected,
+      total: childCount, rows: [{key: 'https://www.last.test', ip: 2}]};
+    const html = evaluate('renderReportPage(' + JSON.stringify(payload) + ', ROUTES.domains)');
+    const tree = html.match(/<table\b[^>]*\bdomain-tree-table\b[^>]*>[\s\S]*?<\/table>/)?.[0];
+    assert.ok(tree, 'missing domain tree');
+    const groups = tree.match(/<tbody\b[^>]*>[\s\S]*?<\/tbody>/g) || [];
+    const selectedGroup = groups.find(group => group.includes('data-domain-root-toggle="last.test"'));
+    assert.ok(selectedGroup, 'missing expanded root group');
+    assert.equal(groups.at(-1), selectedGroup);
+    for (const group of groups.filter(group => group !== selectedGroup)) noPageActions(group);
+    return {group: selectedGroup, outside: html.replace(tree, ''), tree};
+  };
+
+  const both = await draw(22, 61, 4);
+  const rows = both.group.match(/<tr\b[^>]*>[\s\S]*?<\/tr>/g);
+  assert.match(rows[0], /data-domain-root-toggle="last\.test"/);
+  assert.match(rows[1], /^<tr\b[^>]*\bdomain-child-pagination-row\b/);
+  const childNav = pager(rows[1], 'report', 4);
+  assert.equal(pageButtonEnabled(childNav, 'report', 3), true);
+  assert.equal(pageButtonEnabled(childNav, 'report', 5), false);
+  assert.match(rows[2], /data-domain-node="www\.last\.test"/);
+  noPageActions(both.tree.replace(rows[1], ''));
+  const rootNav = pager(both.outside, 'root', 2);
+  assert.equal(pageButtonEnabled(rootNav, 'root', 1), true);
+  assert.doesNotMatch(both.outside, /data-page-jump="report"|data-report-page=/);
+
+  const rootOnly = await draw(22, 1, 1);
+  assert.doesNotMatch(rootOnly.tree, /domain-child-pagination-row/);
+  noPageActions(rootOnly.tree);
+  pager(rootOnly.outside, 'root', 2);
+  const childOnly = await draw(1, 21, 2);
+  pager(childOnly.group, 'report', 2);
+  noPageActions(childOnly.outside);
+});
+
+test("深层域名和主域名自身在分页中都可见，零值按选中指标排序", () => {
+  const evaluate = frontEnd();
+  const html = evaluate(
+    'domainTreeTable([{key:"https://a.b.c.example.com", pv:3, ip:2},' +
+    '{key:"https://zero.example.com", pv:100, ip:0}, {key:"http://example.com", pv:7, ip:1}],' +
+    '{domain_root:"example.com",domain_roots:[{key:"example.com", domains:3, pv:110, ip:3}]})');
+  assert.match(html, /data-domain-node="a.b.c.example.com"/);
+  assert.match(html, /主域名自身/);
+  assert.ok(html.indexOf('data-domain-node="c.example.com"') < html.indexOf('data-domain-node="zero.example.com"'));
+  assert.equal(evaluate('hostURL("2001:db8::1")'), "https://[2001:db8::1]");
+});
+
+test("域名分组不虚构主域名链接，并区分 UV 和 IP 的估算", () => {
+  const evaluate = frontEnd();
+  const root = '{key:"example.com", domains:2, pv:8, uv:4, ip:2, accuracy:"estimated", uv_accuracy:"exact", ip_accuracy:"estimated"}';
+  const group = evaluate('domainTreeTable([], {domain_roots:[' + root + ']})');
+  assert.doesNotMatch(group, /href="https:\/\/example\.com/);
+  assert.match(group, /IP 为估算值/);
+  assert.match(group, /独立 IP">约 2</);
+  assert.match(group, /访客数（UV）">4</);
+  const expanded = evaluate('domainTreeTable([], {domain_roots:[' + root + '],domain_root:"example.com",domain_root_self:{key:"http://example.com"}})');
+  assert.match(expanded, /href="http:\/\/example\.com"/);
+  const offPage = evaluate('domainTreeTable([{key:"https://api.next.test",pv:2}], {domain_roots:[' + root + '],domain_root:"next.test",domain_root_summary:{pv:2}, total:1})');
+  assert.match(offPage, /已展开，不在本页排名/);
+  assert.match(offPage, /data-domain-node="api.next.test"/);
+  assert.ok(offPage.indexOf('data-domain-node="example.com"') < offPage.indexOf('data-domain-node="next.test"'));
+});
+
+test("实时汇总或去重数据缺失时不显示虚假零值或空趋势", () => {
+  const evaluate = frontEnd();
+  const html = evaluate('renderRealtimePage({summary:{pv:0, uv:0, ip:0, visits:0}, unavailable:{summary:"detail_coverage_unavailable",series:"detail_coverage_unavailable",total:"detail_coverage_unavailable"},rows:[]})');
+  assert.match(html, /窗口汇总的数据不可用/);
+  assert.match(html, /分钟趋势的数据不可用/);
+  assert.match(html, /总数暂不可用/);
+  assert.equal((html.match(/data-action="refresh-realtime"/g) || []).length, 1);
+  assert.doesNotMatch(html, /<strong>0<|<b>0<|当前时间窗口暂无访问趋势|0 条访问记录/);
+  const zero = evaluate('renderRealtimePage({summary:{pv:0,uv:0,ip:0,visits:0},rows:[],total:0})');
+  assert.match(zero, /<strong>0</);
+  assert.match(zero, /0 条访问记录/);
+  assert.equal((zero.match(/data-action="refresh-realtime"/g) || []).length, 1);
+});
+
 test("site list exposes cross-site daily totals and updated navigation icons", () => {
   const evaluate = frontEnd();
   evaluate(`
@@ -98,6 +362,25 @@ test("site list exposes cross-site daily totals and updated navigation icons", (
   assert.match(evaluate('navIcon("traffic")'), /<svg/);
 });
 
+test("只读成员能查看报表及统计代码，已保存的网站不会因目录同步延迟而重复提交", async () => {
+  const evaluate = frontEnd();
+  const html = evaluate('siteRow({...state.site, can_manage: false})');
+  assert.match(html, /data-action="open-report"/);
+  assert.match(html, /data-action="open-code"/);
+  assert.doesNotMatch(html, /data-action="(?:open-config|delete-site)"/);
+  evaluate('state.initialized = true');
+  const calls = controlAPI(evaluate);
+  const saved = evaluate('writeSite("/api/admin/sites", {method:"POST"})');
+  calls[0].reject(Object.assign(new Error("采集目录暂未同步"), {body: {error:"site_cache_pending", site:{id:7}}}));
+  const result = await saved;
+  assert.equal(result.site.id, 7);
+  assert.match(result.notice, /采集目录暂未同步/);
+  assert.equal(calls.length, 1);
+  const failed = evaluate('writeSite("/api/admin/sites", {method:"POST"})');
+  calls[1].reject(new Error("读取失败"));
+  await assert.rejects(failed, /读取失败/);
+});
+
 function siteListTest(count) {
   const evaluate = frontEnd();
   evaluate(`
@@ -116,7 +399,7 @@ function siteListTest(count) {
     }
     mountSiteList();
     document.getElementById = key => elements[key] || totals[key];
-    document.querySelector = () => retry;
+    document.querySelector = selector => selector.includes("retry-site-metrics") ? retry : null;
     document.querySelectorAll = selector => selector === "[data-site-row]" ? rows : [];
     state.sites = rows.map(row => ({id: Number(row.dataset.siteRow), name: row.dataset.siteSearch, domain: "", timezone: "UTC"}));
     const requests = [];
@@ -480,27 +763,27 @@ test("site settings expose clear data and require the exact domain", async () =>
   const evaluate = frontEnd();
   await evaluate(`
     state.sites = [{id: 7, name: "示例站点", domain: "stats.example.com", clearing_at: null}];
-    state.clearDataSiteID = 7;
+    state.clearDataView = {site: state.sites[0], manage: true, canSubmit: true};
     const elements = {
-      "clear-site-data-dialog": {getAttribute: () => null, setAttribute() {}, removeAttribute() {}, querySelector: () => error},
+      "clear-site-data-dialog": {open: true, setAttribute() {}, removeAttribute() {}, querySelector: () => error},
       "clear-data-site-name": {textContent: ""},
       "clear-data-confirmation": {value: "", placeholder: ""},
-      "clear-data-progress": {hidden: true},
+      "clear-data-fields": {hidden: false},
+      "clear-data-pause": {hidden: true},
       "clear-data-status": {textContent: ""},
       "clear-data-count": {textContent: ""},
       "confirm-clear-site-data": {disabled: false, textContent: "清空统计数据"}
     };
     const error = {textContent: ""};
     let request = null;
-    let polled = null;
+    let pollDelay = null;
     document.getElementById = id => elements[id] || null;
     api = async (path, options) => {
       request = {path, method: options.method, body: JSON.parse(options.body)};
       return {id: 19, site_id: 7, status: "scheduled", deleted_rows: 0, created_at: "2026-12-06T14:00:00Z"};
     };
-    pollClearDataJob = id => { polled = id; };
+    window.setTimeout = (_, ms) => { pollDelay = ms; };
   `);
-  const event = {preventDefault() {}};
   await evaluate('elements["clear-data-confirmation"].value = "wrong.example"; submitClearSiteData({preventDefault(){}})');
   assert.match(evaluate("error.textContent"), /完整网站域名/);
   assert.equal(evaluate("request"), null);
@@ -511,12 +794,12 @@ test("site settings expose clear data and require the exact domain", async () =>
     method: "POST",
     body: {confirmation: "STATS.EXAMPLE.COM"},
   });
-  assert.equal(evaluate("polled"), 19);
-  assert.equal(evaluate('elements["clear-data-progress"].hidden'), false);
+  assert.equal(evaluate("state.clearDataView.job.id"), 19);
+  assert.equal(evaluate("pollDelay"), 1000);
+  assert.equal(evaluate('elements["clear-data-fields"].hidden'), true);
   assert.match(evaluate('elements["clear-data-status"].textContent'), /等待执行/);
   assert.equal(evaluate('elements["confirm-clear-site-data"].disabled'), true);
   assert.equal(evaluate("state.sites[0].clearing_at"), "2026-12-06T14:00:00Z");
-  assert.ok(event);
 });
 
 test("site danger actions include Chinese clear and permanent delete buttons", () => {
@@ -577,6 +860,10 @@ test("settings copy uses clear user-facing terminology", () => {
   assert.match(globalCopy, /检查更新/);
   assert.match(globalCopy, /保存自动更新设置/);
   assert.doesNotMatch(globalCopy, /日级 sketch|死信|Stream 键|已关闭|清除已保存密码/);
+  const lfuCopy = evaluate('aggregationPanel({}, {maxmemory_policy: "allkeys-lfu", evicted_keys: 12})');
+  assert.match(lfuCopy, /allkeys-lfu（可淘汰）/);
+  assert.match(lfuCopy, /已淘汰 Key/);
+  assert.match(lfuCopy, />12</);
 
   const accountCopy = evaluate("accountSetting()");
   assert.match(accountCopy, /修改登录密码/);
@@ -1022,7 +1309,8 @@ test("password changes validate UTF-8 bytes at both boundaries", async () => {
   evaluate(`
     let candidate;
     const sent = [], messages = [];
-    document.getElementById = id => ({ value: id === "password-current" ? "current" : candidate });
+    document.getElementById = id => id === "content" ? {innerHTML: ""} :
+      id.startsWith("password-") ? { value: id === "password-current" ? "current" : candidate } : null;
     api = async (_url, init) => { sent.push(JSON.parse(init.body).new_password); };
     toast = message => messages.push(message);
     window.location = { replace() {} };
@@ -1183,6 +1471,25 @@ test("tracker strips page secrets and keeps only allowlisted search terms", () =
   assert.equal(runTracker({ url, policy: "no-referrer" }).requests[0].transport, "beacon");
 });
 
+test("tracker preserves safe campaign search parameters", () => {
+  const { requests } = runTracker({
+    url: "https://site.example.test/landing?utm_source=baidu&utm_term=%E7%BB%9F%E8%AE%A1&token=private",
+  });
+  const body = JSON.parse(requests[0].body);
+  assert.equal(body.path, "/landing");
+  assert.match(body.url, /utm_source=baidu/);
+  assert.match(body.url, /utm_term=%E7%BB%9F%E8%AE%A1/);
+  assert.doesNotMatch(body.url, /token=private/);
+  const landing = new URL("https://site.example.test/landing");
+  for (const [key, value] of Object.entries({utm_source: "baidu", utm_term: "reader@example.test", utm_keyword: "13800000000", utm_medium: "token=private"})) {
+    landing.searchParams.set(key, value);
+  }
+  const tracker = runTracker({url: landing.href});
+  tracker.events.pagehide();
+  assert.equal(tracker.requests.length, 2);
+  for (const sent of tracker.requests) assert.equal(JSON.parse(sent.body).url, "https://site.example.test/landing?utm_source=baidu");
+});
+
 test("tracker and collector use the same mobile search referrer contract", () => {
   const cases = JSON.parse(readFileSync(resolve(__dirname, "../internal/ingest/testdata/search_referrers.json"), "utf8"));
   for (const {url, key, term} of cases) {
@@ -1220,6 +1527,24 @@ test("tracker replaces corrupt stored identities and bounds page titles", () => 
   assert.match(body.visitor_id, /^[A-Za-z0-9._:-]{1,64}$/);
   assert.match(body.session_id, /^[A-Za-z0-9._:-]{1,64}$/);
   assert.equal(body.title.length, 160);
+});
+
+test("tracker sends the persistent visitor creation time", () => {
+  const siteKey = "test-site";
+  const created = Date.parse("2026-11-01T08:00:00Z");
+  class TrackerDate extends Date {
+    static now() { return Date.parse("2026-12-09T08:00:00Z"); }
+  }
+  const { requests, storage } = runTracker({
+    Date: TrackerDate,
+    storage: {
+      [`gostat:visitor:${siteKey}`]: "visitor-created-test",
+      [`gostat:visitor-first:${siteKey}`]: String(created),
+    },
+  });
+  const body = JSON.parse(requests[0].body);
+  assert.equal(body.visitor_created_at, new Date(created).toISOString());
+  assert.equal(storage[`gostat:visitor-first:${siteKey}`], String(created));
 });
 
 test("tracker falls back to first-party cookies when browser storage is blocked", () => {
@@ -1296,6 +1621,40 @@ test("site-local date presets ignore the browser time zone", () => {
   assert.equal(evaluate('validRange("2024-02-29", "2024-02-29")'), true);
 });
 
+test("网站概况按已分类访客展示新老分布，不把未覆盖时段当成零", () => {
+  const evaluate = frontEnd();
+  const card = evaluate('overviewVisitorDistribution({new_visitors: 3, old_visitors: 1}, {}, {uv: 7})');
+  assert.match(card, /新访客[^]*?75.00%/);
+  assert.match(card, /老访客[^]*?25.00%/);
+  const missing = evaluate('overviewVisitorDistribution({new_visitors: 0, old_visitors: 0}, {}, {uv: 7})');
+  assert.match(missing, /访客分类的数据不可用/);
+  assert.doesNotMatch(missing, /0.00%/);
+  assert.match(evaluate('renderOverview({overview: {new_visitors: 0, old_visitors: 0}, summary: {uv: 0}})'), /没有已分类访客/);
+});
+
+test("无法按周期区分访客时只显示可核实的单日人数，日期使用站点时区", () => {
+  const evaluate = frontEnd();
+  evaluate('state.site.timezone = "Asia/Shanghai"; state.route = "visitor"');
+  const payload = {unavailable: {rows: "detail_coverage_unavailable"}, visitor_days: [
+    {start: "2026-12-06T16:00:00Z", state: "partial", new_visitors: 2, old_visitors: 8, unclassified_visitors: 3},
+    {start: "bad", new_visitors: 0, old_visitors: 0},
+    {start: "2026-12-08T16:00:00Z", state: "complete", new_visitors: 0, old_visitors: 3, unclassified_visitors: 0},
+    {start: "2026-12-09T16:00:00Z", new_visitors: 5},
+  ]};
+  const html = evaluate(`reportListPanel(${JSON.stringify(payload)}, ROUTES.visitor)`);
+  assert.match(html, /首次来访记录覆盖不完整/);
+  assert.match(html, /未分类通常来自旧统计代码/);
+  assert.match(html, /<option[^>]*>2026-12-09<[^]*<option[^>]*>2026-12-07</);
+  assert.ok(html.includes("<td>0</td><td>3</td><td>0</td>"));
+  const partial = evaluate(`visitorDayTable({start:"2026-12-06T16:00:00Z", state:"partial", new_visitors:2, old_visitors:8, unclassified_visitors:3})`);
+  assert.ok(partial.includes("<td>2</td><td>8</td><td>3</td>"));
+  assert.match(partial, /未分类访客/);
+  assert.doesNotMatch(html, /2026-12-10|100.00%|>bad</);
+  assert.doesNotMatch(evaluate('visitorCoverageDetail({unavailable: {rows:"detail_coverage_unavailable"}})'), /visitor-day-select/);
+  assert.match(evaluate('visitorCoverageDetail({unavailable: {rows:"detail_coverage_unavailable"}})'), /最新统计代码/);
+  assert.doesNotMatch(evaluate('visitorCoverageDetail({unavailable: {rows:"joint_dimension_unavailable"}})'), /首次来访/);
+});
+
 test("overview renders the yesterday cutoff metrics and describes archived estimates", () => {
   const evaluate = frontEnd();
   const html = evaluate(`renderOverview({summary: {coverage: {state: "partial", accuracy: "estimated", reason: "archived_ip"}},
@@ -1303,6 +1662,7 @@ test("overview renders the yesterday cutoff metrics and describes archived estim
   assert.match(html, /data-traffic-row="yesterday_at_now"[^]*?<strong>13<\/strong>[^]*?<strong>11<\/strong>[^]*?<strong>23<\/strong>/);
   assert.match(html, /历史归档估算/);
   assert.doesNotMatch(html, /按日累计|暂无同口径数据/);
+  assert.match(evaluate('periodCountNote({state:"partial",accuracy:"estimated",reason:"daily_cohort_estimate"})'), /跨日新老访客按每日新增人数与周期 UV 估算/);
   assert.equal(evaluate('periodCountNote({state:"complete",accuracy:"exact"})'), "");
 });
 
@@ -1316,6 +1676,21 @@ test("overview requests dashboard rankings and preserves regional tooltip metric
   assert.match(html, /访问指南[^]*?https:\/\/example\.com\/guide[^]*?<td>37<\/td>[^]*?25\.00%/);
   assert.match(html, /杭州[^]*?独立 IP[^]*?3[^]*?访问次数[^]*?14/);
   assert.equal(new URLSearchParams(evaluate('state.route = "pages"; reportQuery()')).get("view"), "table");
+});
+
+test("概况只提示缺数的行，昨日此时缺数不隐藏今日预测", () => {
+  const evaluate = frontEnd();
+  const report = evaluate(`renderOverview({overview: {forecast: {pv: 27}, yesterday_at_now_end: "2026-11-06T08:15:00Z", yesterday_at_now: {pv: 0}},
+    unavailable: {"overview.yesterday_at_now": "detail_coverage_unavailable"}})`);
+  assert.match(report, /昨日此时的数据不可用。该时段的明细覆盖不足/);
+  assert.doesNotMatch(report, /当前筛选的数据不可用|昨日此时统计至/);
+  assert.match(report, /预计今日按今天已过时段的流量推算/);
+  assert.match(report, /data-traffic-row="yesterday_at_now"[^]*?<strong>—<\/strong>/);
+  const forecastOnly = evaluate(`renderOverview({overview: {forecast: {pv: 27}}})`);
+  assert.match(forecastOnly, /data-traffic-row="forecast"[^]*?data-field="pv"[^]*?<strong>27<\/strong>/);
+  const both = evaluate(`renderOverview({unavailable: {"overview.today": "detail_coverage_unavailable", "overview.forecast": "detail_coverage_unavailable"}})`);
+  assert.match(both, /今日、预计今日的数据不可用/);
+  assert.doesNotMatch(both, /预计今日按今天已过时段的流量推算/);
 });
 
 test("only table routes request view=table and their full render never reads series", () => {
@@ -1332,6 +1707,7 @@ test("only table routes request view=table and their full render never reads ser
     const data = {pv: 31, uv: 17, ip: 13, visits: 19};
     let reads = 0;
     state.payload = {summary: data, rows: [{...data, key: "/sample", label: "报表样本", share: 0.5}],
+      domain_roots: [{key: "example.com", label: "example.com", domains: 1, ...data, share: 0.5, accuracy: "exact"}],
       warnings: ["口径提示"], total: 1, get series() {
         if (!["overview", "trend", "realtime"].includes(state.route)) throw Error("此视图不可读取序列");
         reads++;
@@ -1347,7 +1723,8 @@ test("only table routes request view=table and their full render never reads ser
     if (table.includes(route)) {
       assert.match(html, /<table[^>]*class="data-table/, route);
       assert.match(html, /口径提示/, route);
-      assert.match(html, /<strong>17<\/strong>/, route);
+      if (route === "domains") assert.match(html, /domain-tree-table[^]*?<td data-label="访客数（UV）">17<\/td>/, route);
+      else assert.match(html, /<strong>17<\/strong>/, route);
     }
   }
 });
@@ -1357,7 +1734,7 @@ test("report reads coalesce, replace different filters, and discard revoked or c
   evaluate(`
     state.initialized = true;
     state.route = "pages";
-    const status = {};
+    const status = {append() {}};
     const content = {innerHTML: "", contains: () => false, setAttribute() {}, removeAttribute() {},
       querySelector(selector) {
         if (selector === ".report-page") return this.innerHTML.includes('class="report-page"');
@@ -1388,6 +1765,15 @@ test("report reads coalesce, replace different filters, and discard revoked or c
   await refresh;
   assert.match(evaluate("status.textContent"), /仍显示上次结果.*07:08.*暂不可用/);
   assert.match(evaluate("content.innerHTML"), /当前条件的页面/);
+  const otherSite = evaluate('state.site = {...state.site, id: 8, name:"另一个网站"}; loadReport()');
+  assert.doesNotMatch(evaluate("content.innerHTML"), /当前条件的页面/);
+  calls.at(-1).reject(new Error("读取超时"));
+  await otherSite;
+  assert.equal(evaluate("state.payload"), null);
+  assert.match(evaluate("content.innerHTML"), /报表加载失败.*重新加载/);
+  const recovered = evaluate("loadReport()");
+  calls.at(-1).resolve(payload);
+  await recovered;
   for (const [status, code, message] of [[403, "forbidden", "权限已撤销"], [409, "site_data_clearing", "站点数据正在清空"]]) {
     const invalidate = evaluate("loadReport()");
     calls.at(-1).reject(Object.assign(new Error(message), {status, body: {error: code, message}}));
@@ -1401,11 +1787,11 @@ test("report reads coalesce, replace different filters, and discard revoked or c
     await retry;
     assert.match(evaluate("content.innerHTML"), /当前条件的页面/);
   }
-  evaluate("closeDialog = toast = () => {}; state.clearDataSiteID = 99; completeSiteDataClear()");
+  evaluate("completeSiteDataClear(99)");
   assert.equal(evaluate("state.reportRequest"), null);
   const beforeClear = evaluate("loadReport()");
   const old = calls.at(-1);
-  const afterClear = evaluate("state.clearDataSiteID = state.site.id; completeSiteDataClear(); state.reportRequest.done");
+  const afterClear = evaluate("completeSiteDataClear(state.site.id); state.reportRequest.done");
   assert.equal(old.options.signal.aborted, true);
   assert.doesNotMatch(evaluate("content.innerHTML"), /当前条件的页面/);
   calls.at(-1).resolve({rows: []});
@@ -1454,6 +1840,16 @@ test("unavailable filtered modules keep known values and suppress zero totals an
     rows:[{label:"周一",pv:4}], series:[]}, ROUTES.trend)`);
   assert.match(trend, /对比周期的数据不可用/);
   assert.doesNotMatch(trend, /trend-comparison-summary|<td[^>]*>新增/);
+
+  const cohortTrend = evaluate(`state.visitor = "old"; renderTrendPage({
+    summary: {new_visitors: 0, old_visitors: 0, coverage: {accuracy: "unavailable", reason: "detail_coverage_unavailable"}},
+    unavailable: {summary: "detail_coverage_unavailable", series: "detail_coverage_unavailable"},
+    rows: [], series: []
+  }, ROUTES.trend)`);
+  assert.match(cohortTrend, /无法核实整个所选周期的新老访客去重人数/);
+  assert.match(cohortTrend, /单日人数不能相加作为周期人数/);
+  assert.match(cohortTrend, /流量趋势的数据不可用/);
+  assert.doesNotMatch(cohortTrend, /<strong>0<\/strong>/);
 });
 
 test("realtime query ignores historical dates and retains its own filters", () => {
@@ -1528,23 +1924,36 @@ test("visit details device tabs filter results and persist across detail form su
 
 test("visit durations distinguish zero seconds from a missing leave", () => {
   const evaluate = frontEnd();
-  assert.equal(evaluate("realtimeDuration({ duration: 0 })"), evaluate("durationLabel(0)"));
-  assert.equal(evaluate("realtimeDuration({ duration: 0.001 })"), evaluate("durationLabel(0.001)"));
+  assert.equal(evaluate("realtimeDuration({ duration: 0 })"), "0.0 秒");
+  assert.equal(evaluate("realtimeDuration({ duration: 0.001 })"), "0.0 秒");
+  assert.equal(evaluate("realtimeDuration({ duration: 75 })"), "1 分 15 秒");
   assert.equal(evaluate("realtimeDuration({ duration: null })"), "未回传");
   assert.equal(evaluate("realtimeDuration({})"), "未回传");
 });
 
-test("recent searches preserve the cursor on this report only and support older page links", () => {
-  const evaluate = frontEnd();
-  evaluate('state.route = "recent-search"; state.visitsCursor = "search-page-2";');
-  assert.equal(new URLSearchParams(evaluate("reportQuery()")).get("cursor"), "search-page-2");
-  assert.match(evaluate('routeURL("recent-search")'), /cursor=search-page-2/);
-  assert.doesNotMatch(evaluate('routeURL("visits")'), /cursor=/);
-  assert.match(evaluate('renderReportPage({rows: [], next_cursor: "next"}, ROUTES["recent-search"])'), /aria-label="最近搜索分页"/);
-  evaluate('setPreset("7d", false)');
-  assert.doesNotMatch(evaluate("reportQuery()"), /cursor=|[?&]page=/);
-  assert.match(evaluate("state.page = 2; reportQuery()"), /[?&]page=2/);
-});
+for (const key of ["visits", "recent-search"]) {
+  test(key + " 分页：直达页交给服务端，带游标的地址可刷新且请求不叠加偏移", async () => {
+    const evaluate = frontEnd();
+    const render = () => evaluate('renderReportPage({rows: [], next_cursor: "continue"}, ROUTES[state.route])');
+    for (const [query, page, cursor] of [[{}, 1, null], [{page: '4'}, 4, null], [{page: '4', cursor: 'anchor+4'}, 4, 'anchor+4'], [{cursor: 'legacy'}, 1, 'legacy']]) {
+      const {address, request} = await openReportLink(evaluate, key, query);
+      assert.equal(evaluate('state.page'), page);
+      assert.equal(address.get('page'), page === 1 ? null : String(page));
+      assert.equal(address.get('cursor'), cursor);
+      assert.equal(request.get('page'), cursor || page === 1 ? null : String(page));
+      assert.equal(request.get('cursor'), cursor);
+      const nav = pager(render(), 'visits');
+      const text = nav.replace(/<[^>]+>/g, ' ');
+      if (page === 4) assert.match(text, /第\s*4\s*(?:页|[/／])/);
+      if (cursor === 'legacy') assert.doesNotMatch(text, /第\s*1\s*(?:页|[/／])/);
+      if (key === 'recent-search') assert.match(nav, /aria-label="最近搜索分页"/);
+    }
+    assert.doesNotMatch(evaluate('routeURL(' + JSON.stringify(key === 'visits' ? 'recent-search' : 'visits') + ')'), /cursor=/);
+    evaluate('setPreset("7d", false)');
+    const reset = new URLSearchParams(evaluate('reportQuery()'));
+    assert.equal(reset.has('cursor') || reset.has('page'), false);
+  });
+}
 
 test("visit details show an unknown visitor when first-visit facts are unavailable", () => {
   const evaluate = frontEnd();
@@ -1591,9 +2000,51 @@ test("historical visit details retain session data and never render a supplied a
   assert.match(table, /完整 UA/);
   assert.match(table, /Mozilla\/5\.0 \(Windows NT 10\.0/);
   assert.match(table, /colspan="8"/);
-  assert.match(evaluate('visitsPagination([{}], "next-token")'), /data-visits-page="next"/);
-  assert.match(evaluate('visitsPagination([{}], "")'), /data-visits-page="previous" disabled/);
-  assert.match(evaluate('visitsDetailTable([])'), /所选日期范围内没有访问记录/);
+  assert.match(evaluate('visitsDetailTable([])'), /没有可显示的会话明细/);
+});
+
+test("游标分页：单页没有操作，稀疏空页可继续，末页可返回", async () => {
+  const evaluate = frontEnd();
+  const max = evaluate('MAX_REPORT_PAGE');
+  for (const rows of [[], [{}]]) {
+    noPageActions(evaluate('visitsPagination(' + JSON.stringify(rows) + ', "", "访问明细", ' + rows.length + ')'));
+  }
+  const sparse = pager(evaluate('visitsPagination([], "continue")'), 'visits', max);
+  assert.equal(pageButtonEnabled(sparse, 'visits', 'previous'), false);
+  assert.equal(pageButtonEnabled(sparse, 'visits', 'next'), true);
+  const last = pager(evaluate('state.page = 3; visitsPagination([{}], "", "访问明细", 41)'), 'visits', 3);
+  assert.equal(pageButtonEnabled(last, 'visits', 'previous'), true);
+  assert.equal(pageButtonEnabled(last, 'visits', 'next'), false);
+  await openReportLink(evaluate, 'visits', {cursor: 'direct-link'});
+  const direct = pager(evaluate('visitsPagination([], "")'), 'visits');
+  assert.equal(pageButtonEnabled(direct, 'visits', 'previous'), true);
+  assert.match(direct, /返回首页/);
+});
+
+test("访问明细与实时访客区分识别失败和未记录，并使用会话实际域名", () => {
+  const evaluate = frontEnd();
+  const row = {key: "k", browser: "unknown", device: "desktop", host: "shop.example.test",
+    entry_path: "http://shop.example.test:8081/start", exit_path: "/done", country: "unknown", province: "上海", city: "上海"};
+  for (const render of ["visitsDetailTable", "realtimeDetailTable"]) {
+    const html = evaluate(`${render}([${JSON.stringify(row)}], 5)`);
+    assert.ok(html.includes("<dt>浏览器</dt><dd>未识别</dd>"));
+    assert.ok(html.includes("<dt>操作系统</dt><dd>未记录</dd>"));
+    assert.ok(html.includes("<dt>客户端</dt><dd>计算机</dd>"));
+    assert.ok(html.includes("<dt>受访域名</dt><dd>http://shop.example.test:8081</dd>"));
+    assert.ok(html.includes("<dt>出口页</dt><dd>http://shop.example.test:8081/done</dd>"));
+    assert.ok(html.includes("<dt>地区 / 运营商</dt><dd>上海</dd>"));
+    assert.doesNotMatch(html, /unknown|上海 · 上海|https:\/\/shop/);
+  }
+  assert.equal(evaluate('sessionOrigin({host:"a.test", entry_path:"https://not-a.test/"})'), "https://a.test");
+  assert.equal(evaluate('sessionOrigin({entry_path:"http://[2001:db8::1]:8082/a"})'), "http://[2001:db8::1]:8082");
+  assert.equal(evaluate('sessionOrigin({entry_path:"javascript:alert(1)"})'), "");
+  assert.equal(evaluate("realtimeRegion({})"), "未记录");
+  assert.equal(evaluate('identificationLabel("Safari")'), "Safari");
+  const controls = evaluate('state.realtimeFilters.browser = "unknown"; realtimeDetailFilters([{browser:"unknown",visitor_type:"unknown"}])');
+  assert.ok(controls.includes('<option value="unknown" selected>未识别</option>'));
+  assert.ok(!controls.includes('>unknown</option>'));
+  assert.ok(evaluate("visitsDetailFilters()").includes('value="未识别"'));
+  assert.equal(evaluate(`FormData = class extends Array {constructor() {super(["browser", "未识别"], ["os", "未知"], ["keyword", "未知"]);}}; JSON.stringify(readRealtimeFilters({}))`), JSON.stringify({browser: "unknown", os: "unknown", keyword: "未知"}));
 });
 
 test("trend controls use automatic granularity and a simple comparison selector", () => {
@@ -1643,6 +2094,32 @@ test("trend controls use automatic granularity and a simple comparison selector"
   assert.doesNotMatch(weekly, /value="month"/);
 });
 
+test("趋势详情显示响应粒度，小时序列缺失且有周期总量时才提供按日查看", () => {
+  const evaluate = frontEnd();
+  const request = new URLSearchParams(evaluate('state.route = "trend"; reportQuery()'));
+  assert.equal(request.get('granularity'), 'day');
+  const missing = 'detail_coverage_unavailable';
+  const hourly = {granularity: 'hour', summary: {pv: 12}, unavailable: {series: missing},
+    warnings: ['小时覆盖 <b>不完整</b> & 待核对']};
+  const detail = evaluate('trendDetailPanel');
+  assert.match(detail(hourly), /时间粒度：按小时/);
+
+  const chart = evaluate('trendChartPanel');
+  const dayAction = /<button\b[^>]*\bdata-action="trend-view-day"/;
+  const html = chart(hourly);
+  assert.match(html, dayAction);
+  assert.ok(html.replace(/<[^>]+>/g, '').includes('小时覆盖 &lt;b&gt;不完整&lt;/b&gt; &amp; 待核对'));
+  assert.ok(!html.includes('<b>不完整</b>'));
+  for (const overrides of [{summary: undefined}, {summary: {pv: 0}}, {unavailable: {series: missing, summary: missing}},
+    {unavailable: {}}]) {
+    assert.doesNotMatch(chart({...hourly, ...overrides}), dayAction, JSON.stringify(overrides));
+  }
+  evaluate('state.granularity = "hour"');
+  const daily = {...hourly, granularity: 'day'};
+  assert.match(detail(daily), /时间粒度：按天/);
+  assert.doesNotMatch(chart(daily), dayAction);
+});
+
 test("realtime visit details display the full IP address", () => {
   const evaluate = frontEnd();
   const html = evaluate(`realtimeDetailTable([{
@@ -1679,16 +2156,45 @@ test("spider metrics distinguish a missing filter combination from zero crawls",
   assert.match(evaluate('spiderSummaryStrip({crawl_count: 0})'), /抓取次数<\/span><strong>0<\/strong>/);
 });
 
-test("source shares use visits, report paging uses the API total when available", () => {
+test("普通报表分页：已知总数优先，未知总数按满页续读且受全局上限约束", () => {
   const evaluate = frontEnd();
   assert.equal(new URLSearchParams(evaluate('state.route = "keywords"; reportQuery()')).get("metric"), "visits");
-  const first = evaluate('reportPagination(20, ROUTES.ip, 31)');
-  assert.match(first, /data-report-page="2">下一页/);
-  assert.match(first, /共 31 条/);
-  const second = evaluate('state.page = 2; reportPagination(11, ROUTES.ip, 31)');
-  assert.match(second, /第 21–31 条/);
-  assert.match(second, /data-report-page="3" disabled/);
-  assert.match(evaluate('state.page = 1; reportPagination(20, ROUTES.pages)'), /data-report-page="2">下一页/);
+  const size = evaluate('REPORT_PAGE_SIZE');
+  const max = evaluate('MAX_REPORT_PAGE');
+  const view = (page, rows, total) => evaluate('state.page = ' + page + '; reportPagination(' + rows + ', ROUTES.ip, ' + total + ')');
+  for (const [rows, total] of [[0, 0], [0, undefined], [1, undefined], [size, size]]) noPageActions(view(1, rows, total));
+  const first = pager(view(1, size, 31), 'report', 2);
+  assert.equal(pageButtonEnabled(first, 'report', 2), true);
+  assert.match(first, /共\s*31\s*条/);
+  const last = pager(view(2, 11, 31), 'report', 2);
+  assert.match(last, /第\s*21[–-]31\s*条/);
+  assert.equal(pageButtonEnabled(last, 'report', 1), true);
+  assert.equal(pageButtonEnabled(last, 'report', 3), false);
+  const fullLast = pager(view(2, size, size * 2), 'report', 2);
+  assert.equal(pageButtonEnabled(fullLast, 'report', 3), false);
+  const unknown = pager(view(1, size, undefined), 'report', max);
+  assert.equal(pageButtonEnabled(unknown, 'report', 2), true);
+  const empty = pager(view(2, 0, undefined), 'report');
+  assert.equal(pageButtonEnabled(empty, 'report', 1), true);
+  assert.equal(pageButtonEnabled(empty, 'report', 3), false);
+  const capped = pager(view(max, size, undefined), 'report', max);
+  assert.equal(pageButtonEnabled(capped, 'report', max - 1), true);
+  assert.equal(pageButtonEnabled(capped, 'report', max + 1), false);
+});
+
+test("蜘蛛历史缺少页面去重时保留抓取次数、已知 IP 和活动时间", () => {
+  const evaluate = frontEnd();
+  const html = evaluate(`state.route = "spider";
+    const counts = {crawl_count: 9, crawl_pages: 0, crawler_ips: 2};
+    renderReportPage({spider: {...counts, crawler_types: 1}, rows: [{...counts, label:"示例爬虫", started_at:"2026-12-06T08:00:00Z"}],
+      unavailable: {"spider.crawl_pages":"spider_identity_unavailable"}}, ROUTES.spider)`);
+  assert.ok(html.includes("抓取次数</span><strong>9<"));
+  assert.ok(html.includes("独立爬虫 IP</span><strong>2<"));
+  assert.ok(html.includes("抓取页面数</span><strong>—<"));
+  assert.match(html, /抓取页面数 —/);
+  assert.ok(html.includes("<td>—</td><td>2</td>"));
+  assert.match(html, /部分抓取记录缺少去重依据/);
+  assert.doesNotMatch(html, /抓取页面数 0|当前周期没有蜘蛛/);
 });
 
 test("source analysis renders recent searches, referrer paths, source rise, and legacy routes", () => {
@@ -1736,6 +2242,8 @@ test("core analytics modules render heat, visitor buckets, and spider details", 
   ]}, ROUTES.hotspot)`);
   assert.match(heat, /horizontal-bars/);
   assert.match(heat, /浏览量（PV）/);
+  assert.match(heat, /独立 IP · 当前页前 1 项/);
+  assert.match(heat, /class="bar-value">6</);
 
   const loyalty = evaluate(`visitorBucketTable([
     {label: "1 次", uv: 8, visits: 8, share: 0.8},
@@ -1837,6 +2345,68 @@ test("trend chart tooltips align current and baseline dates in the site time zon
   assert.match(output.chart, /data-chart-compare="previous"/);
   assert.match(output.chart, /chart-hover-guide/);
   assert.match(output.chart, /id="trend-chart-tooltip"/);
+});
+
+test("趋势时间缺口断开折线并标记孤点，已知零值仍可按实际时间命中", () => {
+  const evaluate = frontEnd();
+  const samples = [[1, 7], [2, 0], [10, 3], [12, 5]];
+  const iso = day => new Date(Date.UTC(2026, 10, day)).toISOString();
+  const series = samples.map(([day, pv]) => ({start: iso(day), end: iso(day + 1), pv}));
+  const chart = evaluate('state.range.end = "2026-11-12"; renderTrend')(series, "pv");
+  const attr = (tag, name) => tag.match(new RegExp('\\s' + name + '="([^"]+)"'))[1];
+  const svgTag = chart.match(/<svg\b[^>]*data-chart-mode="trend"[^>]*>/)[0];
+  const dataset = {chartPoints: attr(svgTag, "data-chart-points").replaceAll("&quot;", '"'),
+    plotLeft: attr(svgTag, "data-plot-left"), plotRight: attr(svgTag, "data-plot-right")};
+  const points = JSON.parse(dataset.chartPoints);
+  assert.deepEqual(points.map(([start, , value]) => [start, value]), series.map(({start, pv}) => [start, pv]));
+
+  const line = chart.match(/<path\b[^>]*class="chart-line"[^>]*>/)[0];
+  const vertices = [...attr(line, "d").matchAll(/([ML])\s*([\d.]+)[,\s]+([\d.]+)/g)];
+  assert.deepEqual(vertices.map(([, command]) => command), ["M", "L", "M", "M"]);
+  const firstX = points[0][4], span = points.at(-1)[4] - firstX;
+  assert.ok(span > 0);
+  const xAt = day => firstX + (day - 1) / 11 * span;
+  // 路径坐标按十分之一像素取整，命中坐标可能保留更多小数。
+  const near = (a, b) => Math.abs(a - b) <= 0.1;
+  for (const [i, [day]] of samples.entries()) {
+    assert.ok(near(vertices[i][2], xAt(day)) && near(points[i][4], xAt(day)), "第 " + day + " 日横坐标");
+  }
+  assert.ok(near(vertices[1][3], attr(svgTag, "data-plot-bottom")), "第 2 日的零值应落在基线上");
+  const dots = chart.match(/<circle\b[^>]*\bcx="[^"]+"[^>]*>/g) || [];
+  assert.ok(dots.some(dot => near(attr(dot, "cx"), vertices[2][2]) && near(attr(dot, "cy"), vertices[2][3])), "第 10 日的孤点缺少圆标");
+
+  const width = Number(attr(svgTag, "viewBox").split(/\s+/)[2]);
+  const bounds = {left: 75, width: width / 2};
+  const svg = {dataset, viewBox: {baseVal: {width}}, getBoundingClientRect: () => bounds};
+  const hit = evaluate("chartPointIndex");
+  for (const [day, expected] of [[1, 0], [2, 1], [5.9, 1], [6.1, 2], [10, 2], [12, 3]]) {
+    assert.equal(hit(svg, bounds.left + xAt(day) * bounds.width / width), expected, "命中位置：第 " + day + " 日");
+  }
+});
+
+test("trend comparison distinguishes a missing baseline bucket from a measured zero", () => {
+  const evaluate = frontEnd();
+  const result = JSON.parse(evaluate(`
+    state.site.timezone = "UTC"; state.metric = "pv"; state.compare = "previous";
+    const buckets = [{compare_pv: 2}, {}, {compare_coverage: {accuracy: "exact"}},
+      {compare_pv: 9, compare_coverage: {accuracy: "unavailable"}}].map((base, i) => ({
+        start: "2026-11-03T0" + i + ":00:00Z", end: "2026-11-03T0" + (i + 1) + ":00:00Z", pv: 4, ...base,
+      }));
+    const chart = renderTrend(buckets, "pv", true);
+    const points = JSON.parse(chart.match(/data-chart-points="([^"]+)"/)[1].replaceAll("&quot;", '"'));
+    JSON.stringify({chart, values: points.map(point => point[3]), ys: points.map(point => point[6]),
+      table: trendDetailTable(buckets, buckets, true), tip: trendTooltipData(points[1], "trend", "previous"),
+      summary: trendComparisonSummary({pv: 4}, "pv")});
+  `));
+  assert.deepEqual(result.values, [2, null, 0, null]);
+  assert.equal(result.ys[1], null);
+  assert.notEqual(result.ys[2], null);
+  assert.match(result.chart, /基准 —/);
+  assert.doesNotMatch(result.chart, /class="chart-line compare" d="[^"]*L/);
+  assert.equal(result.tip.rows[1].value, "无可比数据");
+  assert.equal((result.table.match(/>新增</g) || []).length, 2);
+  assert.match(result.table, /无可比数据/);
+  assert.doesNotMatch(result.summary, /新增/);
 });
 
 test("tapping trend data does not switch metrics or reload the chart", () => {
