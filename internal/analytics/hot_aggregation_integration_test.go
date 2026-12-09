@@ -122,6 +122,11 @@ func TestRedisAggregationReports(t *testing.T) {
 	if err != nil || realtime.Summary.PV != 2 || len(realtime.Rows) != 2 {
 		t.Fatalf("realtime=%+v err=%v", realtime, err)
 	}
+	for _, row := range realtime.Rows {
+		if row.VisitorType != "new" {
+			t.Fatalf("realtime visitor type=%q row=%+v", row.VisitorType, row)
+		}
+	}
 	recent, err := store.V2Report(ctx, ReportRecentSearch, filter)
 	if err != nil || len(recent.Rows) != 2 || recent.Rows[0].Keyword != "go" {
 		t.Fatalf("recent=%+v err=%v", recent.Rows, err)

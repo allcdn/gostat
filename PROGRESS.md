@@ -34,6 +34,7 @@
 
 | 日期 | 变更 | 结果 |
 | --- | --- | --- |
+| 2026-12-09 | 修复实时与访问明细访客类型未知 | Redis 会话补充 `visitor_first_seen_at`，读取时兼容旧会话回查访客哈希；首访显示新访客，回访显示老访客。热聚合和 analytics 集成测试、Go 全量/竞态/vet/build、前端 79 项通过。 |
 | 2026-12-09 | 修复生产包设置页仍显示旧资源 | 远端旧提交导致 CI 产物滞后，已将最新代码推送；`index.html` 的 `theme.js`、`app.css`、`reports.css`、`app.js` 改为嵌入内容哈希版本，升级后浏览器不会命中旧的 immutable 缓存。真实 Chrome 和包内二进制校验通过。 |
 | 2026-12-08 | 更新设置页 Redis 热聚合与保留策略展示 | 新增「Redis 聚合」分区，展示热写模式、明细保留、Flusher 间隔和 AOF 状态；更新数据保留、服务连接、运行队列和系统限额文案，区分 Redis 短期明细与 MariaDB 聚合。前端 79 项、Go 与真实 Chrome 320/375/414/768 和桌面检查通过，无横向滚动或运行时异常。[OpenAPI](docs/openapi.yaml) |
 | 2026-12-08 | 切换 Redis 热聚合 + MariaDB 聚合持久化架构 | 采集请求只访问 Redis；消费者用 Lua 完成日/小时/维度/IP/会话热写，Flusher 批量覆盖 MariaDB 聚合，跨日 UV/IP 使用 HLL 估算。Redis、MariaDB、实时、趋势、IP、蜘蛛、清空和旧兼容集成通过；千万 PV 与生产 AOF 重载仍待目标硬件验收。[架构计划](Plan/15.redis-first-aggregation_plan.md) |
@@ -97,7 +98,7 @@
 
 Redis 热聚合版本已通过 `go test ./...`、`go test -race ./...`、`go vet ./...`、`go build ./...`、前端 79 项单测，以及 MariaDB/Redis 的 analytics、demo、hotstats、repository、spider、worker 集成测试。开发实例已切换 `redis_aggregation=true`，采集、Flusher、实时、趋势、受访、IP、访问明细和站点列表完成冒烟验证。Playwright 浏览器回归因当前环境未安装 `playwright` 未执行；目标硬件千万 PV/AOF 重载/十倍突发仍待验收。
 
-当前原生包校验：`gostat-linux-amd64.tar.gz` 的 SHA-256 为 `08de84af7c2c63287df13b03cf72bf00ea090525af31ddf1846c848a12be6442`；`gostat-linux-arm64.tar.gz` 的 SHA-256 为 `b3c88b81a851246855ba997a2d805b06e79ef0e7f7f48623184d006bbb866237`。前端资源版本由嵌入文件内容自动生成哈希，升级后不会继续复用旧的不可变缓存。需要重新打包时以 `scripts/package-native.sh` 生成的新校验文件为准。
+当前原生包校验：`gostat-linux-amd64.tar.gz` 的 SHA-256 为 `da1e5e95f7d41cba49161984f16295795e30e11b921c6703494113d2fc1e3c9b`；`gostat-linux-arm64.tar.gz` 的 SHA-256 为 `fc9afb35de316cb10ae59cddbea71ddb9c57134692b507d6efa99f0067f7801f`。前端资源版本由嵌入文件内容自动生成哈希，升级后不会继续复用旧的不可变缓存。需要重新打包时以 `scripts/package-native.sh` 生成的新校验文件为准。
 
 ## 待办
 

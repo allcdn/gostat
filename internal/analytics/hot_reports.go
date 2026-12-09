@@ -460,9 +460,11 @@ func hotSessionRow(session hotstats.SessionRow, loc *time.Location) ReportRow {
 		OS: session.OS, Browser: session.Browser, Device: session.Device, UserAgent: session.UserAgent,
 		Keyword: session.SearchKeyword, SourceType: session.SourceType, SourceDomain: session.SourceDomain,
 		EntryPath: session.EntryPath, PageViews: session.PageViews, IPDisplay: session.IPAddress,
-		StartedAt: session.StartedAt.In(loc).Format(time.RFC3339Nano),
-		EndedAt:   session.LastSeenAt.In(loc).Format(time.RFC3339Nano),
-		PV:        session.PageViews, UV: 1, IP: 1, Visits: 1,
+		VisitorType: session.VisitorType,
+		FirstSeenAt: formatOptionalSessionTime(session.VisitorFirstSeen, loc),
+		StartedAt:   session.StartedAt.In(loc).Format(time.RFC3339Nano),
+		EndedAt:     session.LastSeenAt.In(loc).Format(time.RFC3339Nano),
+		PV:          session.PageViews, UV: 1, IP: 1, Visits: 1,
 	}
 	if !session.EndedAt.IsZero() || session.DurationMS > 0 {
 		duration := float64(session.DurationMS) / 1000
@@ -472,6 +474,13 @@ func hotSessionRow(session hotstats.SessionRow, loc *time.Location) ReportRow {
 		row.ExitPath = session.Pages[len(session.Pages)-1]
 	}
 	return row
+}
+
+func formatOptionalSessionTime(value time.Time, loc *time.Location) string {
+	if value.IsZero() {
+		return ""
+	}
+	return value.In(loc).Format(time.RFC3339Nano)
 }
 
 func filterHotSessions(rows []hotstats.SessionRow, filter Filter) []hotstats.SessionRow {

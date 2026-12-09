@@ -191,11 +191,13 @@ func (s *Store) ApplyPageLeave(ctx context.Context, e Event) error {
 		s.key("agg", "hour", fmt.Sprint(e.SiteID), hour),
 		s.key("session", fmt.Sprint(e.SiteID), e.SessionKey),
 		s.key("dirty", dirtyMinute),
+		s.key("dirty", "index"),
 	}
 	keys = append(keys, s.key("site-block", fmt.Sprint(e.SiteID)))
 	args := []any{
 		int64(s.dedupeTTL / time.Second), int64(s.detailTTL / time.Second), int64(e.SiteID),
 		e.SessionKey, at.UTC().Format(time.RFC3339Nano), e.DurationMS, e.ScrollDepth,
+		at.UTC().UnixMilli(),
 	}
 	return applyPageLeave.Run(ctx, s.client, keys, args...).Err()
 }

@@ -73,6 +73,7 @@ redis.call('PFADD', KEYS[8], visitor)
 redis.call('HSETNX', KEYS[9], 'first_seen', at)
 redis.call('HSET', KEYS[9], 'last_seen', at, 'visitor_key', visitor, 'site_id', site_id)
 redis.call('EXPIRE', KEYS[9], detail_ttl)
+local visitor_first_seen = redis.call('HGET', KEYS[9], 'first_seen')
 
 local new_visit = redis.call('SET', KEYS[14], '1', 'EX', session_ttl, 'NX')
 if new_visit then
@@ -82,6 +83,7 @@ if new_visit then
 end
 redis.call('HSETNX', KEYS[10], 'started_at', at)
 redis.call('HSET', KEYS[10], 'site_id', site_id, 'visitor_key', visitor, 'session_key', session_key,
+  'visitor_first_seen_at', visitor_first_seen,
   'last_seen_at', at, 'entry_path', path, 'host', host, 'source_type', source_type,
   'source_domain', source_domain, 'device', device, 'os', os, 'browser', browser,
   'last_page_view_id', page_view_id, 'ip_address', ip_address, 'user_agent', user_agent,
@@ -160,6 +162,7 @@ local session_key = ARGV[4]
 local at = ARGV[5]
 local duration = tonumber(ARGV[6])
 local scroll = tonumber(ARGV[7])
+local dirty_score = ARGV[8]
 
 redis.call('HINCRBY', KEYS[2], 'sessions_closed', 1)
 redis.call('HINCRBY', KEYS[2], 'duration_ms', duration)
@@ -177,6 +180,7 @@ redis.call('HSET', KEYS[4], 'ended_at', at, 'duration_ms', duration, 'scroll_dep
   'last_seen_at', at, 'session_key', session_key)
 redis.call('EXPIRE', KEYS[4], detail_ttl)
 redis.call('SADD', KEYS[5], KEYS[2], KEYS[3])
+redis.call('ZADD', KEYS[6], 'NX', dirty_score, KEYS[5])
 redis.call('EXPIRE', KEYS[5], 2592000)
 return 1
 `)
@@ -199,7 +203,8 @@ local at = ARGV[9]
 local score = ARGV[10]
 redis.call('HINCRBY', KEYS[2], 'crawls', 1)
 redis.call('HSET', KEYS[2], 'site_id', site_id, 'bucket_date', day, 'browser', browser,
-  'browser_hash', browser_hash, 'first_at', at, 'last_at', at)
+  'browser_hash', browser_hash, 'last_at', at)
+redis.call('HSETNX', KEYS[2], 'first_at', at)
 redis.call('PFADD', KEYS[3], path_hash)
 redis.call('PFADD', KEYS[4], ip_hash)
 redis.call('EXPIRE', KEYS[2], detail_ttl)

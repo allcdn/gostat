@@ -200,6 +200,8 @@ func (f *Flusher) processKey(ctx context.Context, tx *sql.Tx, key string) error 
 		}
 	case "hll":
 		return f.flushHLL(ctx, tx, key, parts)
+	case "spider":
+		return f.flushSpider(ctx, tx, key, parts)
 	}
 	return nil
 }

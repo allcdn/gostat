@@ -22,31 +22,33 @@ type RealtimeSummary struct {
 }
 
 type SessionRow struct {
-	SessionKey    string
-	VisitorKey    string
-	SiteID        int64
-	StartedAt     time.Time
-	LastSeenAt    time.Time
-	EndedAt       time.Time
-	EntryPath     string
-	Host          string
-	SourceType    string
-	SourceDomain  string
-	SearchKeyword string
-	SearchEngine  string
-	Device        string
-	OS            string
-	Browser       string
-	IPAddress     string
-	UserAgent     string
-	Country       string
-	Region        string
-	City          string
-	ISP           string
-	PageViews     int64
-	DurationMS    int64
-	ScrollDepth   int
-	Pages         []string
+	SessionKey       string
+	VisitorKey       string
+	SiteID           int64
+	StartedAt        time.Time
+	LastSeenAt       time.Time
+	EndedAt          time.Time
+	VisitorFirstSeen time.Time
+	VisitorType      string
+	EntryPath        string
+	Host             string
+	SourceType       string
+	SourceDomain     string
+	SearchKeyword    string
+	SearchEngine     string
+	Device           string
+	OS               string
+	Browser          string
+	IPAddress        string
+	UserAgent        string
+	Country          string
+	Region           string
+	City             string
+	ISP              string
+	PageViews        int64
+	DurationMS       int64
+	ScrollDepth      int
+	Pages            []string
 }
 
 type SpiderRow struct {
@@ -141,6 +143,16 @@ func (s *Store) ReadSessionsPage(ctx context.Context, siteID int64, start, end t
 		if err != nil {
 			return nil, err
 		}
+		if row.VisitorFirstSeen.IsZero() && row.VisitorKey != "" {
+			visitorValues, visitorErr := s.client.HGetAll(ctx, s.key("visitor", strconv.FormatInt(siteID, 10), row.VisitorKey)).Result()
+			if visitorErr != nil && !errors.Is(visitorErr, redis.Nil) {
+				return nil, visitorErr
+			}
+			if first, parseErr := parseTime(visitorValues["first_seen"]); parseErr == nil {
+				row.VisitorFirstSeen = first
+			}
+		}
+		row.VisitorType = sessionVisitorType(row.VisitorFirstSeen, row.StartedAt)
 		pages, err := s.client.LRange(ctx, s.key("session-pages", strconv.FormatInt(siteID, 10), key), 0, -1).Result()
 		if err != nil && !errors.Is(err, redis.Nil) {
 			return nil, err
@@ -278,6 +290,9 @@ func parseSession(key string, values map[string]string) (SessionRow, error) {
 	if row.StartedAt, err = parseTime(values["started_at"]); err != nil {
 		return SessionRow{}, err
 	}
+	if row.VisitorFirstSeen, err = parseTime(values["visitor_first_seen_at"]); err != nil {
+		return SessionRow{}, err
+	}
 	if row.LastSeenAt, err = parseTime(values["last_seen_at"]); err != nil {
 		return SessionRow{}, err
 	}
@@ -288,6 +303,16 @@ func parseSession(key string, values map[string]string) (SessionRow, error) {
 	}
 	row.EntryPath = strings.TrimSpace(values["entry_path"])
 	return row, nil
+}
+
+func sessionVisitorType(firstSeen, startedAt time.Time) string {
+	if firstSeen.IsZero() || startedAt.IsZero() {
+		return "unknown"
+	}
+	if !firstSeen.Before(startedAt) {
+		return "new"
+	}
+	return "old"
 }
 
 func parseTime(value string) (time.Time, error) {

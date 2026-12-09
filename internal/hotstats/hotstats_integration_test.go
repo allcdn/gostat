@@ -101,6 +101,11 @@ func TestRedisHotAggregationFlush(t *testing.T) {
 	if len(sessions) != 2 || sessions[0].IPAddress != "192.0.2.2" && sessions[1].IPAddress != "192.0.2.2" {
 		t.Fatalf("redis sessions=%+v", sessions)
 	}
+	for _, session := range sessions {
+		if session.VisitorType != "new" {
+			t.Fatalf("new visitor type=%q in %+v", session.VisitorType, session)
+		}
+	}
 	flusher := NewFlusher(client, db.DB(), prefix)
 	flusher.delay = 0
 	flusher.now = func() time.Time { return now.Add(2 * time.Minute) }
@@ -144,6 +149,24 @@ func TestRedisHotAggregationFlush(t *testing.T) {
 	}
 	if ipRows != 2 {
 		t.Fatalf("stored IP rows=%d, want 2", ipRows)
+	}
+	event.EventID, event.PageViewID, event.SessionKey = "event-3", "view-3", "session-3"
+	event.VisitorKey, event.Time = "visitor-1", now.Add(2*time.Minute)
+	if err := store.ApplyPageView(ctx, event); err != nil {
+		t.Fatal(err)
+	}
+	sessions, err = store.ReadSessions(ctx, siteID, now.Add(-time.Minute), now.Add(3*time.Minute), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundOld := false
+	for _, session := range sessions {
+		if session.SessionKey == "session-3" && session.VisitorType == "old" {
+			foundOld = true
+		}
+	}
+	if !foundOld {
+		t.Fatalf("returning visitor type not resolved: %+v", sessions)
 	}
 	if err := store.ApplySpiderEvent(ctx, Event{
 		SiteID: siteID, EventID: "spider-1", Time: now, Path: "https://hotstats.test/bot",
