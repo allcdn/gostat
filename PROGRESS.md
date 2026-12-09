@@ -96,7 +96,7 @@
 
 Redis 热聚合版本已通过 `go test ./...`、`go test -race ./...`、`go vet ./...`、`go build ./...`、前端 79 项单测，以及 MariaDB/Redis 的 analytics、demo、hotstats、repository、spider、worker 集成测试。开发实例已切换 `redis_aggregation=true`，采集、Flusher、实时、趋势、受访、IP、访问明细和站点列表完成冒烟验证。Playwright 浏览器回归因当前环境未安装 `playwright` 未执行；目标硬件千万 PV/AOF 重载/十倍突发仍待验收。
 
-当前原生包校验：`gostat-linux-amd64.tar.gz` 的 SHA-256 为 `650b7132d24bd1b6de27f7ca9b62623c459ee1648b17718ad41c591bdba8ea59`；`gostat-linux-arm64.tar.gz` 的 SHA-256 为 `58d37e7eb93c06b33113c12e3b6404a8b76c725bf6bb574c8364941bfa368d73`。需要重新打包时以 `scripts/package-native.sh` 生成的新校验文件为准。
+当前原生包校验：`gostat-linux-amd64.tar.gz` 的 SHA-256 为 `789a8b5235c6b0fc1c371387eb0e3578c6e0045542c7077f24a16ec0e528df12`；`gostat-linux-arm64.tar.gz` 的 SHA-256 为 `5b76846828d7937af4b283ccbc01b7a8077e1b44f910227eda3e63d3aedfdbaa`。需要重新打包时以 `scripts/package-native.sh` 生成的新校验文件为准。
 
 ## 待办
 
