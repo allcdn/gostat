@@ -19,6 +19,8 @@ type Config struct {
 	RedisAddr                string
 	RedisPassword            string
 	RedisDB                  int
+	RedisDetailTTL           time.Duration
+	RedisFlushInterval       time.Duration
 	RuntimeConfigPath        string
 	SessionSecret            string
 	IPHMACSecret             string
@@ -38,6 +40,7 @@ type Config struct {
 	MetricsToken             string
 	AdminBootstrapEnabled    bool
 	Workers                  int
+	RedisAggregation         bool
 }
 
 func Load() (Config, error) {
@@ -58,6 +61,7 @@ func Load() (Config, error) {
 		TrustProxyHeaders:     envBool("GOSTAT_TRUST_PROXY_HEADERS", true),
 		AdminBootstrapEnabled: envBool("GOSTAT_ADMIN_BOOTSTRAP_ENABLED", true),
 		Workers:               envInt("GOSTAT_WORKERS", 4),
+		RedisAggregation:      envBool("GOSTAT_REDIS_AGGREGATION", true),
 		RuntimeConfigPath:     runtimeConfigPath,
 	}
 	if cfg.AdminPassword == "" {
@@ -73,6 +77,14 @@ func Load() (Config, error) {
 		redisDB = -1
 	}
 	cfg.RedisDB = redisDB
+	cfg.RedisDetailTTL, err = time.ParseDuration(env("GOSTAT_REDIS_DETAIL_TTL", "72h"))
+	if err != nil || cfg.RedisDetailTTL < time.Hour {
+		return Config{}, errors.New("GOSTAT_REDIS_DETAIL_TTL must be a duration of at least 1h")
+	}
+	cfg.RedisFlushInterval, err = time.ParseDuration(env("GOSTAT_REDIS_FLUSH_INTERVAL", "1m"))
+	if err != nil || cfg.RedisFlushInterval < 10*time.Second {
+		return Config{}, errors.New("GOSTAT_REDIS_FLUSH_INTERVAL must be at least 10s")
+	}
 	if err := ApplyRuntimeFile(&cfg, runtimeConfigPath); err != nil {
 		return Config{}, err
 	}

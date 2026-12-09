@@ -4,17 +4,16 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
-	"net/url"
-	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
 
-	"gostat/internal/domain"
+	"gostat/internal/dimensionfacts"
 )
 
 var ErrStaleSiteEpoch = errors.New("stale site analytics epoch")
@@ -30,14 +29,13 @@ func (s *Store) ApplyPageView(ctx context.Context, e IngestEvent) error {
 	if err := checkSiteEpoch(ctx, tx, e.SiteID, e.AnalyticsEpoch); err != nil {
 		return err
 	}
+	if e.IsRobot {
+		return applySpiderEvent(ctx, tx, e)
+	}
 
 	sessionID, createdSession, err := findOrCreateSession(ctx, tx, e)
 	if err != nil {
 		return err
-	}
-	robot := 0
-	if e.IsRobot {
-		robot = 1
 	}
 	res, err := tx.ExecContext(ctx, `INSERT INTO page_views
 		(site_id,event_id,page_view_id,session_id,visitor_key,event_time,path,host,title,referrer,
@@ -46,7 +44,7 @@ func (s *Store) ApplyPageView(ctx context.Context, e IngestEvent) error {
 		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		e.SiteID, e.EventID, e.PageViewID, sessionID, e.VisitorKey, e.Time, e.Path, e.Host, e.Title, e.Referrer,
 		e.SourceType, e.SourceDomain, e.SourcePath, e.SearchEngine, e.SearchKeyword, e.Device, e.OS, e.Browser, e.Screen, e.Language,
-		e.IPHash, e.IPAddress, e.IPVersion, e.Country, e.Region, e.City, e.District, e.ISP, e.GeoStatus, e.DurationMS, e.ScrollDepth, robot)
+		e.IPHash, e.IPAddress, e.IPVersion, e.Country, e.Region, e.City, e.District, e.ISP, e.GeoStatus, e.DurationMS, e.ScrollDepth, 0)
 	if err != nil {
 		if duplicateKey(err) {
 			return nil // 回滚刚为此重复事件创建的会话。
@@ -57,7 +55,7 @@ func (s *Store) ApplyPageView(ctx context.Context, e IngestEvent) error {
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE sessions SET last_seen_at=GREATEST(last_seen_at,?),is_bounce=(page_views=0),page_views=page_views+1 WHERE id=?`, e.Time, sessionID)
+	_, err = tx.ExecContext(ctx, `UPDATE sessions SET last_seen_at=GREATEST(last_seen_at,?),is_bounce=(page_views=0),page_views=page_views+1 WHERE id=? AND site_id=?`, e.Time, sessionID, e.SiteID)
 	if err != nil {
 		return err
 	}
@@ -85,6 +83,38 @@ func (s *Store) ApplyPageView(ctx context.Context, e IngestEvent) error {
 		}
 	}
 	return tx.Commit()
+}
+
+func applySpiderEvent(ctx context.Context, tx *sql.Tx, e IngestEvent) error {
+	eventID := binaryIdentityDigest(e.EventID)
+	pathHash := sha256.Sum256([]byte(e.Path))
+	ipHash := []byte{}
+	if strings.TrimSpace(e.IPAddress) != "" {
+		identity := strings.TrimSpace(e.IPHash)
+		if identity == "" {
+			identity = strings.TrimSpace(e.IPAddress)
+		}
+		ipHash = binaryIdentityDigest(identity)
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO spider_events
+		(site_id,event_id,event_time,browser,path_hash,ip_hash) VALUES(?,?,?,?,?,?)
+		ON DUPLICATE KEY UPDATE id=id`,
+		e.SiteID, eventID, e.Time, e.Browser, pathHash[:], ipHash)
+	if err != nil {
+		return fmt.Errorf("insert spider event: %w", err)
+	}
+	return tx.Commit()
+}
+
+func binaryIdentityDigest(value string) []byte {
+	value = strings.TrimSpace(value)
+	if len(value) == 64 {
+		if decoded, err := hex.DecodeString(value); err == nil {
+			return decoded
+		}
+	}
+	sum := sha256.Sum256([]byte(value))
+	return sum[:]
 }
 
 func findOrCreateSession(ctx context.Context, tx *sql.Tx, e IngestEvent) (int64, bool, error) {
@@ -159,64 +189,13 @@ func updateDaily(ctx context.Context, tx *sql.Tx, e IngestEvent, day string, pag
 	if err := updateOverviewHour(ctx, tx, e, hour, hourly, visitIncrement); err != nil {
 		return err
 	}
-	dimensions := map[string]string{
-		"page":           e.Path,
-		"host":           e.Host,
-		"source_type":    e.SourceType,
-		"source_path":    e.SourcePath,
-		"search_engine":  e.SearchEngine,
-		"device":         e.Device,
-		"os":             e.OS,
-		"browser":        e.Browser,
-		"resolution":     e.Screen,
-		"language":       e.Language,
-		"region":         regionLabel(e.Country, e.Region),
-		"city":           e.City,
-		"isp":            e.ISP,
-		"search_keyword": e.SearchKeyword,
-	}
-	if e.SourceDomain != "" {
-		dimensions["source_domain"] = e.SourceDomain
-	}
-	dimensions["visitor_type"] = "old"
-	if firstDay {
-		dimensions["visitor_type"] = "new"
-	}
-	facts := make([]dimensionFact, 0, len(dimensions))
-	for dim, key := range dimensions {
-		if strings.TrimSpace(key) == "" {
-			continue
-		}
-		label := key
-		if dim == "region" {
-			label = regionLabel(e.Country, e.Region)
-		}
-		if dim == "page" && strings.TrimSpace(e.Title) != "" {
-			label = strings.TrimSpace(e.Title)
-		}
-		if dim == "page" || dim == "host" || dim == "source_domain" || dim == "source_path" {
-			if dim == "host" {
-				key = absoluteKey(key, e.URL)
-				label = key
-			} else if dim == "page" {
-				key = stripQueryFromURL(e.Path)
-				if !strings.Contains(key, "://") {
-					key = absoluteKey(key, e.URL)
-				}
-				label = strings.TrimSpace(e.Title)
-				if label == "" {
-					label = key
-				}
-			} else if dim == "source_domain" {
-				key = absoluteKey(key, e.Referrer)
-				label = key
-			} else {
-				key = stripQueryFromURL(key)
-			}
-		}
-		facts = append(facts, dimensionFact{name: dim, key: domain.DimensionKey(key), label: label})
-	}
-	sort.Slice(facts, func(i, j int) bool { return facts[i].name < facts[j].name })
+	facts := dimensionfacts.Build(dimensionfacts.Event{
+		URL: e.URL, Path: e.Path, Host: e.Host, Title: e.Title, SourceType: e.SourceType,
+		SourcePath: e.SourcePath, SourceDomain: e.SourceDomain, SearchEngine: e.SearchEngine,
+		SearchKeyword: e.SearchKeyword, Device: e.Device, OS: e.OS, Browser: e.Browser,
+		Screen: e.Screen, Language: e.Language, Country: e.Country, Region: e.Region,
+		City: e.City, ISP: e.ISP, FirstVisitToday: firstDay,
+	})
 	return writeDimensions(ctx, tx, e, day, pageID, visitIncrement, facts)
 }
 
@@ -269,15 +248,15 @@ func recordMetricIdentities(ctx context.Context, tx *sql.Tx, e IngestEvent, day 
 	return daily, hourly, nil
 }
 
-type dimensionFact struct{ name, key, label string }
+type dimensionFact = dimensionfacts.Fact
 
-func writeDimensions(ctx context.Context, tx *sql.Tx, e IngestEvent, day string, pageID int64, visits int, facts []dimensionFact) error {
+func writeDimensions(ctx context.Context, tx *sql.Tx, e IngestEvent, day string, pageID int64, visits int, facts []dimensionfacts.Fact) error {
 	var values []string
 	var args []any
 	for _, fact := range facts {
-		hash := sha256.Sum256([]byte(fact.key))
+		hash := sha256.Sum256([]byte(fact.Key))
 		values = append(values, "(?,?,?,?,'i',?,?),(?,?,?,?,'v',?,?)")
-		args = append(args, e.SiteID, day, fact.name, hash[:], e.IPHash, pageID, e.SiteID, day, fact.name, hash[:], e.VisitorKey, pageID)
+		args = append(args, e.SiteID, day, fact.Name, hash[:], e.IPHash, pageID, e.SiteID, day, fact.Name, hash[:], e.VisitorKey, pageID)
 	}
 	rows, err := tx.QueryContext(ctx, `INSERT INTO dimension_identity_days
 		(site_id,bucket_date,dimension,dimension_hash,kind,identity_key,first_page_id) VALUES `+strings.Join(values, ",")+
@@ -304,64 +283,23 @@ func writeDimensions(ctx context.Context, tx *sql.Tx, e IngestEvent, day string,
 	}
 	values, args = values[:0], args[:0]
 	for _, fact := range facts {
-		d := deltas[fact.name]
-		label := fact.label
+		d := deltas[fact.Name]
+		hash := sha256.Sum256([]byte(fact.Key))
+		label := fact.Label
 		if len(label) > 512 {
 			runes := []rune(label)
 			if len(runes) > 512 {
 				label = string(runes[:512])
 			}
 		}
-		values = append(values, "(?,?,?,?,?,1,?,?,?,?)")
-		args = append(args, e.SiteID, day, fact.name, fact.key, label, d.uv, d.ip, visits, e.Time)
+		values = append(values, "(?,?,?,?,?,?,1,?,?,?,?)")
+		args = append(args, e.SiteID, day, fact.Name, hash[:], fact.Key, label, d.uv, d.ip, visits, e.Time)
 	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO dimension_daily
-		(site_id,bucket_date,dimension,dimension_key,label,pv,uv,ip,visits,updated_at) VALUES `+strings.Join(values, ",")+
+		(site_id,bucket_date,dimension,dimension_hash,dimension_key,label,pv,uv,ip,visits,updated_at) VALUES `+strings.Join(values, ",")+
 		` ON DUPLICATE KEY UPDATE pv=pv+1,uv=uv+VALUES(uv),ip=ip+VALUES(ip),visits=visits+VALUES(visits),
 		label=IF(VALUES(label)='',label,VALUES(label)),updated_at=GREATEST(updated_at,VALUES(updated_at))`, args...)
 	return err
-}
-
-func absoluteKey(key, rawURL string) string {
-	key = strings.TrimSpace(key)
-	if key == "" {
-		return ""
-	}
-	parsed, err := url.Parse(key)
-	if err == nil && parsed.IsAbs() && parsed.Host != "" {
-		return parsed.Scheme + "://" + parsed.Host
-	}
-	parsed, err = url.Parse(rawURL)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		if parsed != nil && parsed.Scheme != "" && strings.HasPrefix(key, "/") {
-			return parsed.Scheme + "://" + key
-		}
-		return key
-	}
-	return parsed.Scheme + "://" + strings.Trim(key, "/")
-}
-
-func stripQueryFromURL(value string) string {
-	parsed, err := url.Parse(value)
-	if err != nil {
-		return value
-	}
-	parsed.RawQuery = ""
-	parsed.Fragment = ""
-	return parsed.String()
-}
-
-func regionLabel(country, region string) string {
-	if country == "" && region == "" {
-		return "未知"
-	}
-	if region == "" {
-		return country
-	}
-	if country == "" {
-		return region
-	}
-	return country + " / " + region
 }
 
 func (s *Store) ApplySessionPageLeave(ctx context.Context, siteID int64, analyticsEpoch uint64, sessionKey, pageViewID, eventID string, durationMS int64, scroll int, received time.Time) error {
@@ -385,7 +323,7 @@ func (s *Store) ApplySessionPageLeave(ctx context.Context, siteID int64, analyti
 		return lockErr
 	}
 	err = tx.QueryRowContext(ctx, `SELECT p.left_at,p.is_robot,s.session_key,st.timezone
-		FROM page_views p JOIN sessions s ON s.id=p.session_id JOIN sites st ON st.id=p.site_id
+		FROM page_views p JOIN sessions s ON s.id=p.session_id AND s.site_id=p.site_id JOIN sites st ON st.id=p.site_id
 		WHERE p.site_id=? AND p.page_view_id=?`, siteID, pageViewID).Scan(&left, &robot, &owner, &timezone)
 	if err != nil {
 		return fmt.Errorf("locate page for leave: %w", err)
@@ -408,7 +346,7 @@ func (s *Store) ApplySessionPageLeave(ctx context.Context, siteID int64, analyti
 	if err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `UPDATE sessions s JOIN page_views p ON p.session_id=s.id SET s.exit_path=IF(s.ended_at IS NULL OR s.ended_at<=?,p.path,s.exit_path),s.duration_ms=s.duration_ms+?,s.scroll_depth=GREATEST(s.scroll_depth,?),s.last_seen_at=GREATEST(s.last_seen_at,?),s.ended_at=GREATEST(COALESCE(s.ended_at,?),?),s.is_bounce=(s.page_views<=1) WHERE p.site_id=? AND p.page_view_id=?`, received, durationMS, scroll, received, received, received, siteID, pageViewID)
+	_, err = tx.ExecContext(ctx, `UPDATE sessions s JOIN page_views p ON p.session_id=s.id AND p.site_id=s.site_id SET s.exit_path=IF(s.ended_at IS NULL OR s.ended_at<=?,p.path,s.exit_path),s.duration_ms=s.duration_ms+?,s.scroll_depth=GREATEST(s.scroll_depth,?),s.last_seen_at=GREATEST(s.last_seen_at,?),s.ended_at=GREATEST(COALESCE(s.ended_at,?),?),s.is_bounce=(s.page_views<=1) WHERE p.site_id=? AND p.page_view_id=?`, received, durationMS, scroll, received, received, received, siteID, pageViewID)
 	if err != nil {
 		return err
 	}

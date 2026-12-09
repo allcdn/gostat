@@ -1,0 +1,2 @@
+-- 时间桶的日分区 DDL 需要读取各表现存最早日期并动态生成。
+-- Migrate 在同一把分区维护锁内调用 EnsureDailyPartitions 完成旧月分区到日分区的重建。

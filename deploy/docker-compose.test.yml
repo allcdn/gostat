@@ -33,7 +33,8 @@ services:
       GOPROXY: "${GOPROXY:-https://proxy.golang.org,direct}"
     volumes:
       - ..:/src
-    command: ["sh", "-c", "go test -tags=integration ./..."]
+    # 先由单个进程完成共享测试库的首次分区迁移，避免并行包在重建大表时争用迁移锁。
+    command: ["sh", "-c", "go test -count=1 -tags=integration ./internal/repository/mariadb -run '^TestDatabasePartitionLayoutAndMaintenance$' && go test -tags=integration ./..."]
     depends_on:
       db:
         condition: service_healthy

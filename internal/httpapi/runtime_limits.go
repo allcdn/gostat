@@ -154,8 +154,9 @@ func (s *Server) runtimeStatus(w http.ResponseWriter, r *http.Request) {
 			"query":        s.queryUsage.snapshot(limits.QueryRatePerMinute, now),
 			"export":       s.exportUsage.snapshot(limits.ExportRatePerMinute, now),
 		},
-		"queue":  queueStatus,
-		"counts": map[string]any{"users": users, "sites": sites, "error": countError},
+		"queue":       queueStatus,
+		"aggregation": s.aggregationStatus(r.Context(), true),
+		"counts":      map[string]any{"users": users, "sites": sites, "error": countError},
 		"process": map[string]any{
 			"base_url": s.BaseURL, "workers": s.Workers,
 			"trust_proxy_headers": s.TrustProxyHeaders && len(s.TrustedProxyCIDRs) > 0,

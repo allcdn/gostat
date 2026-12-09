@@ -84,7 +84,7 @@ func TestArchiveAndLiveIPOverlap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n, err := repo.ExpireIPBatch(ctx, id, loc, recent, recent); err != nil || n != 5 {
+	if n, err := repo.ExpireIPBatch(ctx, id, loc, recent, recent); err != nil || n != 4 {
 		t.Fatalf("archive processed %d facts: %v", n, err)
 	}
 	if n, err := repo.ExpireIPBatch(ctx, id, loc, recent, recent); err != nil || n != 0 {

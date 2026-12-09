@@ -76,6 +76,16 @@ func (s *Store) sourceRiseRows(ctx context.Context, filter Filter, current, prev
 
 func (s *Store) sourceRiseRangeQuery(ctx context.Context, r resolvedFilter, filters []dimensionFilter) (string, []any, error) {
 	dimensions := []string{"source_domain"}
+	if s.hllOnly {
+		where := "site_id=? AND bucket_date>=? AND bucket_date<? AND dimension='source_domain'"
+		args := []any{r.SiteID, r.StartAt.Format(dateLayout), r.EndAt.Format(dateLayout)}
+		for _, filter := range filters {
+			where += " AND dimension_hash=UNHEX(SHA2(?,256))"
+			args = append(args, filter.Value)
+		}
+		return `SELECT 'source_domain' dimension,dimension_key,MAX(label) label,SUM(pv) pv,MAX(uv) uv,MAX(ip) ip,SUM(visits) visits,0 accurate
+			FROM dimension_daily WHERE ` + where + ` GROUP BY dimension_key`, args, nil
+	}
 	if len(filters) > 0 {
 		if err := s.requireDetail(ctx, r, r.StartAt, r.EndAt); err != nil {
 			return "", nil, err

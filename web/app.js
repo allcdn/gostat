@@ -1893,23 +1893,23 @@ function handleSettingsTabKey(event) {
 
 function globalSettingsPage() {
   return settingsWorkspace([
-    ["retention", "数据保存周期"], ["runtime", "系统运行与限额"], ["connections", "服务连接"],
+    ["retention", "数据保留周期"], ["aggregation", "Redis 聚合"], ["runtime", "系统运行与限额"], ["connections", "服务连接"],
     ["ipdb", "IP 库更新"], ["login", "后台登录入口"],
   ]);
 }
 
 function retentionPanel(settings) {
   const rows = [
-    ["raw", "原始访问事件", "页面浏览和离开事件，可用于重算。", 1, settings.raw_event_retention_days ?? 90],
-    ["detail", "访问会话明细", "会话、受访页面和来源记录。", 1, settings.detail_retention_days ?? 180],
-    ["aggregate", "统计汇总数据", "趋势、来源和地区等报表汇总。填 0 表示不自动清理。", 0, settings.aggregate_retention_days ?? 0],
-    ["ip", "IP 去重记录", "独立 IP 的每日去重记录和地址明细。", 1, settings.ip_fact_retention_days ?? 30],
-    ["visitor", "访客首次访问", "用于区分新老访客。填 0 表示不自动清理。", 0, settings.visitor_retention_days ?? 0],
+    ["raw", "旧版原始事件清理", "仅用于历史 MariaDB 明细兼容清理，新采集不会写入逐 PV 明细。", 1, settings.raw_event_retention_days ?? 90],
+    ["detail", "旧版会话明细清理", "清理历史会话和受访页面兼容记录。新采集的会话明细保存在 Redis。", 1, settings.detail_retention_days ?? 180],
+    ["aggregate", "MariaDB 聚合数据", "趋势、来源、地区和 IP 日聚合。填 0 表示不自动清理。", 0, settings.aggregate_retention_days ?? 0],
+    ["ip", "IP 日聚合与地址字段", "用于 IP 报表的日聚合和地址保留。", 1, settings.ip_fact_retention_days ?? 30],
+    ["visitor", "旧版访客首次访问事实", "仅用于旧版身份兼容清理。新采集使用 Redis 累计 HLL。", 0, settings.visitor_retention_days ?? 0],
   ];
-  return `<section class="settings-panel"><div class="settings-panel-head"><div><h2>数据保存周期</h2><p>对全部网站生效。缩短周期会永久删除超期数据。</p></div></div>
+  return `<section class="settings-panel"><div class="settings-panel-head"><div><h2>数据保留周期</h2><p>对全部网站生效。Redis 热明细由 <code>GOSTAT_REDIS_DETAIL_TTL</code> 控制，MariaDB 负责历史聚合。</p></div></div>
     <form id="global-retention-form">
       ${rows.map(([key, label, note, min, value]) => `<div class="retention-row"><div><label for="global-retention-${key}">${label}</label><small id="retention-note-${key}">${note}</small></div><span class="input-with-unit"><input id="global-retention-${key}" type="number" min="${min}" max="3650" value="${escapeAttr(value)}" aria-describedby="retention-note-${key} retention-unit-${key}" required><span id="retention-unit-${key}">天</span></span></div>`).join("")}
-      <div class="settings-form-foot"><p>最长 3650 天。会话明细不能短于原始事件，非零的汇总周期不能短于会话明细。</p><button class="solid-button" type="submit">保存周期设置</button></div>
+      <div class="settings-form-foot"><p>最长 3650 天。旧版会话明细不能短于旧版原始事件，非零的聚合周期不能短于旧版会话明细。</p><button class="solid-button" type="submit">保存保留周期</button></div>
     </form>
     <div class="panel-title"><h3 id="retention-job-title">清理进度</h3><button class="text-icon-button" id="retention-job-refresh" type="button" aria-label="刷新清理进度" title="刷新清理进度" hidden>${refreshIcon()}</button></div>
     <div id="retention-job-details" aria-live="polite"></div>
@@ -1917,10 +1917,37 @@ function retentionPanel(settings) {
   </section>`;
 }
 
+function aggregationPanel(settings = {}, status = {}) {
+  const enabled = settings.enabled ?? status.enabled;
+  const detailSeconds = settings.detail_ttl_seconds ?? status.detail_ttl_seconds ?? 259200;
+  const flushSeconds = settings.flush_interval_seconds ?? status.flush_interval_seconds ?? 60;
+  const aofReady = status.aof_ready;
+  const mode = enabled ? "已启用" : "未启用";
+  const aof = aofReady === true ? "正常" : aofReady === false ? "异常" : "待检查";
+  return `<section class="settings-panel aggregation-panel">
+    <div class="settings-panel-head"><div><h2>Redis 热聚合</h2><p>采集请求只写 Redis，Flusher 将累计快照写入 MariaDB。此页展示当前运行参数，不修改进程配置。</p></div><span class="settings-scope">${escapeHtml(mode)}</span></div>
+    <div class="runtime-live-strip" aria-label="Redis 热聚合状态">
+      <div><span>运行模式</span><strong id="aggregation-mode">${escapeHtml(mode)}</strong></div>
+      <div><span>Redis 明细保留</span><strong id="aggregation-detail-ttl">${escapeHtml(durationLabel(detailSeconds))}</strong></div>
+      <div><span>Flusher 间隔</span><strong id="aggregation-flush-interval">${escapeHtml(durationLabel(flushSeconds))}</strong></div>
+      <div><span>Redis AOF</span><strong id="aggregation-aof">${escapeHtml(aof)}</strong></div>
+    </div>
+    <details class="runtime-queue-help" open><summary>数据边界</summary><p>Redis 保存当日实时计数、HLL、会话和有界近期明细；MariaDB 只保存日/小时/维度/IP 聚合及每日估算。超过 Redis 明细周期后，访问明细不再承诺逐会话回查。</p><p>生产环境必须开启 AOF。修改保留时间或 Flusher 间隔后，重启程序才会生效。</p></details>
+  </section>`;
+}
+
+function durationLabel(seconds) {
+  const value = Number(seconds || 0);
+  if (value % 86400 === 0) return `${value / 86400} 天`;
+  if (value % 3600 === 0) return `${value / 3600} 小时`;
+  if (value % 60 === 0) return `${value / 60} 分钟`;
+  return `${value} 秒`;
+}
+
 function connectionSettingsPanel(connections, runtime) {
   const database = connections.database || {};
   const redisSettings = connections.redis || {};
-  return `<section class="settings-panel"><div class="settings-panel-head"><div><h2>服务连接</h2><p>先测试 MariaDB、Redis 和 IP 库配置。保存后需重启程序才会生效。</p></div><span id="runtime-restart-status" class="settings-scope" role="status"${connections.restart_required ? "" : " hidden"}>已保存，重启后生效</span></div>
+  return `<section class="settings-panel"><div class="settings-panel-head"><div><h2>服务连接</h2><p>MariaDB 保存历史聚合，Redis 承担采集、热聚合和短期明细。保存后需重启程序才会生效。</p></div><span id="runtime-restart-status" class="settings-scope" role="status"${connections.restart_required ? "" : " hidden"}>已保存，重启后生效</span></div>
     <form id="runtime-settings-form" class="runtime-form">
       <fieldset><legend>MariaDB 数据库</legend><div class="runtime-fields db-fields">
         <label><span>主机地址</span><input id="runtime-db-host" value="${escapeAttr(database.host || "")}" required autocomplete="off"></label>
@@ -1929,7 +1956,7 @@ function connectionSettingsPanel(connections, runtime) {
         <label><span>用户名</span><input id="runtime-db-user" value="${escapeAttr(database.user || "")}" required autocomplete="username"></label>
         ${runtimePasswordField("db")}
       </div></fieldset>
-      <fieldset><legend>Redis 缓存</legend><div class="runtime-fields redis-fields">
+      <fieldset><legend>Redis 热写与队列</legend><div class="runtime-fields redis-fields">
         <label><span>主机地址</span><input id="runtime-redis-host" value="${escapeAttr(redisSettings.host || "")}" required autocomplete="off"></label>
         <label><span>端口</span><input id="runtime-redis-port" type="number" min="1" max="65535" value="${escapeAttr(redisSettings.port || 6379)}" required></label>
         <label><span>Redis 数据库编号</span><input id="runtime-redis-db" type="number" min="0" value="${escapeAttr(redisSettings.db ?? 0)}" required></label>
@@ -1971,6 +1998,7 @@ function runtimeStatusPanel(fallback = {}) {
   const process = status.process || fallback;
   const queue = status.queue || {};
   const counts = status.counts || {};
+  const aggregation = status.aggregation || {};
   const deadRetentionDays = Number(queue.dead_retention_days || 30);
   const limitRows = [
     ["collect", "网站采集限额", "每个网站的每个来源地址", limits.collect_rate_per_minute, 1000000],
@@ -1987,9 +2015,13 @@ function runtimeStatusPanel(fallback = {}) {
       <div><span id="runtime-queue-dead-label">近 ${number(deadRetentionDays)} 天失败事件</span><strong id="runtime-queue-dead" class="${Number(queue.dead || 0) > 0 ? "metric-down" : ""}">${queue.available ? number(queue.dead) : "暂无"}</strong></div>
       <div><span>最久等待时长</span><strong id="runtime-queue-age">${queue.available ? runtimeAge(queue.oldest_age_seconds) : "暂无"}</strong></div>
       <div><span>网站数量</span><strong id="runtime-site-count">${counts.error ? "暂无" : number(counts.sites || 0)}</strong></div>
+      <div><span>Redis 热聚合</span><strong id="runtime-aggregation-mode">${aggregation.enabled ? "已启用" : "未启用"}</strong></div>
+      <div><span>Redis 明细保留</span><strong id="runtime-aggregation-ttl">${escapeHtml(durationLabel(aggregation.detail_ttl_seconds || 259200))}</strong></div>
+      <div><span>Flusher 间隔</span><strong id="runtime-aggregation-flush">${escapeHtml(durationLabel(aggregation.flush_interval_seconds || 60))}</strong></div>
+      <div><span>Redis AOF</span><strong id="runtime-aggregation-aof">${aggregation.aof_ready === true ? "正常" : aggregation.aof_ready === false ? "异常" : "待检查"}</strong></div>
       <div><span>采集并发数</span><strong>${number(process.workers || 0)}</strong></div>
     </div>
-    <details class="runtime-queue-help"><summary>队列指标说明</summary><p>连续处理 5 次仍失败的事件会进入失败队列。系统保留最近 ${number(deadRetentionDays)} 天的记录，过期记录会自动物理清理。</p><p>Redis 只负责采集队列、重试和失败事件，历史统计保存在 MariaDB。队列清空后，数值为 0 属于正常现象。</p></details>
+    <details class="runtime-queue-help"><summary>队列与热聚合说明</summary><p>连续处理 5 次仍失败的事件会进入失败队列。系统保留最近 ${number(deadRetentionDays)} 天的记录，过期记录会自动物理清理。</p><p>Redis 负责采集队列、实时计数、HLL、会话和短期明细；Flusher 将累计快照写入 MariaDB 聚合。队列清空后，数值为 0 属于正常现象。</p><p>生产模式要求 Redis AOF 正常，避免进程重启丢失当日热数据。</p></details>
     <form id="runtime-limits-form" class="runtime-limit-form">
       <h3>每分钟访问限额</h3><p class="metric-data-note">用量显示本分钟单个限流对象的最高通过次数。多实例部署时，各进程独立计数。</p>
       <div class="runtime-limit-head" aria-hidden="true"><span>限流对象</span><span>最高用量 / 生效上限</span><span>修改上限</span></div>
@@ -2582,7 +2614,7 @@ function resetSettingsWorkspace() {
   state.globalSettings = state.runtimeStatus = state.ipdbUpdate = state.retentionJob = null;
 }
 
-// 保存周期和登录入口来自同一个响应；切换这两个分区时沿用在途读取。
+// 保存周期、热聚合和登录入口来自同一个响应；切换这些分区时沿用在途读取。
 function readSettingsConfig() {
   if (state.globalSettings) return Promise.resolve(state.globalSettings);
   if (!settingsConfigRead) {
@@ -2610,7 +2642,7 @@ function applySettingsSave(values) {
 }
 
 function activateSettingsSection(key, fresh = false) {
-  stopSettingsReads(["retention", "login", "connections"].includes(key));
+  stopSettingsReads(["retention", "aggregation", "login", "connections"].includes(key));
   state.settingsSection = key;
   if (state.settingsSuspended || key === "profile" || key === "password" ||
       (document.hidden && ["runtime", "ipdb"].includes(key))) return;
@@ -2646,13 +2678,30 @@ async function readSettingsPane(read, fresh) {
   notice.hidden = !first && !revalidate;
   if (!notice.hidden) notice.innerHTML = '<div class="page-loader"><span class="loader-ring"></span><span>正在加载设置</span></div>';
   try {
-    if (key === "retention" || key === "login") {
+    if (key === "retention" || key === "aggregation" || key === "login") {
       const settings = await readSettingsConfig();
       if (!active()) return;
       if (key === "retention") {
         if (first) body.innerHTML = retentionPanel(settings.retention);
         else if (fresh) {
           for (const [id, name] of Object.entries(RETENTION_FIELDS)) syncDraft("global-retention-" + id, settings.retention[name]);
+        }
+      } else if (key === "aggregation") {
+        let status = state.runtimeStatus?.aggregation;
+        if (first || fresh) {
+          try {
+            const runtime = await api("/api/admin/runtime-status", options);
+            if (!active()) return;
+            status = runtime.aggregation;
+            state.runtimeStatus = {...(state.runtimeStatus || {}), aggregation: status};
+          } catch (error) {
+            if (error.auth) throw error;
+          }
+        }
+        if (first) body.innerHTML = aggregationPanel(settings.aggregation, status);
+        else {
+          const panel = body.querySelector(".aggregation-panel");
+          if (panel) panel.outerHTML = aggregationPanel(settings.aggregation, status);
         }
       } else if (first) body.innerHTML = adminLoginPanel(settings.admin_login);
       else if (fresh) {
@@ -2727,6 +2776,7 @@ function updateRuntimeStatusPanel(status) {
   const queue = status.queue || {};
   const counts = status.counts || {};
   const process = status.process || {};
+  const aggregation = status.aggregation || {};
   const deadRetentionDays = Number(queue.dead_retention_days || 30);
   const setText = (id, value) => {
     const node = document.getElementById(id);
@@ -2738,6 +2788,10 @@ function updateRuntimeStatusPanel(status) {
   setText("runtime-queue-dead", queue.available ? number(queue.dead) : "暂无");
   setText("runtime-queue-age", queue.available ? runtimeAge(queue.oldest_age_seconds) : "暂无");
   setText("runtime-site-count", counts.error ? "暂无" : number(counts.sites || 0));
+  setText("runtime-aggregation-mode", aggregation.enabled ? "已启用" : "未启用");
+  setText("runtime-aggregation-ttl", durationLabel(aggregation.detail_ttl_seconds || 259200));
+  setText("runtime-aggregation-flush", durationLabel(aggregation.flush_interval_seconds || 60));
+  setText("runtime-aggregation-aof", aggregation.aof_ready === true ? "正常" : aggregation.aof_ready === false ? "异常" : "待检查");
   setText("runtime-user-count", counts.error ? "暂无" : number(counts.users || 0));
   setText("runtime-secure-cookie", process.secure_cookies ? "已启用" : "未启用");
   setText("runtime-metrics", process.metrics_enabled ? "已启用" : "未开启");

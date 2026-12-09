@@ -1144,6 +1144,16 @@ components:
         ip_fact_retention_days: {type: integer}
         visitor_retention_days: {type: integer}
         updated_at: {$ref: '#/components/schemas/Instant'}
+    AggregationSettings:
+      type: object
+      required: [enabled, detail_ttl_seconds, flush_interval_seconds, persistence_required]
+      properties:
+        enabled: {type: boolean, description: 是否启用 Redis 热聚合。}
+        detail_ttl_seconds: {type: integer, minimum: 3600, description: Redis 会话和近期明细保留秒数。}
+        flush_interval_seconds: {type: integer, minimum: 10, description: Redis 累计快照写入 MariaDB 的间隔秒数。}
+        persistence_required: {type: boolean, description: 生产模式是否要求 Redis AOF。}
+        aof_ready: {type: boolean, description: Redis AOF 当前是否可用；仅在运行时状态检查中返回。}
+        aof_status: {type: string, enum: [ready, unavailable]}
     SiteDataClearJob:
       type: object
       required: [id, site_id, status, deleted_rows, attempts, created_at]
@@ -1158,9 +1168,10 @@ components:
         finished_at: {$ref: '#/components/schemas/Instant'}
     GlobalSettings:
       type: object
-      required: [retention, config_version, admin_login, runtime]
+      required: [retention, aggregation, config_version, admin_login, runtime]
       properties:
         retention: {$ref: '#/components/schemas/SavedRetention'}
+        aggregation: {$ref: '#/components/schemas/AggregationSettings'}
         config_version: {$ref: '#/components/schemas/Count', description: 当前配置的任务 ID，无已保存任务时为 0。}
         admin_login: {$ref: '#/components/schemas/AdminLoginSettings'}
         runtime:
@@ -1204,7 +1215,7 @@ components:
         utilization: {type: number, minimum: 0, maximum: 1}
     RuntimeStatus:
       type: object
-      required: [limits, usage, queue, counts, process, updated_at]
+      required: [limits, usage, queue, aggregation, counts, process, updated_at]
       properties:
         limits: {$ref: '#/components/schemas/RuntimeLimits'}
         usage:
@@ -1226,6 +1237,7 @@ components:
             dead: {$ref: '#/components/schemas/Count', description: Redis 死信流中最近 30 天的事件数，不表示当前待处理消息。}
             dead_retention_days: {type: integer, minimum: 1, description: 死信事件保留天数。}
             oldest_age_seconds: {type: number, minimum: 0}
+        aggregation: {$ref: '#/components/schemas/AggregationSettings'}
         counts:
           type: object
           required: [users, sites, error]

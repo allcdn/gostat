@@ -59,6 +59,9 @@ type Server struct {
 	RedisAddr                string
 	RedisPassword            string
 	RedisDB                  int
+	RedisAggregation         bool
+	RedisDetailTTL           time.Duration
+	RedisFlushInterval       time.Duration
 	GeoIPDBPath              string
 	BaseURL                  string
 	SessionKey               string
@@ -484,6 +487,7 @@ func (s *Server) globalSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"retention":      settings,
 		"config_version": version,
+		"aggregation":    s.aggregationStatus(r.Context(), false),
 		"admin_login": map[string]any{
 			"suffix": loginSuffix, "login_path": loginPath,
 			"login_url": strings.TrimRight(s.publicBaseURL(r), "/") + loginPath,
@@ -504,6 +508,36 @@ func (s *Server) globalSettings(w http.ResponseWriter, r *http.Request) {
 			"geo_ipdb_path":                s.GeoIPDBPath,
 		},
 	})
+}
+
+func (s *Server) aggregationStatus(ctx context.Context, checkPersistence bool) map[string]any {
+	detailTTL := s.RedisDetailTTL
+	if detailTTL <= 0 {
+		detailTTL = 72 * time.Hour
+	}
+	flushInterval := s.RedisFlushInterval
+	if flushInterval <= 0 {
+		flushInterval = time.Minute
+	}
+	status := map[string]any{
+		"enabled":                s.RedisAggregation,
+		"detail_ttl_seconds":     int64(detailTTL / time.Second),
+		"flush_interval_seconds": int64(flushInterval / time.Second),
+		"persistence_required":   s.RedisAggregation,
+	}
+	if !checkPersistence || !s.RedisAggregation || s.Queue == nil {
+		return status
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
+	defer cancel()
+	if err := s.Queue.ValidatePersistence(checkCtx); err != nil {
+		status["aof_ready"] = false
+		status["aof_status"] = "unavailable"
+	} else {
+		status["aof_ready"] = true
+		status["aof_status"] = "ready"
+	}
+	return status
 }
 
 func (s *Server) updateGlobalSettings(w http.ResponseWriter, r *http.Request) {
@@ -634,6 +668,11 @@ func (s *Server) createSite(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusInternalServerError, "create_site_error", "创建站点失败")
 		return
 	}
+	if s.Queue != nil {
+		if err := s.Queue.PutSite(r.Context(), site); err != nil {
+			slog.WarnContext(r.Context(), "site cache refresh failed after create", "site_id", site.ID, "error", err)
+		}
+	}
 	writeJSON(w, http.StatusCreated, site)
 }
 
@@ -761,7 +800,19 @@ func (s *Server) health(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) collect(w http.ResponseWriter, r *http.Request) {
-	s.collectEvent(w, r, s.Store.SiteByPublicKey, s.Queue.Publish)
+	var lookup func(context.Context, string) (domain.Site, error)
+	if s.Queue != nil {
+		lookup = s.Queue.CachedSite
+	} else if s.Store != nil {
+		// 兼容没有 Redis 的单元测试或显式诊断实例；生产启动始终配置 Queue。
+		lookup = s.Store.SiteByPublicKey
+	}
+	s.collectEvent(w, r, lookup, func(ctx context.Context, values map[string]any) (string, error) {
+		if s.Queue == nil {
+			return "", errors.New("queue is not configured")
+		}
+		return s.Queue.Publish(ctx, values)
+	})
 }
 
 func (s *Server) collectEvent(w http.ResponseWriter, r *http.Request, lookup func(context.Context, string) (domain.Site, error), publish func(context.Context, map[string]any) (string, error)) {
@@ -813,9 +864,13 @@ func (s *Server) collectEvent(w http.ResponseWriter, r *http.Request, lookup fun
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
+	if lookup == nil {
+		jsonError(w, http.StatusServiceUnavailable, "site_cache_unavailable", "站点配置缓存暂不可用")
+		return
+	}
 	site, err := lookup(ctx, key)
 	if err != nil {
-		if mariadb.IsNotFound(err) {
+		if mariadb.IsNotFound(err) || redisrepo.IsSiteCacheMiss(err) {
 			jsonError(w, http.StatusNotFound, "site_not_found", "站点不存在")
 		} else {
 			w.Header().Set("Retry-After", "5")

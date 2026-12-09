@@ -64,13 +64,10 @@ func (g *group) add(n int64, first, last time.Time) {
 }
 
 // 只读取有界的机器人主键区间。路径沿用原 SQL 的排序规则；摘要中不存储 URL 或 IP 原文。
-func events(ctx context.Context, tx *sql.Tx, site, after, until int64, salt []byte, loc *time.Location, limit int, beginDay, endDay, ipDay string) (groups, int64, int, error) {
-	seed := hex.EncodeToString(salt)
-	rows, err := tx.QueryContext(ctx, `SELECT id,event_time,browser,WEIGHT_STRING(RTRIM(browser)),
-		UNHEX(SHA2(CONCAT(UNHEX(?),BINARY 'p',WEIGHT_STRING(RTRIM(path))),256)),
-		IF(ip_address='',NULL,UNHEX(SHA2(CONCAT(UNHEX(?),BINARY 'i',BINARY ip_address),256)))
-		FROM page_views FORCE INDEX(idx_spider_cursor)
-		WHERE site_id=? AND is_robot=1 AND id>? AND id<=? ORDER BY id LIMIT ?`, seed, seed, site, after, until, limit)
+func events(ctx context.Context, tx *sql.Tx, site, after, until int64, loc *time.Location, limit int, beginDay, endDay, ipDay string) (groups, int64, int, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id,event_time,browser,WEIGHT_STRING(RTRIM(browser)),path_hash,ip_hash
+		FROM spider_events
+		WHERE site_id=? AND id>? AND id<=? ORDER BY id LIMIT ?`, site, after, until, limit)
 	if err != nil {
 		return nil, after, 0, err
 	}
@@ -79,7 +76,8 @@ func events(ctx context.Context, tx *sql.Tx, site, after, until int64, salt []by
 	n := 0
 	for rows.Next() {
 		var at time.Time
-		var name, weight, p string
+		var name, weight string
+		var p []byte
 		var ip []byte
 		if err := rows.Scan(&after, &at, &name, &weight, &p, &ip); err != nil {
 			return nil, after, n, err
@@ -94,7 +92,7 @@ func events(ctx context.Context, tx *sql.Tx, site, after, until int64, salt []by
 		}
 		g := gs.get(dayKey{day, weight}, name)
 		g.add(1, at, at)
-		g.members[member{pageKind, p}] = struct{}{}
+		g.members[member{pageKind, string(p)}] = struct{}{}
 		if day >= ipDay && len(ip) != 0 {
 			g.members[member{ipKind, string(ip)}] = struct{}{}
 		}

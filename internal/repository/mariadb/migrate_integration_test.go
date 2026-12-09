@@ -321,8 +321,8 @@ func TestPageViewIngestRecordsFirstVisitWithoutCountingPageViews(t *testing.T) {
 	if err := store.ApplyPageView(ctx, event); err != nil {
 		t.Fatal(err)
 	}
-	if err := leave("robot", "robot-session", "robot-leave", 999); err != nil {
-		t.Fatal(err)
+	if err := leave("robot", "robot-session", "robot-leave", 999); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("robot page leave must not find a detail page: %v", err)
 	}
 	check := func(query string, want int64, args ...any) {
 		t.Helper()
@@ -339,7 +339,8 @@ func TestPageViewIngestRecordsFirstVisitWithoutCountingPageViews(t *testing.T) {
 	check(`SELECT COUNT(*) FROM dimension_daily WHERE site_id=? AND dimension='host' AND pv=3 AND uv=2 AND ip=2`, 1)
 	check(`SELECT COUNT(*) FROM visitor_first_seen WHERE site_id=?`, 2)
 	check(`SELECT COUNT(*) FROM ip_dimensions WHERE site_id=?`, 2)
-	check(`SELECT COUNT(*) FROM page_leave_events WHERE site_id=?`, 3)
+	check(`SELECT COUNT(*) FROM page_leave_events WHERE site_id=?`, 2)
+	check(`SELECT COUNT(*) FROM spider_events WHERE site_id=?`, 1)
 	event.EventID, event.PageViewID, event.VisitorKey, event.SessionKey = "later", "later", "v3", "later-session"
 	event.IsRobot = false
 	event.Time = now.AddDate(0, 0, 1)
@@ -354,7 +355,7 @@ func TestPageViewIngestRecordsFirstVisitWithoutCountingPageViews(t *testing.T) {
 		t.Fatal(err)
 	}
 	cutoff := time.Date(2026, 11, 29, 0, 0, 0, 0, loc)
-	if n, err := store.ExpireIPBatch(ctx, siteID, loc, cutoff, cutoff); err != nil || n != 6 {
+	if n, err := store.ExpireIPBatch(ctx, siteID, loc, cutoff, cutoff); err != nil || n != 5 {
 		t.Fatalf("IP expiry changed %d rows: %v", n, err)
 	}
 	if n, err := store.ExpireIPBatch(ctx, siteID, loc, cutoff, cutoff); err != nil || n != 0 {

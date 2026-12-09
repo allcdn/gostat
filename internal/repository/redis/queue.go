@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -56,6 +57,21 @@ func Open(ctx context.Context, addr, password string, db int) (*Queue, error) {
 
 func (q *Queue) Close() error          { return q.client.Close() }
 func (q *Queue) Client() *redis.Client { return q.client }
+
+// ValidatePersistence 在生产热聚合模式下要求 Redis 持久化开启，避免进程重启丢失当日唯一定位数据。
+func (q *Queue) ValidatePersistence(ctx context.Context) error {
+	info, err := q.client.Info(ctx, "persistence").Result()
+	if err != nil {
+		return err
+	}
+	if !strings.Contains(info, "aof_enabled:1") {
+		return errors.New("Redis 热聚合生产模式必须启用 AOF 持久化")
+	}
+	if !strings.Contains(info, "aof_last_write_status:ok") && !strings.Contains(info, "aof_last_bgrewrite_status:ok") {
+		return errors.New("Redis AOF 最近一次写入状态异常")
+	}
+	return nil
+}
 
 func (q *Queue) EnsureGroup(ctx context.Context) error {
 	// 保留原始源 Stream 及其消费组/待处理条目。旧版独立部署可将死信队列完整迁移到

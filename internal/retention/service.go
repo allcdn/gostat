@@ -129,6 +129,7 @@ func (p cleanupPass) cleanupSite(ctx context.Context, siteID int64, today time.T
 	}
 	for _, entry := range []struct{ table, column string }{
 		{"page_leave_events", "received_at"},
+		{"spider_events", "event_time"},
 	} {
 		addSQL(entry.table, settings.RawEventRetentionDays, "DELETE FROM "+entry.table+" WHERE site_id=? AND "+entry.column+"<? LIMIT 5000", false)
 	}
@@ -147,9 +148,14 @@ func (p cleanupPass) cleanupSite(ctx context.Context, siteID int64, today time.T
 		addSQL("spider_words_"+v.kind, v.days, "DELETE FROM spider_words WHERE site_id=? AND kind="+v.kind+" AND bucket_date<? LIMIT 5000", true)
 		addSQL("spider_members_"+v.kind, v.days, "DELETE FROM spider_members WHERE site_id=? AND kind="+v.kind+" AND last_day<? LIMIT 5000", true)
 	}
-	for _, table := range []string{"daily_metrics", "dimension_daily", "ip_sketches"} {
+	for _, table := range []string{"daily_metrics", "dimension_daily", "metric_hll_days", "ip_sketches"} {
 		addSQL(table, aggregate, "DELETE FROM "+table+" WHERE site_id=? AND bucket_date<? LIMIT 5000", true)
 	}
+	ipDailyDays := ipDays
+	if aggregate > 0 {
+		ipDailyDays = min(ipDailyDays, aggregate)
+	}
+	addSQL("ip_daily", ipDailyDays, "DELETE FROM ip_daily WHERE site_id=? AND bucket_date<? LIMIT 5000", true)
 	addSQL("hourly_metrics", aggregate, `DELETE FROM hourly_metrics WHERE site_id=? AND bucket_hour<? LIMIT 5000`, false)
 	visitorDays := settings.VisitorRetentionDays
 	addSQL("visitor_first_seen", visitorDays, `DELETE FROM visitor_first_seen WHERE site_id=? AND first_valid_at<? LIMIT 5000`, false)

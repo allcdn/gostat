@@ -2,7 +2,6 @@ package spiderstats
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
 	"errors"
 	"math"
@@ -58,21 +57,18 @@ func Read(ctx context.Context, tx *sql.Tx, site int64, start, end, now time.Time
 	begin, until, ipDay := start.Format(time.DateOnly), end.Format(time.DateOnly), ipBound.Format(time.DateOnly)
 	var after int64
 	var zone string
-	var salt []byte
 	var completed sql.NullTime
-	err = tx.QueryRowContext(ctx, "SELECT through_id,zone,salt,completed_at FROM spider_rollup_state WHERE site_id=?", site).Scan(&after, &zone, &salt, &completed)
+	err = tx.QueryRowContext(ctx, "SELECT event_through_id,zone,completed_at FROM spider_rollup_state WHERE site_id=?", site).Scan(&after, &zone, &completed)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return Row{}, nil, err
 	}
 	valid := err == nil && zone == loc.String()
 	if !valid {
 		after = 0
-		salt = make([]byte, 32)
-		rand.Read(salt)
 	}
 	var more bool
-	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM page_views FORCE INDEX(idx_spider_cursor)
-		WHERE site_id=? AND is_robot=1 AND id>? ORDER BY id LIMIT 1 OFFSET ?)`, site, after, tailLimit).Scan(&more); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM spider_events
+		WHERE site_id=? AND id>? ORDER BY id LIMIT 1 OFFSET ?)`, site, after, tailLimit).Scan(&more); err != nil {
 		return Row{}, nil, err
 	}
 	if more && (!valid || !completed.Valid) {
@@ -80,7 +76,7 @@ func Read(ctx context.Context, tx *sql.Tx, site int64, start, end, now time.Time
 	}
 	var tail groups
 	if !more {
-		tail, _, _, err = events(ctx, tx, site, after, math.MaxInt64, salt, loc, tailLimit, begin, until, ipDay)
+		tail, _, _, err = events(ctx, tx, site, after, math.MaxInt64, loc, tailLimit, begin, until, ipDay)
 		if err != nil {
 			return Row{}, nil, err
 		}

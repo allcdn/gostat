@@ -11,6 +11,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"gostat/internal/domain"
+	"gostat/internal/hotstats"
 	"gostat/internal/repository/mariadb"
 )
 
@@ -21,6 +22,7 @@ type ingestStore interface {
 
 type Consumer struct {
 	Store ingestStore
+	Hot   *hotstats.Store
 }
 
 func (c Consumer) Handle(ctx context.Context, msg redis.XMessage) error {
@@ -44,6 +46,13 @@ func (c Consumer) Handle(ctx context.Context, msg redis.XMessage) error {
 			return errors.New("missing session_key")
 		}
 		pageID := stringField(msg.Values, "page_view_id")
+		if c.Hot != nil {
+			return c.Hot.ApplyPageLeave(ctx, hotstats.Event{
+				SiteID: siteID, SiteTimezone: stringField(msg.Values, "timezone"),
+				EventID: stringField(msg.Values, "event_id"), SessionKey: stringField(msg.Values, "session_key"),
+				Time: received, DurationMS: int64Must(msg.Values, "duration_ms"), ScrollDepth: intMust(msg.Values, "scroll_depth"),
+			})
+		}
 		err := c.Store.ApplySessionPageLeave(ctx, siteID, uint64Must(msg.Values, "analytics_epoch"), sessionKey, pageID, stringField(msg.Values, "event_id"), int64Must(msg.Values, "duration_ms"), intMust(msg.Values, "scroll_depth"), received)
 		if errors.Is(err, mariadb.ErrStaleSiteEpoch) {
 			return nil
@@ -94,6 +103,23 @@ func (c Consumer) Handle(ctx context.Context, msg redis.XMessage) error {
 	}
 	switch ev.EventName {
 	case "page_view":
+		if c.Hot != nil {
+			if ev.IsRobot {
+				return c.Hot.ApplySpiderEvent(ctx, hotstats.Event{
+					SiteID: siteID, SiteTimezone: ev.Timezone, EventID: ev.EventID, Time: ev.Time,
+					Path: ev.Path, Browser: ev.Browser, IPHash: ev.IPHash,
+				})
+			}
+			return c.Hot.ApplyPageView(ctx, hotstats.Event{
+				SiteID: siteID, SiteTimezone: ev.Timezone, EventID: ev.EventID, PageViewID: ev.PageViewID,
+				VisitorKey: ev.VisitorKey, SessionKey: ev.SessionKey, Time: ev.Time, URL: ev.URL, Path: ev.Path,
+				Host: ev.Host, Title: ev.Title, SourceType: ev.SourceType, SourcePath: ev.SourcePath,
+				SourceDomain: ev.SourceDomain, SearchEngine: ev.SearchEngine, SearchKeyword: ev.SearchKeyword,
+				Device: ev.Device, OS: ev.OS, Browser: ev.Browser, Screen: ev.Screen, Language: ev.Language,
+				IPHash: ev.IPHash, IPAddress: ev.IPAddress, UserAgent: ev.UserAgent,
+				Country: ev.Country, Region: ev.Region, City: ev.City, ISP: ev.ISP,
+			})
+		}
 		err := c.Store.ApplyPageView(ctx, ev)
 		if errors.Is(err, mariadb.ErrStaleSiteEpoch) {
 			return nil

@@ -2,7 +2,9 @@ package analytics
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"time"
 
@@ -44,6 +46,7 @@ type periodBucket struct {
 	days                         int
 	visitorDays, ipDays          int64
 	maxUV, maxIP, maxNew, maxOld int64
+	sumNew                       int64
 	closed, duration             int64
 }
 
@@ -77,10 +80,10 @@ func (s *Store) periodBuckets(ctx context.Context, siteID int64, start, end time
 	var encoded string
 	if len(filters) > 0 {
 		f := filters[0]
-		table, extra, stats = "dimension_daily", " AND dimension=? AND dimension_key=?", "0,0,0,0"
+		table, extra, stats = "dimension_daily", " AND dimension=? AND dimension_hash=UNHEX(SHA2(?,256))", "0,0,0,0"
 		args = append(args, f.Dimension, f.Value)
 		if encoded = f.encodedTextKey(); encoded != "" {
-			extra = " AND dimension=? AND dimension_key IN (?,?) AND BINARY label=?"
+			extra = " AND dimension=? AND dimension_hash IN (UNHEX(SHA2(?,256)),UNHEX(SHA2(?,256))) AND BINARY label=?"
 			args = append(args, encoded, f.Value)
 		}
 	}
@@ -122,23 +125,36 @@ func (s *Store) periodBuckets(ctx context.Context, siteID int64, start, end time
 		b.ipDays += ip
 		b.maxUV, b.maxIP = max(b.maxUV, uv), max(b.maxIP, ip)
 		b.maxNew, b.maxOld = max(b.maxNew, fresh), max(b.maxOld, old)
+		b.sumNew += fresh
 		b.closed += closed
 		b.duration += duration
 	}
 	if err := rows.Err(); err != nil || len(buckets) == 0 {
 		return buckets, err
 	}
-	applied, err := s.identityCutover(ctx)
-	if err != nil {
-		return nil, err
-	}
 	for i := range buckets {
 		b := &buckets[i]
 		b.UV, b.IP = b.maxUV, b.maxIP
-		b.NewVisitors, b.OldVisitors = b.maxNew, min(b.maxOld, max(0, b.UV-b.maxNew))
+		if classify {
+			b.NewVisitors = min(b.maxNew, b.UV)
+			b.OldVisitors = min(b.maxOld, max(0, b.UV-b.NewVisitors))
+		} else {
+			b.NewVisitors = min(b.sumNew, b.UV)
+			b.OldVisitors = max(0, b.UV-b.NewVisitors)
+		}
 		b.Sessions = b.Visits
 		b.AvgDuration = averageDuration(b.duration, b.closed)
 		b.Coverage = &Coverage{Start: b.first, End: b.last, State: "partial", Accuracy: "estimated", Reason: "incomplete_identity_coverage"}
+	}
+	if s.hllOnly {
+		if err := s.mergeMetricHLLBuckets(ctx, siteID, start, end, width, filters, positions, buckets); err != nil {
+			return nil, err
+		}
+		return buckets, nil
+	}
+	applied, err := s.identityCutover(ctx)
+	if err != nil {
+		return nil, err
 	}
 	if !applied.Valid {
 		return buckets, nil
@@ -173,6 +189,9 @@ func (s *Store) periodBuckets(ctx context.Context, siteID int64, start, end time
 		b.UV, b.IP = max(b.maxUV, uv), max(b.maxIP, ip)
 		if classify && uv > 0 {
 			b.NewVisitors, b.OldVisitors = fresh, old
+		} else {
+			b.NewVisitors = min(b.sumNew, b.UV)
+			b.OldVisitors = max(0, b.UV-b.NewVisitors)
 		}
 		if len(filters) <= 1 && !b.start.Before(applied.Time) && b.days == naturalDays(b.start, b.end.AddDate(0, 0, -1)) &&
 			visitorDays == b.visitorDays && ipDays == b.ipDays && (!classify || fresh+old == uv) {
@@ -192,6 +211,83 @@ func (s *Store) periodBuckets(ctx context.Context, siteID int64, start, end time
 	return buckets, nil
 }
 
+// mergeMetricHLLBuckets 合并每日估算值；Redis 仍在明细周期内时优先做跨日 PFCOUNT。
+func (s *Store) mergeMetricHLLBuckets(ctx context.Context, siteID int64, start, end time.Time, width int, filters []dimensionFilter, positions map[int]int, buckets []periodBucket) error {
+	scope := "site"
+	if len(filters) == 1 {
+		filter := filters[0]
+		digest := sha256.Sum256([]byte(filter.Value))
+		scope = "dim:" + filter.Dimension + ":" + hex.EncodeToString(digest[:])
+	}
+	from, until := start.Format(dateLayout), end.Format(dateLayout)
+	rows, err := s.reader().QueryContext(ctx, `SELECT bucket_date,kind,estimate
+		FROM metric_hll_days WHERE site_id=? AND scope=? AND bucket_date>=? AND bucket_date<?
+		ORDER BY bucket_date,kind`, siteID, scope, from, until)
+	if err != nil {
+		return fmt.Errorf("read metric HLL: %w", err)
+	}
+	defer rows.Close()
+	merged := make(map[int]map[string]int64)
+	for rows.Next() {
+		var day time.Time
+		var kind string
+		var estimate int64
+		if err := rows.Scan(&day, &kind, &estimate); err != nil {
+			return err
+		}
+		slot := periodIndex(start, civilDate(day, start.Location()), width)
+		if _, ok := positions[slot]; !ok {
+			continue
+		}
+		if merged[slot] == nil {
+			merged[slot] = make(map[string]int64)
+		}
+		if estimate > merged[slot][kind] {
+			merged[slot][kind] = estimate
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for slot, kinds := range merged {
+		idx, ok := positions[slot]
+		if !ok {
+			continue
+		}
+		b := &buckets[idx]
+		if estimate := kinds["v"]; estimate > 0 {
+			b.UV = max(b.UV, estimate)
+		}
+		if estimate := kinds["i"]; estimate > 0 {
+			b.IP = max(b.IP, estimate)
+		}
+		b.NewVisitors = min(b.sumNew, b.UV)
+		b.OldVisitors = max(0, b.UV-b.NewVisitors)
+		b.Coverage.Accuracy = "estimated"
+		b.Coverage.Reason = "hll_estimate"
+	}
+	if s.hot != nil {
+		for i := range buckets {
+			b := &buckets[i]
+			uv, ip, err := s.hot.ReadHLLRange(ctx, siteID, b.start, b.end, scope)
+			if err != nil {
+				return err
+			}
+			if uv > 0 {
+				b.UV = max(b.UV, uv)
+			}
+			if ip > 0 {
+				b.IP = max(b.IP, ip)
+			}
+			b.NewVisitors = min(b.sumNew, b.UV)
+			b.OldVisitors = max(0, b.UV-b.NewVisitors)
+			b.Coverage.Accuracy = "estimated"
+			b.Coverage.Reason = "hll_estimate"
+		}
+	}
+	return nil
+}
+
 func periodIdentityQuery(siteID int64, start, end time.Time, width int, filters []dimensionFilter, classify bool) (string, []any) {
 	slot := "0"
 	var groupArgs []any
@@ -208,8 +304,8 @@ func periodIdentityQuery(siteID int64, start, end time.Time, width int, filters 
 		if encoded := f.encodedTextKey(); encoded != "" {
 			source = `dates STRAIGHT_JOIN dimension_daily k ON k.bucket_date=dates.dt
 				STRAIGHT_JOIN dimension_identity_days d ON d.site_id=k.site_id AND d.bucket_date=k.bucket_date
-				AND d.dimension=CONVERT(k.dimension USING ascii) AND d.dimension_hash=UNHEX(SHA2(k.dimension_key,256))
-				WHERE k.site_id=? AND k.dimension=? AND k.dimension_key IN (?,?) AND BINARY k.label=?`
+				AND d.dimension=CONVERT(k.dimension USING ascii) AND d.dimension_hash=k.dimension_hash
+				WHERE k.site_id=? AND k.dimension=? AND k.dimension_hash IN (UNHEX(SHA2(?,256)),UNHEX(SHA2(?,256))) AND BINARY k.label=?`
 			groupArgs = append(groupArgs, f.Dimension, f.Value, encoded, f.Value)
 		} else {
 			source = "dates STRAIGHT_JOIN dimension_identity_days d ON d.bucket_date=dates.dt WHERE d.site_id=? AND d.dimension=? AND d.dimension_hash=UNHEX(SHA2(?,256))"

@@ -39,7 +39,7 @@ func demoTestDB(t *testing.T) *sql.DB {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		if _, err := control.DB().ExecContext(ctx, "DROP DATABASE "+cfg.DBName); err != nil {
 			t.Error(err)

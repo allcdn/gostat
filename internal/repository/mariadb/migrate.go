@@ -13,7 +13,13 @@ import (
 )
 
 func Migrate(ctx context.Context, db *sql.DB) error {
-	return migrateFiles(ctx, db, migrations.Files)
+	if err := migrateFiles(ctx, db, migrations.Files); err != nil {
+		return err
+	}
+	if _, err := EnsureDailyPartitions(ctx, db, time.Now()); err != nil {
+		return fmt.Errorf("ensure daily partitions: %w", err)
+	}
+	return nil
 }
 
 func migrateFiles(ctx context.Context, db *sql.DB, files fs.FS) error {
@@ -29,7 +35,8 @@ func migrateFiles(ctx context.Context, db *sql.DB, files fs.FS) error {
 		return fmt.Errorf("create schema_migrations: %w", err)
 	}
 	var lock sql.NullInt64
-	if err := conn.QueryRowContext(ctx, `SELECT GET_LOCK('gostat_schema_migrations', 15)`).Scan(&lock); err != nil {
+	// 分区和索引迁移可能需要重建大表，多实例启动时给首个实例留足执行时间。
+	if err := conn.QueryRowContext(ctx, `SELECT GET_LOCK('gostat_schema_migrations', 600)`).Scan(&lock); err != nil {
 		return fmt.Errorf("acquire migration lock: %w", err)
 	}
 	if !lock.Valid || lock.Int64 != 1 {
@@ -45,6 +52,13 @@ func migrateFiles(ctx context.Context, db *sql.DB, files fs.FS) error {
 		return fmt.Errorf("glob migrations: %w", err)
 	}
 	sort.Strings(entries)
+	convergesDaily := false
+	for _, name := range entries {
+		if strings.TrimSuffix(name, ".sql") == "029_daily_time_partitions" {
+			convergesDaily = true
+			break
+		}
+	}
 	for _, name := range entries {
 		version := strings.TrimSuffix(name, ".sql")
 		var exists int
@@ -66,6 +80,9 @@ func migrateFiles(ctx context.Context, db *sql.DB, files fs.FS) error {
 			if strings.TrimSpace(statement) == "" {
 				continue
 			}
+			if convergesDaily && supersededInitialTimePartition(version, statement) {
+				continue
+			}
 			if _, err := tx.ExecContext(ctx, statement); err != nil {
 				_ = tx.Rollback()
 				return fmt.Errorf("apply migration %s: %w", version, err)
@@ -80,6 +97,19 @@ func migrateFiles(ctx context.Context, db *sql.DB, files fs.FS) error {
 		}
 	}
 	return nil
+}
+
+func supersededInitialTimePartition(version, statement string) bool {
+	if version != "027_database_partitioning" {
+		return false
+	}
+	normalized := strings.Join(strings.Fields(statement), " ")
+	for _, table := range timePartitionTables {
+		if strings.HasPrefix(normalized, "ALTER TABLE "+table.name+" PARTITION BY RANGE COLUMNS(") {
+			return true
+		}
+	}
+	return false
 }
 
 func splitSQL(input string) []string {

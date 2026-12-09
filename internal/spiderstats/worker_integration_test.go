@@ -22,11 +22,12 @@ func TestRollupReadAndResume(t *testing.T) {
 	now := time.Now().In(loc)
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
 	start := today.AddDate(0, 0, -29)
-	seed := func(n int, offset int64, at time.Time, robot int) {
+	seed := func(n int, offset int64, at time.Time) {
 		t.Helper()
-		_, err := db.Exec(fmt.Sprintf(`INSERT INTO page_views(site_id,event_id,page_view_id,session_id,visitor_key,event_time,path,host,source_type,browser,ip_hash,ip_address,ip_version,is_robot)
-			SELECT ?,seq+?,seq+?,0,'v',?,IF(seq%%2=0,'/SHARED','/shared'),'test.invalid','direct',IF(seq%%2=0,'Alpha','Beta'),'unused',
-			IF(seq%%3=0,'192.0.2.1','192.0.2.2'),4,? FROM seq_1_to_%d`, n), site, offset, offset, at.UTC(), robot)
+		_, err := db.Exec(fmt.Sprintf(`INSERT INTO spider_events(site_id,event_id,event_time,browser,path_hash,ip_hash)
+			SELECT ?,UNHEX(SHA2(CONCAT('event-',seq+? ),256)),?,IF(seq%%2=0,'Alpha','Beta'),
+			UNHEX(SHA2('/shared',256)),
+			UNHEX(SHA2(IF(seq%%3=0,'192.0.2.1','192.0.2.2'),256)) FROM seq_1_to_%d`, n), site, offset, at.UTC())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -45,8 +46,7 @@ func TestRollupReadAndResume(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	seed(batchSize+17, 0, start.Add(time.Hour), 1)
-	seed(8, 2000, start, 0)
+	seed(batchSize+17, 0, start.Add(time.Hour))
 	if _, _, err := read(loc); !errors.Is(err, ErrBuilding) {
 		t.Fatalf("unbounded/backfill response: %v", err)
 	}
@@ -55,7 +55,7 @@ func TestRollupReadAndResume(t *testing.T) {
 	if err != nil || len(rows) != 2 || total.Crawls != batchSize+17 || total.Pages != 1 || total.IPs != 2 {
 		t.Fatalf("summary plus tail %+v %v %v", total, rows, err)
 	}
-	seed(5, 3000, today.Add(time.Minute), 1)
+	seed(5, 3000, today.Add(time.Minute))
 	step()
 	step()
 	step()
@@ -80,7 +80,7 @@ func TestRollupReadAndResume(t *testing.T) {
 	if err = db.QueryRow("SELECT zone FROM spider_rollup_state WHERE site_id=?", site).Scan(&zone); err != nil || zone != "UTC" {
 		t.Fatal("zone rebuild", zone, err)
 	}
-	seed(tailLimit+10, 4000, today, 1)
+	seed(tailLimit+10, 4000, today)
 	stale, _, err := read(time.UTC)
 	if err != nil || stale.LastComplete.IsZero() || stale.Crawls == 0 {
 		t.Fatal("published summary lost during burst", stale, err)
@@ -108,8 +108,8 @@ func TestRollupReadAndResume(t *testing.T) {
 func TestSealWaitsForEarlierUncommittedPage(t *testing.T) {
 	db, site := fixture(t)
 	ctx := t.Context()
-	const insert = `INSERT INTO page_views(site_id,event_id,page_view_id,session_id,visitor_key,event_time,path,host,source_type,browser,ip_hash,ip_version,is_robot)
-		VALUES(?,?,?,0,'v',UTC_TIMESTAMP(3),'/','test.invalid','direct','bot','',4,1)`
+	const insert = `INSERT INTO spider_events(site_id,event_id,event_time,browser,path_hash,ip_hash)
+		VALUES(?,UNHEX(SHA2(?,256)),UTC_TIMESTAMP(3),'bot',UNHEX(SHA2('/',256)),'')`
 	first, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -119,10 +119,10 @@ func TestSealWaitsForEarlierUncommittedPage(t *testing.T) {
 	if err := first.QueryRowContext(ctx, "SELECT id FROM sites WHERE id=? LOCK IN SHARE MODE", site).Scan(&id); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := first.ExecContext(ctx, insert, site, "lower", "lower"); err != nil {
+	if _, err := first.ExecContext(ctx, insert, site, "lower"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.ExecContext(ctx, insert, site, "higher", "higher"); err != nil {
+	if _, err := db.ExecContext(ctx, insert, site, "higher"); err != nil {
 		t.Fatal(err)
 	}
 	blocked, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
@@ -167,7 +167,7 @@ func fixture(t *testing.T) (*sql.DB, int64) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		for _, table := range strings.Fields("spider_rollup_state spider_daily spider_words spider_members page_views") {
+		for _, table := range strings.Fields("spider_rollup_state spider_daily spider_words spider_members spider_events") {
 			if _, err := db.Exec("DELETE FROM "+table+" WHERE site_id=?", id); err != nil {
 				t.Error(err)
 			}
@@ -191,10 +191,11 @@ func TestSpiderBitmapMatchesDistinct(t *testing.T) {
 		count = 131072
 	}
 	seed := func(n, offset int) {
-		q := fmt.Sprintf(`INSERT INTO page_views(site_id,event_id,page_view_id,session_id,visitor_key,event_time,path,host,source_type,browser,ip_hash,ip_address,ip_version,is_robot)
-			SELECT ?,seq+?,seq+?,0,'v',TIMESTAMPADD(DAY,seq%%30,?),CONCAT('/p/',seq%%701),'test.invalid','direct',
-			CONCAT('bot',seq%%7),'',CONCAT('192.0.',(seq DIV 256)%%2,'.',seq%%255),4,1 FROM seq_1_to_%d`, n)
-		if _, err := db.Exec(q, site, offset, offset, start.UTC()); err != nil {
+		q := fmt.Sprintf(`INSERT INTO spider_events(site_id,event_id,event_time,browser,path_hash,ip_hash)
+			SELECT ?,UNHEX(SHA2(CONCAT('event-',seq+?),256)),TIMESTAMPADD(DAY,seq%%30,?),CONCAT('bot',seq%%7),
+			UNHEX(SHA2(CONCAT('/p/',seq%%701),256)),
+			UNHEX(SHA2(CONCAT('192.0.',(seq DIV 256)%%2,'.',seq%%255),256)) FROM seq_1_to_%d`, n)
+		if _, err := db.Exec(q, site, offset, start.UTC()); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -223,8 +224,8 @@ func TestSpiderBitmapMatchesDistinct(t *testing.T) {
 			tx.Rollback()
 			t.Fatal(err)
 		}
-		check, err := tx.QueryContext(ctx, `SELECT browser,COUNT(*),COUNT(DISTINCT path),COUNT(DISTINCT IF(event_time>=?,ip_address,NULL)) FROM page_views
-			WHERE site_id=? AND is_robot=1 AND event_time>=? AND event_time<? GROUP BY browser WITH ROLLUP`, cut.UTC(), site, begin.UTC(), end.UTC())
+		check, err := tx.QueryContext(ctx, `SELECT browser,COUNT(*),COUNT(DISTINCT path_hash),COUNT(DISTINCT IF(event_time>=?,ip_hash,NULL)) FROM spider_events
+			WHERE site_id=? AND event_time>=? AND event_time<? GROUP BY browser WITH ROLLUP`, cut.UTC(), site, begin.UTC(), end.UTC())
 		if err != nil {
 			tx.Rollback()
 			t.Fatal(err)

@@ -70,7 +70,7 @@ func TestSiteDataClearAndHardDelete(t *testing.T) {
 	// 在独占测试库中让首次进度写入失败，随后重试同一个清空任务。
 	tables := []string{
 		"metric_identity_days", "metric_identity_hours", "site_metric_identity_coverage", "dimension_identity_days", "page_leave_events",
-		"visitor_first_seen", "ip_sketches", "daily_metrics", "hourly_metrics", "dimension_daily",
+		"spider_events", "visitor_first_seen", "ip_sketches", "daily_metrics", "hourly_metrics", "dimension_daily",
 		"ip_dimensions", "page_views", "sessions", "spider_daily", "spider_members", "spider_words", "spider_rollup_state",
 	}
 	countRows := func(table string) int64 {

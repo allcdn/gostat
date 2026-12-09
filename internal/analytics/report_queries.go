@@ -82,7 +82,7 @@ func (s *Store) loadSummary(ctx context.Context, filter resolvedFilter, classify
 
 func (s *Store) fillSummary(ctx context.Context, report *Report, filter resolvedFilter) error {
 	filter.ReportType = report.Type
-	summary, err := s.loadSummary(ctx, filter, true)
+	summary, err := s.loadSummary(ctx, filter, !s.hllOnly && cohortSeries(report.Type))
 	if err == nil {
 		report.Summary, report.Coverage = summary, *summary.Coverage
 		if summary.Coverage.Accuracy == "unavailable" {
@@ -97,7 +97,7 @@ func (s *Store) fillSummary(ctx context.Context, report *Report, filter resolved
 }
 
 func cohortSeries(kind string) bool {
-	return kind == ReportVisitor || kind == ReportOverview || kind == ReportTrend
+	return kind == ReportVisitor || kind == ReportOverview
 }
 
 func comparisonRange(filter resolvedFilter) (resolvedFilter, bool, error) {
@@ -223,7 +223,7 @@ func (s *Store) loadSeries(ctx context.Context, filter resolvedFilter, report *R
 		})
 	}
 	load := func(r resolvedFilter) ([]SeriesPoint, error) {
-		classify := cohortSeries(r.ReportType) || width > 1
+		classify := !s.hllOnly && (cohortSeries(r.ReportType) || width > 1)
 		if len(filters) > 1 || naturalDays(r.StartAt, r.EndDate) <= width {
 			b, err := s.scopedSummary(ctx, r, r.StartAt, r.EndAt, filters, true)
 			if err != nil || b.Coverage.Accuracy == "unavailable" || !b.Coverage.End.After(b.Coverage.Start) {
@@ -356,15 +356,17 @@ func (s *Store) hourlySeries(ctx context.Context, filter resolvedFilter) ([]Seri
 		point.Start = start.UTC()
 		point.End = point.Start.Add(time.Hour)
 		point.Coverage = &Coverage{Start: point.Start, End: point.End, State: "partial", Accuracy: "estimated", Reason: "legacy_hour"}
-		if applied.Valid && !point.Start.Before(applied.Time) {
+		if !s.hllOnly && applied.Valid && !point.Start.Before(applied.Time) {
 			point.Coverage.State, point.Coverage.Accuracy, point.Coverage.Reason = "complete", "exact", ""
+		} else {
+			point.Coverage.Accuracy, point.Coverage.Reason = "estimated", "hll_estimate"
 		}
 		points = append(points, point)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	classify := cohortSeries(filter.ReportType)
+	classify := !s.hllOnly && (filter.ReportType == ReportTrend || cohortSeries(filter.ReportType))
 	if classify && len(points) > 0 && applied.Valid {
 		if err := s.hourlyCohorts(ctx, filter, hours, points); err != nil {
 			return nil, err
@@ -427,6 +429,15 @@ func (s *Store) dimensionRows(
 			return out, total, err
 		}
 	}
+	if s.hllOnly {
+		out, err := s.hllDimensionRows(ctx, resolved, dimensions, filters, column, direction, limit, offset)
+		if err != nil {
+			return nil, Summary{}, err
+		}
+		s.formatPathRows(out)
+		s.applyRowShares(out, total, filter.Metric)
+		return out, total, nil
+	}
 	if len(filters) == 1 && filters[0].encodedTextKey() != "" {
 		// 当前维度就是筛选条件；摘要已经对不同存储键的成员做过统一去重。
 		out := []ReportRow{}
@@ -478,14 +489,55 @@ func (s *Store) dimensionRows(
 	return out, total, nil
 }
 
+func (s *Store) hllDimensionRows(ctx context.Context, r resolvedFilter, dimensions []string, filters []dimensionFilter, column, direction string, limit, offset int) ([]ReportRow, error) {
+	marks := strings.TrimSuffix(strings.Repeat("?,", len(dimensions)), ",")
+	where := "d.site_id=? AND d.bucket_date>=? AND d.bucket_date<? AND d.dimension IN (" + marks + ")"
+	args := []any{r.SiteID, r.StartAt.Format(dateLayout), r.EndAt.Format(dateLayout)}
+	for _, dimension := range dimensions {
+		args = append(args, dimension)
+	}
+	for _, filter := range filters {
+		where += " AND d.dimension_hash=UNHEX(SHA2(?,256))"
+		args = append(args, filter.Value)
+	}
+	order := map[string]string{
+		"pv": "SUM(d.pv)", "uv": "MAX(d.uv)", "ip": "MAX(d.ip)", "visits": "SUM(d.visits)",
+		"dimension_key": "d.dimension_key", "label": "MAX(d.label)", "entry_path": "d.dimension_key",
+	}[column]
+	if order == "" {
+		order = "SUM(d.visits)"
+	}
+	query := `SELECT d.dimension,d.dimension_key,MAX(d.label),SUM(d.pv),MAX(d.uv),MAX(d.ip),SUM(d.visits),0
+		FROM dimension_daily d WHERE ` + where +
+		` GROUP BY d.dimension,d.dimension_hash,d.dimension_key ORDER BY ` + order + ` ` + direction +
+		`,d.dimension ASC,d.dimension_key ASC LIMIT ? OFFSET ?`
+	args = append(args, limit, offset)
+	rows, err := s.reader().QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("load HLL dimensions: %w", err)
+	}
+	defer rows.Close()
+	out := make([]ReportRow, 0, limit)
+	for rows.Next() {
+		var row ReportRow
+		var reconciled int
+		if err := rows.Scan(&row.Dimension, &row.Key, &row.Label, &row.PV, &row.UV, &row.IP, &row.Visits, &reconciled); err != nil {
+			return nil, err
+		}
+		row.Accuracy = "estimated"
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) buildRankQuery(ctx context.Context, r resolvedFilter, dimensions []string, filters []dimensionFilter, column, order string, limit, offset int, multi bool) (string, []any, error) {
 	var small bool
 	if multi && len(dimensions) == 1 && len(filters) == 0 && (limit == 0 || column == "uv" || column == "ip") {
 		// 只探测日汇总，读到上限即采用大榜算法。并发写入即使改变分组数，也只影响计划选择。
 		const maxRows, maxKeys = 512, 16
 		err := s.reader().QueryRowContext(ctx, requestedDates+`
-			SELECT COUNT(*)<=? AND COUNT(DISTINCT dimension_key)<=? FROM (
-				SELECT d.dimension_key FROM dates STRAIGHT_JOIN dimension_daily d
+			SELECT COUNT(*)<=? AND COUNT(DISTINCT dimension_hash)<=? FROM (
+				SELECT d.dimension_hash FROM dates STRAIGHT_JOIN dimension_daily d
 					ON d.site_id=? AND d.bucket_date=dates.dt AND d.dimension=? LIMIT ?) sample`,
 			r.StartAt.Format(dateLayout), r.EndAt.Format(dateLayout), maxRows, maxKeys, r.SiteID, dimensions[0], maxRows+1).Scan(&small)
 		if err != nil {
@@ -511,18 +563,18 @@ func rankQuery(r resolvedFilter, dimensions []string, filters []dimensionFilter,
 	}
 	memberFilter := ""
 	for _, item := range filters {
-		where += " AND d.dimension_key=?"
+		where += " AND d.dimension_hash=UNHEX(SHA2(?,256))"
 		memberFilter += " AND i.dimension_hash=UNHEX(SHA2(?,256))"
 		args = append(args, item.Value)
 	}
 	fields := `SELECT d.dimension,d.dimension_key,MAX(d.label) label,SUM(d.pv) pv,SUM(d.visits) visits,
-		MAX(d.uv) max_uv,MAX(d.ip) max_ip,SUM(d.uv) visitor_days,SUM(d.ip) ip_days`
+		MAX(d.uv) max_uv,MAX(d.ip) max_ip,SUM(d.uv) visitor_days,SUM(d.ip) ip_days,d.dimension_hash`
 	source := "dimension_daily d"
 	singleKey := len(dimensions) == 1 && len(filters) > 0
 	if small || (multi && singleKey && limit > 0) {
 		source = "dates STRAIGHT_JOIN dimension_daily d ON d.bucket_date=dates.dt"
 	}
-	group := " FROM " + source + " WHERE " + where + " GROUP BY d.dimension,d.dimension_key"
+	group := " FROM " + source + " WHERE " + where + " GROUP BY d.dimension,d.dimension_hash,d.dimension_key"
 	if !multi {
 		query := "SELECT dimension,dimension_key,label,pv,max_uv AS uv,max_ip AS ip,visits,0 AS reconciled FROM (" + fields + group + ") a"
 		if limit > 0 {
@@ -531,7 +583,7 @@ func rankQuery(r resolvedFilter, dimensions []string, filters []dimensionFilter,
 		}
 		return query, args
 	}
-	daily := fields + `,CONVERT(d.dimension USING ascii) fact_dimension,UNHEX(SHA2(d.dimension_key,256)) dimension_hash` + group
+	daily := fields + `,CONVERT(d.dimension USING ascii) fact_dimension` + group
 	if small {
 		query := requestedDates + ", daily AS (" + daily + `) SELECT a.dimension,a.dimension_key,a.label,a.pv,
 			GREATEST(a.max_uv,v.identities) uv,GREATEST(a.max_ip,p.identities) ip,a.visits,
@@ -684,7 +736,7 @@ func (s *Store) reportSourceRows(ctx context.Context, filter Filter, resolved re
 			return nil, err
 		}
 		// 有筛选条件时，联合维度查询会自行核验并读取明细。
-		if len(filters) == 0 {
+		if len(filters) == 0 && !s.hllOnly {
 			return s.searchEngineRows(ctx, filter, resolved, report)
 		}
 	}
@@ -792,6 +844,14 @@ func (s *Store) landingRows(ctx context.Context, filter Filter, resolved resolve
 	filters, err := activeDimensionFilters(filter)
 	if err != nil {
 		return nil, err
+	}
+	if s.hllOnly {
+		out, err := s.hllDimensionRows(ctx, resolved, []string{"entry_path"}, filters, column, direction, limit, offset)
+		if err != nil {
+			return nil, err
+		}
+		s.formatPathRows(out)
+		return out, nil
 	}
 	query := `SELECT s.entry_path,COUNT(*) visits,COUNT(DISTINCT s.visitor_key) uv,COUNT(DISTINCT NULLIF(s.ip_hash,'')) ip,
 		COALESCE(SUM(s.page_views),0) pv`
@@ -904,6 +964,9 @@ func percentChange(current, previous int64) float64 {
 
 // Realtime 返回有界的活动明细表和摘要。它刻意避免无界扫描，并使用会话时间索引。
 func (s *Store) Realtime(ctx context.Context, filter Filter) (Report, error) {
+	if s != nil && s.hot != nil {
+		return s.hotRealtimeReport(ctx, filter)
+	}
 	if s == nil || s.db == nil {
 		return Report{}, ErrNilDatabase
 	}
@@ -1046,6 +1109,9 @@ func (s *Store) Realtime(ctx context.Context, filter Filter) (Report, error) {
 // Visits 使用稳定游标返回历史会话，游标基于最近一次服务端接收的活动和数据库 ID。
 // 这种方式可避免偏移量扫描和计数查询。
 func (s *Store) Visits(ctx context.Context, filter Filter) (Report, error) {
+	if s != nil && s.hot != nil {
+		return s.hotVisitsReport(ctx, filter)
+	}
 	if s == nil || s.db == nil {
 		return Report{}, ErrNilDatabase
 	}
@@ -1494,6 +1560,9 @@ func (s *Store) Region(ctx context.Context, filter Filter) (Report, error) {
 // Journey 使用页面浏览数据展示有界的页面间跳转次数。
 // 这是路径报表，不是完整会话回放或无界序列导出。
 func (s *Store) Journey(ctx context.Context, filter Filter) (Report, error) {
+	if s != nil && s.hot != nil {
+		return s.hotJourneyReport(ctx, filter)
+	}
 	if s == nil || s.db == nil {
 		return Report{}, ErrNilDatabase
 	}
@@ -1530,12 +1599,12 @@ func (s *Store) Journey(ctx context.Context, filter Filter) (Report, error) {
 	if len(filters) == 0 {
 		// 窗口内按会话一次定位前页；仅每个会话的首条记录需要检查窗口开始之前的历史。
 		query = `WITH timeline AS (
-			SELECT p.id,p.session_id,LAG(p.id) OVER (PARTITION BY p.session_id ORDER BY p.event_time,p.id) previous_id
+			SELECT p.id,p.site_id,p.session_id,LAG(p.id) OVER (PARTITION BY p.site_id,p.session_id ORDER BY p.event_time,p.id) previous_id
 			FROM page_views p` + where + `)
-			SELECT COALESCE(prev.path,''),p.path,COUNT(*) FROM timeline t JOIN page_views p ON p.id=t.id
+			SELECT COALESCE(prev.path,''),p.path,COUNT(*) FROM timeline t JOIN page_views p ON p.id=t.id AND p.site_id=t.site_id
 			LEFT JOIN page_views prev ON prev.id=COALESCE(t.previous_id,(
 				SELECT p2.id FROM page_views p2 WHERE p2.site_id=? AND p2.session_id=t.session_id
-				AND p2.is_robot=0 AND p2.event_time<? ORDER BY p2.event_time DESC,p2.id DESC LIMIT 1))`
+				AND p2.is_robot=0 AND p2.event_time<? ORDER BY p2.event_time DESC,p2.id DESC LIMIT 1)) AND prev.site_id=p.site_id`
 		args = append(args, filter.SiteID, resolved.StartAt.UTC())
 	} else {
 		if err := s.requireDetail(ctx, resolved, resolved.StartAt, resolved.EndAt); err != nil {
@@ -1545,7 +1614,7 @@ func (s *Store) Journey(ctx context.Context, filter Filter) (Report, error) {
 		query = `SELECT COALESCE(prev.path,''),p.path,COUNT(*)` + detailJoins + `
 			LEFT JOIN page_views prev ON prev.id=(SELECT p2.id FROM page_views p2 WHERE p2.site_id=p.site_id
 				AND p2.session_id=p.session_id AND p2.is_robot=0 AND (p2.event_time<p.event_time OR (p2.event_time=p.event_time AND p2.id<p.id))
-				ORDER BY p2.event_time DESC,p2.id DESC LIMIT 1)` + where
+				ORDER BY p2.event_time DESC,p2.id DESC LIMIT 1) AND prev.site_id=p.site_id` + where
 	}
 	query += " GROUP BY prev.path,p.path ORDER BY COUNT(*) DESC,p.path,prev.path LIMIT ? OFFSET ?"
 	rows, err := s.reader().QueryContext(ctx, query, append(args, limit, offset)...)
@@ -1632,6 +1701,9 @@ func (s *Store) DimensionReport(ctx context.Context, kind string, filter Filter)
 }
 
 func (s *Store) IPReport(ctx context.Context, filter Filter) (Report, error) {
+	if s != nil && s.hot != nil {
+		return s.hotIPReport(ctx, filter)
+	}
 	if s == nil || s.db == nil {
 		return Report{}, ErrNilDatabase
 	}
@@ -1743,6 +1815,9 @@ func validateIPReportFilter(raw string) (string, error) {
 }
 
 func (s *Store) SpiderReport(ctx context.Context, filter Filter) (Report, error) {
+	if s != nil && s.hot != nil {
+		return s.hotSpiderReport(ctx, filter)
+	}
 	if s == nil || s.db == nil {
 		return Report{}, ErrNilDatabase
 	}
@@ -1843,6 +1918,9 @@ func (s *Store) Visitor(ctx context.Context, filter Filter) (Report, error) {
 
 // loyaltyReport 按所选周期内的访问会话数为访客分桶。
 func (s *Store) loyaltyReport(ctx context.Context, filter Filter) (Report, error) {
+	if s != nil && s.hot != nil {
+		return s.hotLoyaltyReport(ctx, filter)
+	}
 	if s == nil || s.db == nil {
 		return Report{}, ErrNilDatabase
 	}
@@ -1903,6 +1981,9 @@ func (s *Store) loyaltyReport(ctx context.Context, filter Filter) (Report, error
 
 // activityReport 按所选周期内产生访问的本地自然日数为访客分桶。
 func (s *Store) activityReport(ctx context.Context, filter Filter) (Report, error) {
+	if s != nil && s.hot != nil {
+		return s.hotActivityReport(ctx, filter)
+	}
 	if s == nil || s.db == nil {
 		return Report{}, ErrNilDatabase
 	}
@@ -2043,6 +2124,9 @@ func (s *Store) Source(ctx context.Context, filter Filter) (Report, error) {
 
 // recentSearchReport 按会话入口时间返回最近可识别的搜索访问。
 func (s *Store) recentSearchReport(ctx context.Context, filter Filter) (Report, error) {
+	if s != nil && s.hot != nil {
+		return s.hotRecentSearchReport(ctx, filter)
+	}
 	if s == nil || s.db == nil {
 		return Report{}, ErrNilDatabase
 	}

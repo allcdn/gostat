@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	readCount = 4 // 四个 15 秒处理器可在 2 分钟可见性超时内完成。
+	readCount = 32 // Redis 热聚合单事件为一次 Lua 调用，批量读取可摊薄调度开销。
 	scanCount = 64
 
 	// 旧版工作器会将此 PEL 所有者识别为一次已完成的失败。

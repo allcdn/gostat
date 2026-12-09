@@ -29,7 +29,7 @@ func (s *Store) searchCoverage(ctx context.Context, r resolvedFilter) (searchCov
 		SELECT dates.dt,COALESCE(d.pv,0),COALESCE((SELECT SUM(e.pv) FROM dimension_daily e
 			WHERE e.site_id=? AND e.bucket_date=dates.dt AND e.dimension='search_engine'),0)
 		FROM dates LEFT JOIN dimension_daily d ON d.site_id=? AND d.bucket_date=dates.dt
-			AND d.dimension='source_type' AND d.dimension_key='search'`,
+			AND d.dimension='source_type' AND d.dimension_hash=UNHEX(SHA2('search',256))`,
 		r.StartAt.Format(dateLayout), r.EndAt.Format(dateLayout), r.SiteID, r.SiteID)
 	if err != nil {
 		return searchCoverage{}, err
@@ -96,7 +96,7 @@ func (s *Store) recoverEngineRows(ctx context.Context, filter Filter, r resolved
 		for _, day := range c.clean {
 			args = append(args, day)
 		}
-		good := `SELECT d.site_id,d.bucket_date,d.label,UNHEX(SHA2(d.dimension_key,256)) hash,d.pv,d.uv,d.ip,d.visits
+		good := `SELECT d.site_id,d.bucket_date,d.label,d.dimension_hash hash,d.pv,d.uv,d.ip,d.visits
 			FROM dimension_daily d WHERE d.site_id=? AND d.bucket_date IN (` + marks + `) AND d.dimension='search_engine'`
 		const member = ` FROM dimension_identity_days i FORCE INDEX (PRIMARY) WHERE i.site_id=g.site_id AND i.bucket_date=g.bucket_date
 			AND i.dimension='search_engine' AND i.dimension_hash=g.hash`

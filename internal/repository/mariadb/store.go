@@ -250,6 +250,25 @@ func (s *Store) SiteByPublicKey(ctx context.Context, key string) (domain.Site, e
 	return scanSite(row)
 }
 
+// AllSiteConfigs 供后台预热 Redis 站点目录，不进入采集请求路径。
+func (s *Store) AllSiteConfigs(ctx context.Context) ([]domain.Site, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id,name,domain,timezone,public_key,analytics_epoch,clearing_at,created_at,updated_at
+		FROM sites ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var sites []domain.Site
+	for rows.Next() {
+		site, err := scanSite(rows)
+		if err != nil {
+			return nil, err
+		}
+		sites = append(sites, site)
+	}
+	return sites, rows.Err()
+}
+
 func (s *Store) PublicKeyExists(ctx context.Context, key string) (bool, error) {
 	var n int
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sites WHERE public_key=?`, key).Scan(&n)

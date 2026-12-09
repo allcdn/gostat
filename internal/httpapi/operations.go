@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -49,6 +50,11 @@ func (s *Server) updateSite(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	if s.Queue != nil {
+		if err := s.Queue.PutSite(r.Context(), site); err != nil {
+			slog.WarnContext(r.Context(), "site cache refresh failed after update", "site_id", site.ID, "error", err)
+		}
+	}
 	s.ReportCache.Purge(r.Context(), site.ID)
 	s.Store.Audit(r.Context(), u.ID, "site.update", "site", site.ID, "")
 	writeJSON(w, http.StatusOK, site)
@@ -74,6 +80,11 @@ func (s *Server) rotateSiteKey(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	if s.Queue != nil {
+		if err := s.Queue.PutSite(r.Context(), site); err != nil {
+			slog.WarnContext(r.Context(), "site cache refresh failed after key rotation", "site_id", site.ID, "error", err)
+		}
+	}
 	s.ReportCache.Purge(r.Context(), siteID)
 	s.Store.Audit(r.Context(), userFrom(r).ID, "site.key.rotate", "site", siteID, "")
 	writeJSON(w, http.StatusOK, site)
@@ -85,6 +96,15 @@ func (s *Server) deleteSite(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, http.StatusBadRequest, "invalid_site", "站点参数无效")
 		return
 	}
+	site, err := s.Store.SiteForUser(r.Context(), userFrom(r).ID, siteID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			jsonError(w, http.StatusNotFound, "site_not_found", "站点不存在")
+		} else {
+			jsonError(w, http.StatusInternalServerError, "site_delete_failed", "站点删除失败")
+		}
+		return
+	}
 	if err := s.Store.HardDeleteSite(r.Context(), userFrom(r).ID, siteID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			jsonError(w, http.StatusNotFound, "site_not_found", "站点不存在")
@@ -92,6 +112,9 @@ func (s *Server) deleteSite(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, http.StatusInternalServerError, "site_delete_failed", "站点删除失败")
 		}
 		return
+	}
+	if s.Queue != nil {
+		_ = s.Queue.PurgeSite(r.Context(), site.PublicKey, site.ID)
 	}
 	s.ReportCache.Purge(r.Context(), siteID)
 	s.Store.Audit(r.Context(), userFrom(r).ID, "site.delete", "site", siteID, "")
@@ -136,6 +159,9 @@ func (s *Server) clearSiteData(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, http.StatusInternalServerError, "site_clear_failed", "站点数据清空失败")
 		}
 		return
+	}
+	if s.Queue != nil {
+		_ = s.Queue.PurgeSite(r.Context(), site.PublicKey, site.ID)
 	}
 	s.ReportCache.Purge(r.Context(), siteID)
 	s.Store.Audit(r.Context(), u.ID, "site.data.clear.request", "site", siteID, "")

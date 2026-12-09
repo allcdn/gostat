@@ -104,8 +104,9 @@ SELECT setting_value FROM app_settings WHERE setting_key='deployment_admin_user_
 - 已识别机器人的 `page_leave` 不进入采集队列；升级前已入队的机器人离开事件会被直接确认，启动时还会定向清理 `event_name=page_leave`、`is_robot=true`、`_error_code=page_view_missing` 的历史死信。其他真实访客离开事件和其他失败原因不受影响。
 - 只读检查最近死信：`redis-cli XREVRANGE '{gostat:events}:dead' + - COUNT 20`。死信可能包含站点业务字段，不要输出到公开日志；重新投递前必须先确认原因和修复状态。
 - `appendfsync everysec` 下，HTTP `204` 只表示 Redis 接收事件，断电可能丢失尚未刷盘的数据。
-- 历史趋势读取聚合和身份事实；实时、访问明细、IP、蜘蛛和部分交叉筛选读取明细。响应慢时检查 readiness、慢查询、日期范围和 Stream 积压。
-- 数据库迁移使用 `GET_LOCK('gostat_migrate')` 防止多实例并发执行。
+- 历史趋势读取 MariaDB 日/小时/维度聚合和每日 HLL 估算；实时、访问明细、最近搜索和当前蜘蛛读取 Redis 热键。响应慢时检查 readiness、慢查询、日期范围、Redis 内存和 Stream 积压。
+- Redis 热聚合模式必须开启 AOF；MariaDB Flusher 每 `GOSTAT_REDIS_FLUSH_INTERVAL` 覆盖聚合，失败时保留脏索引重试，不要手工清空 Redis 来“修复”报表。
+- 数据库迁移使用 `GET_LOCK('gostat_schema_migrations')` 防止多实例并发执行，日分区补建使用 `GET_LOCK('gostat_partition_maintenance')`。运行日志出现分区检查告警时，`pMAXVALUE` 仍会接住写入；恢复数据库权限或锁等待后，每日任务会继续补建。
 
 ## 上线验收
 
@@ -117,6 +118,7 @@ SELECT setting_value FROM app_settings WHERE setting_key='deployment_admin_user_
 - [ ] 验证公网 `/metrics` 返回 `403`，本机令牌可以抓取。
 - [ ] 配置数据库和 Redis 网络边界、持久化、告警、日志轮转及进程存活检查。
 - [ ] 验证 IP 库更新、站点创建、统计代码、真实页面访问和报表数据。
+- [ ] 查询 `information_schema.PARTITIONS`，确认未来 32 天日分区存在，时间表使用 `RANGE COLUMNS` 且没有站点子分区，`page_views` 和 `sessions` 为 32 个站点哈希分区，`pMAXVALUE` 没有异常积压。
 
 正式切流还需要完成：
 

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"gostat/internal/repository/mariadb"
+	"gostat/internal/spiderstats"
 )
 
 func TestReportIdentityPeriods(t *testing.T) {
@@ -179,10 +180,11 @@ func TestReportIdentityPeriods(t *testing.T) {
 		if empty.Spider == nil || *empty.Spider != (SpiderSummary{}) || len(empty.Rows) != 0 {
 			t.Fatalf("unexpected empty spider report: %+v", empty.Spider)
 		}
-		exec(`INSERT INTO page_views(site_id,event_id,page_view_id,session_id,visitor_key,event_time,path,host,source_type,browser,ip_hash,ip_address,ip_version,is_robot)
-			SELECT ?,seq,seq,0,'spider',?,IF(seq=1,'/first','/shared'),'test.invalid','direct',
-				CASE seq WHEN 1 THEN '' WHEN 102 THEN 'bot-002' ELSE CONCAT('bot-',LPAD(seq,3,'0')) END,'ip','192.0.2.2',4,seq<=102
-			FROM seq_1_to_103`, f.SiteID, day.UTC())
+		exec(`INSERT INTO spider_events(site_id,event_id,event_time,browser,path_hash,ip_hash)
+			SELECT ?,UNHEX(SHA2(seq,256)),?,
+				CASE seq WHEN 1 THEN '' WHEN 102 THEN 'bot-002' ELSE CONCAT('bot-',LPAD(seq,3,'0')) END,
+				UNHEX(SHA2(IF(seq=1,'/first','/shared'),256)),UNHEX(SHA2('192.0.2.2',256))
+			FROM seq_1_to_102`, f.SiteID, day.UTC())
 		r := run(t, ReportSpider, f)
 		want := SpiderSummary{CrawlerTypes: 101, CrawlCount: 102, CrawlPages: 2, CrawlerIPs: 1}
 		if r.Spider == nil || *r.Spider != want || len(r.Rows) != 100 || r.Rows[0].Label != "bot-002" ||
@@ -266,8 +268,8 @@ func TestReportIdentityPeriods(t *testing.T) {
 				{next, "b", 2, []string{"three", "four"}, []string{"shared"}},
 			} {
 				date := fact.date.Format(dateLayout)
-				exec(`INSERT INTO dimension_daily(site_id,bucket_date,dimension,dimension_key,label,pv,uv,ip,visits,updated_at)
-					VALUES(?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP())`, id, date, dim, fact.key, fact.key, fact.pv, len(fact.visitors), len(fact.ips), fact.pv)
+				exec(`INSERT INTO dimension_daily(site_id,bucket_date,dimension,dimension_hash,dimension_key,label,pv,uv,ip,visits,updated_at)
+					VALUES(?,?,?,UNHEX(SHA2(?,256)),?,?,?,?,?,?,UTC_TIMESTAMP())`, id, date, dim, fact.key, fact.key, fact.key, fact.pv, len(fact.visitors), len(fact.ips), fact.pv)
 				for _, members := range []struct {
 					kind string
 					keys []string
@@ -279,8 +281,8 @@ func TestReportIdentityPeriods(t *testing.T) {
 				}
 			}
 			// 旧键只有日汇总，UV 和 IP 都应参与排名。
-			exec(`INSERT INTO dimension_daily(site_id,bucket_date,dimension,dimension_key,label,pv,uv,ip,visits,updated_at)
-				VALUES(?,?,?,'c','c',5,3,2,5,UTC_TIMESTAMP())`, id, day.Format(dateLayout), dim)
+			exec(`INSERT INTO dimension_daily(site_id,bucket_date,dimension,dimension_hash,dimension_key,label,pv,uv,ip,visits,updated_at)
+				VALUES(?,?,?,UNHEX(SHA2('c',256)),'c','c',5,3,2,5,UTC_TIMESTAMP())`, id, day.Format(dateLayout), dim)
 		}
 		type ranked struct {
 			key, accuracy      string
@@ -322,8 +324,8 @@ func TestReportIdentityPeriods(t *testing.T) {
 			assertRow([]string{dim}, "ip", "desc", 1, "", partial)
 			assertRow([]string{dim}, "uv", "asc", 1, "", partial)
 			// 超过探测上限后切换为大榜查询，仍需在分页前纳入旧键和缺失的成员。
-			exec(`INSERT INTO dimension_daily(site_id,bucket_date,dimension,dimension_key,label,pv,uv,ip,visits,updated_at)
-				SELECT ?,?,?,CONCAT('other-',seq),'other',1,1,1,1,UTC_TIMESTAMP() FROM seq_1_to_520`,
+			exec(`INSERT INTO dimension_daily(site_id,bucket_date,dimension,dimension_hash,dimension_key,label,pv,uv,ip,visits,updated_at)
+				SELECT ?,?,?,UNHEX(SHA2(CONCAT('other-',seq),256)),CONCAT('other-',seq),'other',1,1,1,1,UTC_TIMESTAMP() FROM seq_1_to_520`,
 				id, day.Format(dateLayout), dim)
 			assertRow([]string{dim}, "uv", "desc", 1, "", second)
 			assertRow([]string{dim}, "uv", "desc", 2, "", legacy)
@@ -621,9 +623,9 @@ func TestReportIdentityPeriods(t *testing.T) {
 		exec(`UPDATE dimension_identity_days i JOIN dimension_daily d ON d.site_id=i.site_id AND d.bucket_date=i.bucket_date
 			AND d.dimension='region' AND i.dimension='region' AND i.dimension_hash=UNHEX(SHA2(d.dimension_key,256))
 			SET i.dimension_hash=UNHEX(SHA2(d.label,256)) WHERE i.site_id=? AND i.bucket_date=?`, f.SiteID, f.Start)
-		exec(`UPDATE dimension_daily SET dimension_key=label WHERE site_id=? AND bucket_date=? AND dimension='region'`, f.SiteID, f.Start)
-		exec(`INSERT INTO dimension_daily(site_id,bucket_date,dimension,dimension_key,label,pv,uv,ip,visits,updated_at)
-			VALUES(?,?,'region',?,?,1,1,1,1,UTC_TIMESTAMP(3))`, f.SiteID, f.End, f.Region, f.Region)
+		exec(`UPDATE dimension_daily SET dimension_key=label,dimension_hash=UNHEX(SHA2(label,256)) WHERE site_id=? AND bucket_date=? AND dimension='region'`, f.SiteID, f.Start)
+		exec(`INSERT INTO dimension_daily(site_id,bucket_date,dimension,dimension_hash,dimension_key,label,pv,uv,ip,visits,updated_at)
+			VALUES(?,?,'region',UNHEX(SHA2(?,256)),?,?,1,1,1,1,UTC_TIMESTAMP(3))`, f.SiteID, f.End, f.Region, f.Region, f.Region)
 		exec(`INSERT INTO dimension_identity_days(site_id,bucket_date,dimension,dimension_hash,kind,identity_key,first_page_id)
 			SELECT site_id,bucket_date,dimension,UNHEX(SHA2(?,256)),kind,identity_key,first_page_id FROM dimension_identity_days
 			WHERE site_id=? AND bucket_date=? AND dimension='region' AND identity_key='1'`, f.Region, f.SiteID, f.End)
@@ -890,6 +892,9 @@ func TestReportIdentityPeriods(t *testing.T) {
 		seed(before, "bot1", one, true)
 		seed(cutoff, "bot2", two, true)
 		seed(cutoff, "bot3", "", true)
+		if _, err := spiderstats.Step(ctx, db, privateSite); err != nil {
+			t.Fatal(err)
+		}
 		f := Filter{SiteID: privateSite, Timezone: loc.String(), Now: before, Start: before.In(loc).Format(dateLayout), End: cutoff.In(loc).Format(dateLayout)}
 		r := run(t, ReportIP, f)
 		if r.TotalRows == nil || *r.TotalRows != 1 || len(r.Rows) != 1 || r.Rows[0].PV != 1 {
@@ -958,8 +963,11 @@ func checkIdentityPlans(t *testing.T, ctx context.Context, db *sql.DB) {
 	tables := []string{"metric_identity_days", "dimension_identity_days", "dimension_daily", "visitor_first_seen"}
 	var replacements []string
 	for _, table := range tables {
-		exec("CREATE TEMPORARY TABLE plan_" + table + " LIKE " + table)
-		defer exec("DROP TEMPORARY TABLE plan_" + table)
+		// MariaDB 不允许用 CREATE TEMPORARY TABLE LIKE 复制分区表。
+		// 固定名称的普通夹具表仍位于隔离测试库，并在本轮结束时删除。
+		exec("DROP TABLE IF EXISTS plan_" + table)
+		exec("CREATE TABLE plan_" + table + " LIKE " + table)
+		defer exec("DROP TABLE plan_" + table)
 		replacements = append(replacements, table, "plan_"+table)
 	}
 	exec(`INSERT INTO plan_metric_identity_days SELECT s.seq,DATE_ADD('2026-01-01',INTERVAL d.seq-1 DAY),
@@ -967,8 +975,8 @@ func checkIdentityPlans(t *testing.T, ctx context.Context, db *sql.DB) {
 	for _, dim := range []string{"device", "page"} {
 		exec(`INSERT INTO plan_dimension_identity_days SELECT site_id,bucket_date,?,
 			UNHEX(SHA2(CONCAT('device-',(first_page_id DIV 2)%16),256)),kind,identity_key,first_page_id FROM plan_metric_identity_days`, dim)
-		exec(`INSERT INTO plan_dimension_daily(site_id,bucket_date,dimension,dimension_key,label,pv,uv,ip,visits,updated_at)
-			SELECT site_id,bucket_date,?,CONCAT('device-',(first_page_id DIV 2)%16),'device',4,2,2,2,bucket_date FROM plan_metric_identity_days
+		exec(`INSERT INTO plan_dimension_daily(site_id,bucket_date,dimension,dimension_hash,dimension_key,label,pv,uv,ip,visits,updated_at)
+			SELECT site_id,bucket_date,?,UNHEX(SHA2(CONCAT('device-',(first_page_id DIV 2)%16),256)),CONCAT('device-',(first_page_id DIV 2)%16),'device',4,2,2,2,bucket_date FROM plan_metric_identity_days
 			GROUP BY site_id,bucket_date,(first_page_id DIV 2)%16`, dim)
 	}
 	exec(`INSERT INTO plan_visitor_first_seen(site_id,visitor_key,first_valid_at,first_bucket)

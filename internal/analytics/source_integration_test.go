@@ -69,9 +69,9 @@ func TestSourceAnalysisRecentSearchRiseAndInternalPath(t *testing.T) {
 	insertDimension := func(day, key, label string, visits, uv, ip int64) {
 		t.Helper()
 		_, err := db.ExecContext(ctx, `INSERT INTO dimension_daily
-			(site_id,bucket_date,dimension,dimension_key,label,pv,uv,ip,visits,updated_at)
-			VALUES(?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP(3))`,
-			siteID, day, "source_domain", key, label, visits*2, uv, ip, visits)
+			(site_id,bucket_date,dimension,dimension_hash,dimension_key,label,pv,uv,ip,visits,updated_at)
+			VALUES(?,?,?,UNHEX(SHA2(?,256)),?,?,?,?,?,?,UTC_TIMESTAMP(3))`,
+			siteID, day, "source_domain", key, key, label, visits*2, uv, ip, visits)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -336,12 +336,12 @@ func TestSourceAnalysisRecentSearchRiseAndInternalPath(t *testing.T) {
 					}
 				}
 				host := fmt.Sprintf("https://rank-%04d.invalid", i)
-				values = append(values, "(?,?,'source_domain',?,?,?,?,?,?,UTC_TIMESTAMP(3))")
-				args = append(args, siteID, day, host, host, count, count, count, count)
+				values = append(values, "(?,?,'source_domain',UNHEX(SHA2(?,256)),?,?,?,?,?,?,UTC_TIMESTAMP(3))")
+				args = append(args, siteID, day, host, host, host, count, count, count, count)
 			}
 		}
 		_, err := db.ExecContext(ctx, `INSERT INTO dimension_daily
-			(site_id,bucket_date,dimension,dimension_key,label,pv,uv,ip,visits,updated_at) VALUES `+strings.Join(values, ","), args...)
+			(site_id,bucket_date,dimension,dimension_hash,dimension_key,label,pv,uv,ip,visits,updated_at) VALUES `+strings.Join(values, ","), args...)
 		if err != nil {
 			t.Fatal(err)
 		}

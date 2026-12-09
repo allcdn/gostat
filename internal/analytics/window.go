@@ -217,6 +217,13 @@ func (s *Store) cardSummary(ctx context.Context, siteID int64, start, end time.T
 	}
 	// 日表按站点民用日期索引，即使调用方传入的是同一截止时刻的 UTC 表示。
 	end = end.In(start.Location())
+	if s.hllOnly {
+		endDay := dateAt(end, start.Location())
+		if !end.Equal(endDay) {
+			endDay = endDay.AddDate(0, 0, 1)
+		}
+		return s.periodSummary(ctx, siteID, start, endDay, nil, false)
+	}
 	s, release, err := s.readSnapshot(ctx)
 	if err != nil {
 		return Summary{}, err

@@ -530,25 +530,26 @@ func (s *seeder) writeDimensions(date string, start, end time.Time) error {
 		from := " FROM page_views p"
 		if dim.name == "visitor_type" {
 			from += " JOIN visitor_first_seen f ON f.site_id=p.site_id AND f.visitor_key=p.visitor_key"
-			args = append(args, date)
+			args = append(args, date, date)
 		}
 		args = append(args, s.siteID, start, end)
 		key := "BINARY " + dim.key + " AS dim_key"
+		hash := "UNHEX(SHA2(" + dim.key + ",256)) AS dim_hash"
 		_, err := s.tx.ExecContext(s.ctx, `INSERT INTO dimension_identity_days
 			(site_id,bucket_date,dimension,dimension_hash,kind,identity_key,first_page_id)
-			SELECT ?,?,?,UNHEX(SHA2(dim_key,256)),kind,IF(kind='v',visitor_key,ip_hash) member_key,MIN(id)
-			FROM (SELECT p.id,p.visitor_key,p.ip_hash,`+key+from+humanViews+") hits"+identityKinds+`
+			SELECT ?,?,?,dim_hash,kind,IF(kind='v',visitor_key,ip_hash) member_key,MIN(id)
+			FROM (SELECT p.id,p.visitor_key,p.ip_hash,`+key+`,`+hash+from+humanViews+") hits"+identityKinds+`
 			WHERE dim_key<>'' GROUP BY dim_key,kind,member_key`, args...)
 		if err != nil {
 			return fmt.Errorf("derive %s identities: %w", dim.name, err)
 		}
 		_, err = s.tx.ExecContext(s.ctx, `INSERT INTO dimension_daily
-			(site_id,bucket_date,dimension,dimension_key,label,pv,uv,ip,visits,updated_at)
-			SELECT ?,?,?,dim_key,COALESCE(MAX(label),dim_key),COUNT(*),COUNT(DISTINCT visitor_key),COUNT(DISTINCT ip_hash),
+			(site_id,bucket_date,dimension,dimension_hash,dimension_key,label,pv,uv,ip,visits,updated_at)
+			SELECT ?,?,?,dim_hash,dim_key,COALESCE(MAX(label),dim_key),COUNT(*),COUNT(DISTINCT visitor_key),COUNT(DISTINCT ip_hash),
 				SUM(entry_hit),UTC_TIMESTAMP(3)
-			FROM (SELECT p.visitor_key,p.ip_hash,p.event_time=s.started_at AS entry_hit,`+label+" AS label,"+key+from+
+			FROM (SELECT p.visitor_key,p.ip_hash,p.event_time=s.started_at AS entry_hit,`+label+" AS label,"+key+`,`+hash+from+
 			" JOIN sessions s ON s.id=p.session_id AND s.site_id=p.site_id"+humanViews+`) hits
-			WHERE dim_key<>'' GROUP BY dim_key`, args...)
+			WHERE dim_key<>'' GROUP BY dim_hash,dim_key`, args...)
 		if err != nil {
 			return fmt.Errorf("derive %s aggregates: %w", dim.name, err)
 		}
@@ -564,8 +565,9 @@ func demoIPAddress(siteID int64, index int) string {
 func clearSiteData(ctx context.Context, tx *sql.Tx, siteID int64) error {
 	tables := []string{
 		"metric_identity_days", "metric_identity_hours", "site_metric_identity_coverage", "dimension_identity_days",
-		"page_leave_events", "visitor_first_seen", "ip_sketches", "daily_metrics", "hourly_metrics",
-		"dimension_daily", "ip_dimensions", "spider_daily", "spider_words", "spider_members", "spider_rollup_state", "page_views", "sessions",
+		"page_leave_events", "visitor_first_seen", "ip_sketches", "metric_hll_days", "ip_daily",
+		"daily_metrics", "hourly_metrics", "dimension_daily", "ip_dimensions", "spider_daily", "spider_words",
+		"spider_members", "spider_rollup_state", "page_views", "sessions",
 	}
 	for _, table := range tables {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM "+table+" WHERE site_id=?", siteID); err != nil {

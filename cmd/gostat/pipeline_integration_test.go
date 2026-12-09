@@ -81,6 +81,13 @@ func BenchmarkCollectionPipeline(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer cleanPipelineSite(b, store.DB(), siteID)
+	site, err := store.SiteByPublicKey(ctx, key)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if err := queue.PutSite(ctx, site); err != nil {
+		b.Fatal(err)
+	}
 	server := httptest.NewServer((&httpapi.Server{Store: store, Queue: queue, TrustProxyHeaders: true,
 		CollectRatePerMinute: 1000000, Processor: ingest.Processor{HMACSecret: token[:]}}).Handler())
 	defer server.Close()

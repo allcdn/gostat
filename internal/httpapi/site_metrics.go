@@ -41,7 +41,10 @@ func (s *Server) v2SiteMetrics(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().UTC()
-	store := analytics.NewWithBaseURL(s.Store.DB(), "")
+	store := s.Analytics
+	if store == nil {
+		store = analytics.NewWithBaseURL(s.Store.DB(), "")
+	}
 	snapshot, err := store.SiteListMetrics(r.Context(), userFrom(r).ID, ids, now, s.ReportCache)
 	if err != nil {
 		reportError(w, r, "site-metrics", err)

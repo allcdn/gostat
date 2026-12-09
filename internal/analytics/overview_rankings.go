@@ -96,7 +96,7 @@ func (s *Store) overviewDailyRanks(ctx context.Context, r resolvedFilter, tables
 	for _, t := range tables {
 		parts = append(parts, `(SELECT dimension,dimension_key,MAX(label) label,SUM(pv) pv,SUM(visits) visits,
 			SUM(`+t.metric+`) score FROM dimension_daily WHERE site_id=? AND dimension=? AND bucket_date>=? AND bucket_date<?
-			GROUP BY dimension,dimension_key ORDER BY score DESC,dimension_key ASC LIMIT ?)`)
+			GROUP BY dimension,dimension_hash,dimension_key ORDER BY score DESC,dimension_key ASC LIMIT ?)`)
 		args = append(args, r.SiteID, t.dimension, from, until, limit)
 	}
 	query := "SELECT dimension,dimension_key,label,pv,visits FROM (" + strings.Join(parts, " UNION ALL ") + ") ranks ORDER BY dimension,score DESC,dimension_key ASC"

@@ -53,19 +53,25 @@ func TestGlobalSettingsMigrationDefaults(t *testing.T) {
 }
 
 func TestPageDimensionLabelKeepsPathKeyAndUsesTitle(t *testing.T) {
-	body, err := os.ReadFile("ingest.go")
+	body, err := os.ReadFile("../../dimensionfacts/facts.go")
 	if err != nil {
 		t.Fatal(err)
 	}
 	source := string(body)
 	for _, want := range []string{
-		`if dim == "page" && strings.TrimSpace(e.Title) != ""`,
+		`if name == "page" && strings.TrimSpace(e.Title) != ""`,
 		`label = strings.TrimSpace(e.Title)`,
-		`label=IF(VALUES(label)='',label,VALUES(label))`,
 	} {
 		if !strings.Contains(source, want) {
 			t.Fatalf("page dimension label handling missing %q", want)
 		}
+	}
+	body, err = os.ReadFile("ingest.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), `label=IF(VALUES(label)='',label,VALUES(label))`) {
+		t.Fatal("MariaDB dimension upsert must preserve non-empty labels")
 	}
 }
 
@@ -80,16 +86,15 @@ func TestFullPageURLMigrationWidensDimensionKey(t *testing.T) {
 }
 
 func TestIngestDimensionKeysUseAbsoluteURLs(t *testing.T) {
-	body, err := os.ReadFile("ingest.go")
+	body, err := os.ReadFile("../../dimensionfacts/facts.go")
 	if err != nil {
 		t.Fatal(err)
 	}
 	source := string(body)
 	for _, want := range []string{
-		`if dim == "page" || dim == "host" || dim == "source_domain" || dim == "source_path"`,
-		`key = absoluteKey(key, e.URL)`,
-		`key = stripQueryFromURL(e.Path)`,
-		`key = absoluteKey(key, e.Referrer)`,
+		`case "host":`,
+		`key = AbsoluteKey(key, e.URL)`,
+		`key = StripQuery(key)`,
 	} {
 		if !strings.Contains(source, want) {
 			t.Fatalf("absolute URL ingest handling missing %q", want)
@@ -270,9 +275,12 @@ func TestRobotFactsStayOutsideFirstSeenAndIPDimensions(t *testing.T) {
 	}
 	source := string(body)
 	for _, want := range []string{
+		"if e.IsRobot {",
+		"applySpiderEvent(ctx, tx, e)",
 		"if !e.IsRobot {",
 		"INSERT INTO visitor_first_seen",
 		"INSERT INTO ip_dimensions",
+		"INSERT INTO spider_events",
 	} {
 		if !strings.Contains(source, want) {
 			t.Fatalf("robot isolation missing %q", want)
@@ -311,5 +319,133 @@ func TestRobotPageLeaveDoesNotUpdateRealAggregates(t *testing.T) {
 	source := string(body)
 	if !strings.Contains(source, "p.left_at,p.is_robot") || !strings.Contains(source, "if !robot {") {
 		t.Fatal("page leave aggregation must exclude robot page views")
+	}
+}
+
+func TestDatabasePartitionMigrationKeepsGlobalIdentityKeys(t *testing.T) {
+	body, err := os.ReadFile("../../../migrations/027_database_partitioning.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(body)
+	for _, want := range []string{
+		"ALTER TABLE page_views",
+		"ADD PRIMARY KEY (id,site_id)",
+		"ALTER TABLE sessions",
+		"ALTER TABLE spider_members",
+		"PARTITION BY HASH(site_id) PARTITIONS 32",
+		"PARTITION BY RANGE COLUMNS(bucket_date)",
+		"PARTITION BY RANGE COLUMNS(bucket_hour)",
+		"SUBPARTITION BY HASH(site_id) SUBPARTITIONS 4",
+		"PARTITION pMAXVALUE VALUES LESS THAN (MAXVALUE)",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("partition migration missing %q", want)
+		}
+	}
+	if strings.Contains(text, "DROP PARTITION") {
+		t.Fatal("partition migration must not drop retention data")
+	}
+}
+
+func TestPartitionDimensionLookupIncludesExactMemberKeys(t *testing.T) {
+	body, err := os.ReadFile("../../../migrations/028_dimension_identity_partition_index.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(body)
+	for _, want := range []string{
+		"DROP INDEX IF EXISTS idx_dimension_identity_lookup",
+		"(site_id,dimension,bucket_date,dimension_hash,kind)",
+	} {
+		if !strings.Contains(source, want) {
+			t.Fatalf("partition lookup index migration missing %q", want)
+		}
+	}
+}
+
+func TestDailyPartitionMigrationConvergesAfterSchemaMigrations(t *testing.T) {
+	migration, err := os.ReadFile("../../../migrations/029_daily_time_partitions.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(migration), "EnsureDailyPartitions") {
+		t.Fatal("daily partition migration does not identify the post-migration convergence step")
+	}
+	body, err := os.ReadFile("migrate.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := string(body)
+	for _, want := range []string{
+		"migrateFiles(ctx, db, migrations.Files)",
+		"EnsureDailyPartitions(ctx, db, time.Now())",
+		"ensure daily partitions",
+	} {
+		if !strings.Contains(source, want) {
+			t.Fatalf("migration finalization missing %q", want)
+		}
+	}
+}
+
+func TestCapacityMigrationsSeparateBotsAndCompactDimensions(t *testing.T) {
+	for _, tc := range []struct {
+		file string
+		want []string
+	}{
+		{"../../../migrations/030_spider_events.sql", []string{
+			"CREATE TABLE IF NOT EXISTS spider_events",
+			"path_hash BINARY(32)",
+			"ip_hash VARBINARY(32)",
+			"event_through_id",
+			"DROP INDEX IF EXISTS idx_page_views_site_path",
+			"DROP INDEX IF EXISTS idx_page_views_site_host",
+			"DROP INDEX IF EXISTS idx_page_views_site_ip",
+			"DROP INDEX IF EXISTS idx_sessions_site_ip",
+		}},
+		{"../../../migrations/031_dimension_daily_hash.sql", []string{
+			"ADD COLUMN IF NOT EXISTS dimension_hash BINARY(32)",
+			"UNHEX(SHA2(dimension_key,256))",
+			"PRIMARY KEY (site_id,bucket_date,dimension,dimension_hash)",
+			"idx_dimension_lookup (site_id,dimension,bucket_date,dimension_hash)",
+		}},
+		{"../../../migrations/032_metric_hll_days.sql", []string{
+			"CREATE TABLE IF NOT EXISTS metric_hll_days",
+			"CREATE TABLE IF NOT EXISTS ip_daily",
+			"PRIMARY KEY (site_id,bucket_date,kind,scope)",
+		}},
+		{"../../../migrations/033_metric_hll_estimate.sql", []string{
+			"ADD COLUMN IF NOT EXISTS estimate BIGINT UNSIGNED",
+			"MODIFY COLUMN sketch MEDIUMBLOB NULL",
+		}},
+	} {
+		body, err := os.ReadFile(tc.file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		source := string(body)
+		for _, want := range tc.want {
+			if !strings.Contains(source, want) {
+				t.Fatalf("%s missing %q", tc.file, want)
+			}
+		}
+	}
+}
+
+func TestInitialMonthlyTimePartitionsAreSkippedBeforeDailyConvergence(t *testing.T) {
+	monthly := `ALTER TABLE daily_metrics
+		PARTITION BY RANGE COLUMNS(bucket_date)
+		SUBPARTITION BY HASH(site_id) SUBPARTITIONS 4 (
+			PARTITION p202611 VALUES LESS THAN ('2026-12-01')
+		)`
+	if !supersededInitialTimePartition("027_database_partitioning", monthly) {
+		t.Fatal("monthly time partition was not identified as superseded")
+	}
+	hash := `ALTER TABLE page_views PARTITION BY HASH(site_id) PARTITIONS 32`
+	if supersededInitialTimePartition("027_database_partitioning", hash) {
+		t.Fatal("site hash partition must remain in the initial migration")
+	}
+	if supersededInitialTimePartition("028_dimension_identity_partition_index", monthly) {
+		t.Fatal("other migrations must not be filtered")
 	}
 }

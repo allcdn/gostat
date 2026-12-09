@@ -19,6 +19,7 @@ import (
 	"gostat/internal/config"
 	"gostat/internal/domain"
 	"gostat/internal/geo"
+	"gostat/internal/hotstats"
 	"gostat/internal/httpapi"
 	"gostat/internal/ingest"
 	"gostat/internal/repository/mariadb"
@@ -55,6 +56,7 @@ func run(production bool) error {
 	if err != nil {
 		return err
 	}
+	slog.Info("runtime mode", "redis_aggregation", cfg.RedisAggregation, "workers", cfg.Workers)
 	rootCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	connectCtx, cancelConnect := context.WithTimeout(rootCtx, 30*time.Second)
@@ -95,8 +97,20 @@ func run(production bool) error {
 		return err
 	}
 	defer queue.Close()
+	if production && cfg.RedisAggregation {
+		if err := queue.ValidatePersistence(startupCtx); err != nil {
+			return fmt.Errorf("validate Redis persistence: %w", err)
+		}
+	}
 	if err := queue.EnsureGroup(startupCtx); err != nil {
 		return fmt.Errorf("create redis consumer group: %w", err)
+	}
+	sites, err := store.AllSiteConfigs(startupCtx)
+	if err != nil {
+		return fmt.Errorf("load site cache: %w", err)
+	}
+	if err := queue.ReplaceSiteCache(startupCtx, sites); err != nil {
+		return fmt.Errorf("warm site cache: %w", err)
 	}
 	geoResolver := geo.New(cfg.GeoIPDBPath)
 	if err := geoResolver.Load(); err != nil {
@@ -106,7 +120,13 @@ func run(production bool) error {
 		slog.Info("ipdb loaded", "loaded", loaded, "source", source)
 	}
 
-	consumer := worker.Consumer{Store: store}
+	var hotStore *hotstats.Store
+	var flusher *hotstats.Flusher
+	if cfg.RedisAggregation {
+		hotStore = hotstats.New(queue.Client(), hotstats.Options{DetailTTL: cfg.RedisDetailTTL})
+		flusher = hotstats.NewFlusher(queue.Client(), store.DB(), "gostat").SetTiming(5*time.Second, cfg.RedisFlushInterval)
+	}
+	consumer := worker.Consumer{Store: store, Hot: hotStore}
 	var wg sync.WaitGroup
 	geoUpdater, err := geo.NewUpdater(geoResolver, cfg.RuntimeConfigPath+".ipdb-update.json")
 	if err != nil {
@@ -117,13 +137,32 @@ func run(production bool) error {
 		defer wg.Done()
 		geoUpdater.Run(rootCtx)
 	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		queue.RunSiteCacheRefresh(rootCtx, store.AllSiteConfigs)
+	}()
+	if flusher != nil {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			flusher.Run(rootCtx)
+		}()
+	}
 	workerCount := cfg.Workers
+	if !cfg.RedisAggregation {
+		wg.Add(1)
+		go func() { defer wg.Done(); spiderstats.Run(rootCtx, store.DB()) }()
+		wg.Add(1)
+		go func() { defer wg.Done(); store.RunOverviewSessionBackfill(rootCtx) }()
+		wg.Add(1)
+		go func() { defer wg.Done(); mariadb.RunSiteMetricCoverage(rootCtx, store.DB()) }()
+	}
 	wg.Add(1)
-	go func() { defer wg.Done(); spiderstats.Run(rootCtx, store.DB()) }()
-	wg.Add(1)
-	go func() { defer wg.Done(); store.RunOverviewSessionBackfill(rootCtx) }()
-	wg.Add(1)
-	go func() { defer wg.Done(); mariadb.RunSiteMetricCoverage(rootCtx, store.DB()) }()
+	go func() {
+		defer wg.Done()
+		mariadb.RunDailyPartitionMaintenance(rootCtx, store.DB(), 24*time.Hour)
+	}()
 	for i := 0; i < workerCount; i++ {
 		wg.Add(1)
 		go func(id int) {
@@ -141,12 +180,16 @@ func run(production bool) error {
 		}
 	}()
 
+	analyticsStore := analytics.NewWithBaseURL(store.DB(), cfg.BaseURL)
+	if cfg.RedisAggregation {
+		analyticsStore.EnableHLLOnly().WithHotReader(hotStore)
+	}
 	srv := &http.Server{
 		Addr: cfg.Addr,
 		Handler: (&httpapi.Server{
-			Store: store, Queue: queue, ReportCache: httpapi.NewReportCache(queue.Client(), cfg.SessionSecret+"\x00"+cfg.DBDSN), Geo: geoResolver, GeoUpdater: geoUpdater,
+			Store: store, Queue: queue, ReportCache: httpapi.NewReportCache(queue.Client(), cfg.SessionSecret+"\x00"+cfg.DBDSN+"\x00"+fmt.Sprint(cfg.RedisAggregation)), Geo: geoResolver, GeoUpdater: geoUpdater,
 			Processor: ingest.Processor{HMACSecret: []byte(cfg.IPHMACSecret)},
-			Analytics: analytics.NewWithBaseURL(store.DB(), cfg.BaseURL), SessionKey: cfg.SessionSecret,
+			Analytics: analyticsStore, SessionKey: cfg.SessionSecret,
 			BaseURL:       cfg.BaseURL,
 			SecureCookies: cfg.SecureCookies, TrustProxyHeaders: cfg.TrustProxyHeaders,
 			TrustedProxyCIDRs: cfg.TrustedProxyCIDRs, CollectPeerRatePerMinute: cfg.CollectPeerRatePerMinute,
@@ -155,6 +198,7 @@ func run(production bool) error {
 			MetricsToken: cfg.MetricsToken, Workers: cfg.Workers,
 			RuntimeConfigPath: cfg.RuntimeConfigPath,
 			DBDSN:             cfg.DBDSN, RedisAddr: cfg.RedisAddr, RedisPassword: cfg.RedisPassword, RedisDB: cfg.RedisDB,
+			RedisAggregation: cfg.RedisAggregation, RedisDetailTTL: cfg.RedisDetailTTL, RedisFlushInterval: cfg.RedisFlushInterval,
 			GeoIPDBPath: cfg.GeoIPDBPath,
 		}).Handler(),
 		ReadHeaderTimeout: 5 * time.Second,

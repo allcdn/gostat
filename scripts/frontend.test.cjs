@@ -542,7 +542,9 @@ test("runtime settings combine live usage with editable limits", () => {
   assert.match(html, /连续处理 5 次仍失败/);
   assert.match(html, /过期记录会自动物理清理/);
   assert.doesNotMatch(html, /累计失败事件/);
-  assert.match(html, /Redis 只负责采集队列、重试和失败事件/);
+  assert.match(html, /Redis 负责采集队列、实时计数、HLL、会话和短期明细/);
+  assert.match(html, /Flusher 将累计快照写入 MariaDB 聚合/);
+  assert.match(html, /Redis AOF/);
   assert.match(html, /数值为 0 属于正常现象/);
   assert.match(html, /runtime-limit-collect/);
   assert.match(html, /runtime-limit-query/);
@@ -559,11 +561,16 @@ test("settings copy uses clear user-facing terminology", () => {
     state.ipdbUpdate = {interval_hours: 24};
   `);
   const globalCopy = evaluate(`globalSettingsPage() + retentionPanel(state.globalSettings.retention) +
+    aggregationPanel(state.globalSettings.aggregation, state.runtimeStatus?.aggregation) +
     adminLoginPanel(state.globalSettings.admin_login) + runtimeStatusPanel() + connectionSettingsPanel({}, {}) +
     ipdbUpdatePanel(state.ipdbUpdate)`);
   assert.match(globalCopy, /全部网站生效/);
-  assert.match(globalCopy, /原始访问事件/);
-  assert.match(globalCopy, /保存周期设置/);
+  assert.match(globalCopy, /旧版原始事件清理/);
+  assert.match(globalCopy, /保存保留周期/);
+  assert.match(globalCopy, /Redis 热聚合/);
+  assert.match(globalCopy, /Redis 明细保留/);
+  assert.match(globalCopy, /Flusher 间隔/);
+  assert.match(globalCopy, /Redis AOF/);
   assert.match(globalCopy, /后台登录入口/);
   assert.match(globalCopy, /admin-login-form/);
   assert.match(globalCopy, /https:\/\/stats\.example\.com\/manage-7f3k/);
@@ -706,7 +713,7 @@ test("an ordinary owner opening general settings gets their account and audit on
   assert.match(evaluate('elements["settings-link"].href'), /^\/settings\/account\?/);
   assert.match(evaluate("elements.content.innerHTML"), /account-password-form/);
   assert.doesNotMatch(evaluate("elements.content.innerHTML"), /global-retention-form|runtime-db-password/);
-  assert.doesNotMatch(evaluate("elements.content.innerHTML"), /data-settings-tab="(?:retention|runtime|connections|ipdb|login)"|admin-login-suffix/);
+  assert.doesNotMatch(evaluate("elements.content.innerHTML"), /data-settings-tab="(?:retention|aggregation|runtime|connections|ipdb|login)"|admin-login-suffix/);
   assert.match(evaluate("elements.content.innerHTML"), /aria-controls="settings-pane-password"/);
   assert.doesNotMatch(evaluate("elements.content.innerHTML"), />个人账号<|>设置分区</);
   assert.match(evaluate.reportNavigation.innerHTML, /data-nav-key="account"/);

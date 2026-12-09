@@ -46,7 +46,10 @@ chmod 700 data
 | `GOSTAT_ADDR` | 保持 `127.0.0.1:18081`，不要直接监听公网网卡 |
 | `GOSTAT_BASE_URL` | 改为真实 HTTPS 统计域名，例如 `https://stats.example.com` |
 | `GOSTAT_DB_DSN` | 填写已创建的 MariaDB 地址、库名、用户名和密码，保留 `parseTime=true`、`loc=UTC`、`charset=utf8mb4` 等连接参数 |
-| `GOSTAT_REDIS_ADDR`、`GOSTAT_REDIS_PASSWORD`、`GOSTAT_REDIS_DB` | 按宝塔 Redis 实例配置 |
+| `GOSTAT_REDIS_ADDR`、`GOSTAT_REDIS_PASSWORD`、`GOSTAT_REDIS_DB` | 按宝塔 Redis 实例配置；Redis 8 必须启用 AOF |
+| `GOSTAT_REDIS_AGGREGATION` | 默认 `true`，采集热写和报表持久化模式 |
+| `GOSTAT_REDIS_DETAIL_TTL` | Redis 会话/近期明细保留时间，默认 `72h` |
+| `GOSTAT_REDIS_FLUSH_INTERVAL` | Redis 聚合批量覆盖 MariaDB 的间隔，默认 `1m` |
 | `GOSTAT_ADMIN_USERNAME`、`GOSTAT_ADMIN_PASSWORD` | 首次启动前设置独立管理员用户名和密码。生产模式会拒绝默认密码 `admin123` |
 | `GOSTAT_SESSION_SECRET` | 粘贴一条独立的 `openssl rand -hex 32` 输出 |
 | `GOSTAT_IP_HMAC_SECRET` | 再执行一次 `openssl rand -hex 32`，粘贴另一条不同输出 |
@@ -124,6 +127,17 @@ arm64 包名相应替换。压缩包不包含 `gostat.env` 和 `data/`，因此�
 升级到含 `024` 至 `026` 的版本前，应停止所有旧版采集写入进程。新程序自动建蜘蛛摘要、为页面明细建立游标索引、给小时汇总增加会话字段，并安装用于网站列表的计数触发器。**已有站点不需要手动导入 SQL、重录统计数据或清空 Redis**。建索引会产生磁盘读写，并可能等待已有事务；大库建议在低峰期升级。
 
 就绪后后台分批处理历史数据，重启可继续。首次打开有大量历史记录的蜘蛛报表会显示“正在汇总”，无需反复手动刷新；后续若有积压，页面优先显示已汇总结果并标注时间。概况卡中尚无法核实的跳出率、平均时长显示为缺失值，其他指标照常显示。网站列表会从当天已有身份记录建立计数；回填完成前仍使用原有的精确核对。
+
+升级到含迁移 `027` 至 `029` 的分区表版本时，程序会把明细事实按站点拆成 32 个哈希分区，并把日/小时汇总、身份去重、维度身份、IP sketch 和蜘蛛时间摘要改为每天一个 `RANGE COLUMNS` 分区。最终结构不再使用站点子分区，程序会提前生成未来 32 天。该迁移会重建 `page_views`、`sessions`、`page_leave_events`、访客/IP 维度和九个时间桶表，耗时取决于现有数据量。发布前必须：
+
+- 停止所有旧版应用和采集消费者，避免分区重建期间继续写入。
+- 在低峰维护窗口执行，并将 `GOSTAT_MIGRATION_TIMEOUT` 调整为预计时间的 2 倍以上，例如 `4h`。
+- 在 MariaDB 所在磁盘预留至少最大待重建表当前体积的 1.5 至 2 倍空间，并确认数据库账号具备 `ALTER`、`CREATE`、`INDEX` 和触发器等迁移权限。
+- 迁移完成并看到 `/api/ready` 返回就绪后，再启动唯一的新版本写入进程。
+
+新版本会在启动时和每天检查一次未来日期，并自动补齐至少未来 32 个自然日。如果数据库曾在过渡版本中建立月分区，`029` 会读取每张时间表实际最早日期并自动重建为日分区。迁移器在 `027` 与 `029` 同批执行时会跳过年月分区这一中间步骤，避免全新库或首次升级时重复重建。它不会自动删除分区；保存周期和站点清空仍按批次删除数据，以保证 UV/IP 身份覆盖和站点清空状态正确。**现有站点仍不需要手工导入 SQL、重录统计数据或清空 Redis**。如果迁移被中断，先查看当前 MariaDB 进程和磁盘余量，保留原数据库，再重新启动新程序继续升级；不要在迁移未完成时启动旧写入进程。
+
+升级到含迁移 `032` 和 `033` 的 Redis 热聚合版本时，会新增 `metric_hll_days`、`ip_daily` 和每日估算列，并按日分区。升级前必须停止旧版采集进程，确认 Redis AOF 已开启且回放正常，再启动一个使用 `GOSTAT_REDIS_AGGREGATION=true` 的新进程。旧版 MariaDB 明细表保留用于历史兼容和清理，但新采集不再写入逐 PV 行。启动后等待至少一个 `GOSTAT_REDIS_FLUSH_INTERVAL`，检查 `/api/ready`、Redis Stream 长度、Flusher 日志和报表聚合是否有值。
 
 不要混跑新旧版本的采集进程。若回退到不维护概况小时摘要的旧二进制并恢复了采集，再升回新版前应先停止写入，请数据库管理员将受旧写入影响的会话开始小时标记为未核验（`hourly_metrics.card_sessions=NULL`），让新版按明细重新核对。不要删除会话或小时汇总。
 

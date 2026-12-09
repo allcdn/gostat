@@ -121,6 +121,17 @@ func (s *Store) SiteListMetrics(ctx context.Context, userID int64, ids []int64, 
 	for zone, group := range byZone {
 		loc := locations[zone]
 		start := dateAt(now, loc)
+		if s.hllOnly {
+			today, yesterday, err := view.siteMetricsAggregated(ctx, group, start, start.AddDate(0, 0, 1), start.AddDate(0, 0, -1))
+			if err != nil {
+				return SiteMetricsSnapshot{}, err
+			}
+			for _, id := range group {
+				t, y := today[id], yesterday[id]
+				result[index[id]].Today, result[index[id]].Yesterday = &t, &y
+			}
+			continue
+		}
 		today, err := view.siteMetricsToday(ctx, group, start, now.In(loc), applied)
 		if err != nil {
 			return SiteMetricsSnapshot{}, err
@@ -147,6 +158,32 @@ func (s *Store) SiteListMetrics(ctx context.Context, userID int64, ids []int64, 
 		cache.Write(ctx, found, values)
 	}
 	return snapshot, nil
+}
+
+func (s *Store) siteMetricsAggregated(ctx context.Context, ids []int64, today, tomorrow, yesterday time.Time) (map[int64]SiteCounts, map[int64]SiteCounts, error) {
+	marks, args := siteMetricParams(ids)
+	rows, err := s.reader().QueryContext(ctx, `SELECT site_id,bucket_date,pv,uv,ip,visits
+		FROM daily_metrics WHERE site_id IN (`+marks+`) AND bucket_date IN (?,?)`, append(args, yesterday.Format(dateLayout), today.Format(dateLayout))...)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	todayOut, yesterdayOut := make(map[int64]SiteCounts, len(ids)), make(map[int64]SiteCounts, len(ids))
+	for rows.Next() {
+		var id int64
+		var day time.Time
+		var v SiteCounts
+		if err := rows.Scan(&id, &day, &v.PV, &v.UV, &v.IP, &v.Visits); err != nil {
+			return nil, nil, err
+		}
+		switch day.Format(dateLayout) {
+		case today.Format(dateLayout):
+			todayOut[id] = v
+		case yesterday.Format(dateLayout):
+			yesterdayOut[id] = v
+		}
+	}
+	return todayOut, yesterdayOut, rows.Err()
 }
 
 func siteMetricParams(ids []int64) (string, []any) {

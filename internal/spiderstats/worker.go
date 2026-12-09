@@ -28,14 +28,14 @@ func seal(ctx context.Context, db *sql.DB, site int64) error {
 		return err
 	}
 	var high int64
-	if err = tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT id FROM page_views FORCE INDEX(idx_spider_cursor)
-		WHERE site_id=? AND is_robot=1 ORDER BY id DESC LIMIT 1),0)`, site).Scan(&high); err != nil {
+	if err = tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT id FROM spider_events
+		WHERE site_id=? ORDER BY id DESC LIMIT 1),0)`, site).Scan(&high); err != nil {
 		return err
 	}
 	salt := make([]byte, 32)
 	rand.Read(salt)
-	if _, err = tx.ExecContext(ctx, `INSERT INTO spider_rollup_state(site_id,zone,salt,target_id) VALUES(?,?,?,?)
-		ON DUPLICATE KEY UPDATE target_id=GREATEST(target_id,VALUES(target_id))`, site, zone, salt, high); err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT INTO spider_rollup_state(site_id,zone,salt,event_target_id) VALUES(?,?,?,?)
+		ON DUPLICATE KEY UPDATE event_target_id=GREATEST(event_target_id,VALUES(event_target_id))`, site, zone, salt, high); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -45,9 +45,9 @@ func seal(ctx context.Context, db *sql.DB, site int64) error {
 func Step(ctx context.Context, db *sql.DB, site int64) (bool, error) {
 	var tip, after, target int64
 	var same bool
-	err := db.QueryRowContext(ctx, `SELECT COALESCE((SELECT id FROM page_views FORCE INDEX(idx_spider_cursor)
-		WHERE site_id=s.id AND is_robot=1 ORDER BY id DESC LIMIT 1),0),
-		COALESCE(r.through_id,0),COALESCE(r.target_id,0),COALESCE(BINARY r.zone=BINARY s.timezone,1)
+	err := db.QueryRowContext(ctx, `SELECT COALESCE((SELECT id FROM spider_events
+		WHERE site_id=s.id ORDER BY id DESC LIMIT 1),0),
+		COALESCE(r.event_through_id,0),COALESCE(r.event_target_id,0),COALESCE(BINARY r.zone=BINARY s.timezone,1)
 		FROM sites s LEFT JOIN spider_rollup_state r ON r.site_id=s.id WHERE s.id=? AND s.clearing_at IS NULL`, site).
 		Scan(&tip, &after, &target, &same)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -73,9 +73,8 @@ func Step(ctx context.Context, db *sql.DB, site int64) (bool, error) {
 	if err = tx.QueryRowContext(ctx, "SELECT timezone FROM sites WHERE id=? AND clearing_at IS NULL LOCK IN SHARE MODE", site).Scan(&zone); err != nil {
 		return false, err
 	}
-	var salt []byte
-	if err = tx.QueryRowContext(ctx, "SELECT through_id,target_id,zone,salt FROM spider_rollup_state WHERE site_id=? FOR UPDATE", site).
-		Scan(&after, &target, &saved, &salt); err != nil {
+	if err = tx.QueryRowContext(ctx, "SELECT event_through_id,event_target_id,zone FROM spider_rollup_state WHERE site_id=? FOR UPDATE", site).
+		Scan(&after, &target, &saved); err != nil {
 		return false, err
 	}
 	if saved != zone {
@@ -94,7 +93,7 @@ func Step(ctx context.Context, db *sql.DB, site int64) (bool, error) {
 				break
 			}
 		}
-		if _, err = tx.ExecContext(ctx, "UPDATE spider_rollup_state SET zone=?,through_id=0,completed_at=NULL WHERE site_id=?", zone, site); err != nil {
+		if _, err = tx.ExecContext(ctx, "UPDATE spider_rollup_state SET zone=?,through_id=0,target_id=0,event_through_id=0,event_target_id=0,completed_at=NULL WHERE site_id=?", zone, site); err != nil {
 			return false, err
 		}
 		return true, tx.Commit()
@@ -107,7 +106,7 @@ func Step(ctx context.Context, db *sql.DB, site int64) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	gs, last, n, err := events(ctx, tx, site, after, target, salt, loc, batchSize, begin.Format(time.DateOnly), "", ipDay.Format(time.DateOnly))
+	gs, last, n, err := events(ctx, tx, site, after, target, loc, batchSize, begin.Format(time.DateOnly), "", ipDay.Format(time.DateOnly))
 	if err != nil {
 		return false, err
 	}
@@ -117,7 +116,7 @@ func Step(ctx context.Context, db *sql.DB, site int64) (bool, error) {
 	if n < batchSize {
 		last = target
 	}
-	if _, err = tx.ExecContext(ctx, "UPDATE spider_rollup_state SET through_id=?,completed_at=IF(?=target_id,UTC_TIMESTAMP(3),completed_at) WHERE site_id=?", last, last, site); err != nil {
+	if _, err = tx.ExecContext(ctx, "UPDATE spider_rollup_state SET event_through_id=?,completed_at=IF(?=event_target_id,UTC_TIMESTAMP(3),completed_at) WHERE site_id=?", last, last, site); err != nil {
 		return false, err
 	}
 	return last < target, tx.Commit()

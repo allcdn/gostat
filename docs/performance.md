@@ -2,6 +2,20 @@
 
 系统目标为每日至少 1,000 万 PV，对应平均约 115.74 PV/s。按每次浏览发送一次离开事件，采集链路至少按每日 2,000 万个事件设计。目标硬件上的正式容量验收尚未执行。
 
+## Redis 热聚合架构
+
+生产默认启用 `GOSTAT_REDIS_AGGREGATION=true`。采集端只从 Redis 站点目录读取公开站点配置并执行 `XADD`，不打开 MariaDB 事务；消费者通过一个 Lua 调用完成事件去重、日/小时计数、维度 HLL、会话和 IP 日聚合。后台 Flusher 默认每 `1m` 将 Redis 累计快照覆盖写入 `daily_metrics`、`hourly_metrics`、`dimension_daily`、`ip_daily` 和 `metric_hll_days`。
+
+- Redis 必须启用 AOF，建议 `appendfsync everysec` 和 `maxmemory-policy noeviction`；生产启动会校验 AOF。
+- `GOSTAT_REDIS_DETAIL_TTL` 默认 `72h`，控制会话、最近访问明细和当次实时 HLL 的可回查范围。
+- 跨日 UV/IP 在 Redis 明细仍存在时通过 `PFCOUNT` 合并；超过明细周期后使用每日估算上界，并在 API 中标记 `estimated`。
+- MariaDB 不再接收新采集的逐 PV `page_views`、`sessions` 和身份明细。旧表只保留历史兼容数据和清理流程。
+- Flusher 采用累计快照覆盖更新，重复执行不会重复累加；MariaDB 暂不可用时 Redis 脏索引保留并重试。
+
+截至 2026-12-08，Redis 热聚合、站点缓存、Lua 原子写入、HLL Flusher、实时/会话/IP/蜘蛛读取和 MariaDB 10.11/12.3 集成路径已通过本地隔离回归。尚未完成目标生产硬件的 24 小时千万 PV、15 分钟十倍突发、Redis AOF 重载和 Flusher 故障演练，因此不能宣称已经达到千万级生产容量。
+
+同日开发实例启动日志确认 `redis_aggregation=true`。发送一个真实 `/api/collect` 请求后，实时接口立即从 Redis 返回 PV/UV/IP/访问次数各 1；等待 Flusher 后，趋势、受访页面、IP 和访问明细均可读取，聚合覆盖明确标记为 `estimated`。这些是功能冒烟，不是性能压测结果。
+
 ## 可复现基准
 
 历史采集基准运行于 WSL2、AMD Ryzen 9 PRO 8945HS、16 个逻辑 CPU、约 14.5 GiB 内存。环境为 MariaDB 10.11.19、Redis 7.4.12 AOF、`appendfsync everysec`、Go 1.26.11、4 个消费者、16 个 HTTP 客户端、40 个页面和 200 个合成 IP。
@@ -181,6 +195,25 @@ Chrome 实际点击后的首屏，不等同于上表接口耗时：搜索引擎 
 
 可复测：在独立测试数据库运行 `GOSTAT_TEST_SPIDER_VOLUME=1 go test -count=1 -tags=integration -run TestSpiderBitmapMatchesDistinct -v ./internal/spiderstats`（预先设置 `GOSTAT_TEST_DB_DSN`）。单次样本计时不是 P95、整页速度或每日千万 PV 的验收结果。
 
+### 数据库分区表版（2026-12-08）
+
+数据库已改为 MariaDB 原生分区，不使用应用层动态表名。页面、会话、页面离开、访客首次事实、IP 维度和蜘蛛字典按 `site_id` 哈希为 32 个分区；日/小时汇总、UV/IP 身份、维度身份、IP sketch 和蜘蛛摘要每天一个一级 `RANGE COLUMNS` 分区，不再使用站点子分区。该布局保留 `(site_id,event_id)`、`(site_id,page_view_id)` 和 `(site_id,session_key)` 的全局唯一约束。
+
+精确维度成员索引调整为 `(site_id,dimension,bucket_date,dimension_hash,kind)`。在 4 站点、90 个日期、64 个身份组合的查询计划夹具中，精确成员定位从预计扫描 448 行恢复为 `ref` 且实际读取 2 行；分区没有把成员核对退化为整日范围扫描。`dimension_identity_days` 的迁移前表体积约 294 MB，开发库迁移后 `page_views`、`sessions` 和维度身份行数分别为 64,012、25,202 和 503,872。
+
+MariaDB 10.11.19 和 12.3.4 均在全新卷上通过完整集成套件，覆盖旧月分区升级、日分区元数据、主键约束、3 个身份触发器、外键、未来 32 天补建、采集幂等、站点清空、保留清理、查询计划、核心报表和 HTTP 入口。开发库升级到迁移 `029` 后，时间表为 69 至 75 个日分区及一个 `pMAXVALUE`；真实 Chrome 登录并打开网站列表、近 30 天概况和蜘蛛统计，控制台错误为 0。
+
+清除 Redis 报表快照、保留 MariaDB 缓冲池后，每个接口连续五轮的回源中位数如下。请求均为实际登录后 HTTP 首读，单位 ms：
+
+| 接口 | 迁移后中位数 |
+| --- | ---: |
+| 两站网站列表指标 | 14.4 |
+| 近 30 天网站概况 | 101.2 |
+| 近 30 天蜘蛛统计 | 16.3 |
+| 近 30 天来源分类 | 51.8 |
+
+`ANALYZE FORMAT=JSON` 显示，`2026-11-09` 至 `2026-12-08` 的 30 天汇总只访问对应的 29 个日分区，数据库汇总耗时 0.09 ms。日分区比月分区的分区元数据更多，本次开发样本比月分区版本增加约 1 至 15 ms；该数据规模不足以判定生产开销。请求数少、数据只有约 45 天，不是 P95/P99、写入吞吐或生产容量证明。每日一千万 PV、15 分钟十倍突发、目标数据量首次分区重建和大表清理并发仍需在目标硬件验收。
+
 ## 生产验收
 
 | 测试 | 必须保留的证据 |
@@ -190,5 +223,6 @@ Chrome 实际点击后的首屏，不等同于上表接口耗时：搜索引擎 
 | Redis 重连、消费者重启、MariaDB 变慢、回填和保留任务并发 | 恢复时间、缺失/重复事件、归档覆盖、查询时延和队列余量 |
 | 真实基数下 7/30/366 天趋势、去重、排行和明细 | 分接口并发 P95/P99、慢 SQL、索引页、临时表和磁盘峰值 |
 | 目标数据量迁移 | 索引/归档主键重建耗时、DDL 锁等待和额外磁盘 |
+| 分区维护 | 未来 32 天分区是否提前存在、补建 DDL 耗时、锁等待、`pMAXVALUE` 行数、分区总数和写入错误 |
 
 测试结果应记录硬件、软件版本、并发、数据量、命令、原始输出和结论。未完成上述测试前，不得对外宣称已经达到千万级 PV 容量。

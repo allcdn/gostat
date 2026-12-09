@@ -99,7 +99,13 @@ func (s *Server) serveV2Report(w http.ResponseWriter, r *http.Request, kind stri
 	}
 	base := s.publicBaseURL(r)
 	key, cacheable := s.reportSnapshotKey(site, version, reportType, filter, base)
-	store := analytics.NewWithBaseURL(s.Store.DB(), base)
+	store := s.Analytics
+	if store != nil {
+		store = store.WithBaseURL(base)
+	}
+	if store == nil {
+		store = analytics.NewWithBaseURL(s.Store.DB(), base)
+	}
 	load := func(ctx context.Context) (reportcache.Value, bool, error) {
 		report, err := store.V2Report(ctx, reportType, filter)
 		if err != nil {
@@ -180,7 +186,11 @@ func (s *Server) v2Filter(r *http.Request, site domain.Site) (analytics.Filter, 
 	}
 	pageSize, _ := strconv.Atoi(r.URL.Query().Get("page_size"))
 	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
-	window, _ := strconv.Atoi(r.URL.Query().Get("window"))
+	windowText := r.URL.Query().Get("window")
+	if windowText == "" {
+		windowText = r.URL.Query().Get("realtime_window")
+	}
+	window, _ := strconv.Atoi(windowText)
 	granularity := r.URL.Query().Get("granularity")
 	switch granularity {
 	case "", "hour", "day", "week", "month":
