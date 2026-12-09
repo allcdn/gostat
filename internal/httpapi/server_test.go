@@ -47,6 +47,21 @@ func TestSecurityHeaders(t *testing.T) {
 	}
 }
 
+func TestDashboardAssetURLsUseEmbeddedContentVersions(t *testing.T) {
+	rec := httptest.NewRecorder()
+	serveEmbeddedHTML(rec, "index.html", http.StatusOK)
+	body := rec.Body.String()
+	if strings.Contains(body, "__GOSTAT_") {
+		t.Fatal("dashboard still contains asset version placeholders")
+	}
+	for _, asset := range []string{"theme.js", "app.css", "reports.css", "app.js"} {
+		version := embeddedAssetVersion(asset)
+		if version == "missing" || !strings.Contains(body, "/assets/"+asset+"?v="+version) {
+			t.Fatalf("%s is not referenced with its embedded content version", asset)
+		}
+	}
+}
+
 func TestLoginPageUsesStrictContentSecurityPolicy(t *testing.T) {
 	s := &Server{}
 	response := httptest.NewRecorder()

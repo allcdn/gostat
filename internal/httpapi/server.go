@@ -334,10 +334,34 @@ func serveEmbeddedHTML(w http.ResponseWriter, name string, status int) {
 		http.Error(w, "页面资源不可用", http.StatusInternalServerError)
 		return
 	}
+	if name == "index.html" {
+		data = replaceAssetVersions(data)
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_, _ = w.Write(data)
+}
+
+func replaceAssetVersions(data []byte) []byte {
+	for placeholder, asset := range map[string]string{
+		"__GOSTAT_THEME_JS_VERSION__":    "theme.js",
+		"__GOSTAT_APP_CSS_VERSION__":     "app.css",
+		"__GOSTAT_REPORTS_CSS_VERSION__": "reports.css",
+		"__GOSTAT_APP_JS_VERSION__":      "app.js",
+	} {
+		data = bytes.ReplaceAll(data, []byte(placeholder), []byte(embeddedAssetVersion(asset)))
+	}
+	return data
+}
+
+func embeddedAssetVersion(name string) string {
+	data, err := fs.ReadFile(webassets.Files, name)
+	if err != nil {
+		return "missing"
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:8])
 }
 
 func (s *Server) login(w http.ResponseWriter, r *http.Request) {
