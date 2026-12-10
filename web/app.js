@@ -1073,7 +1073,7 @@ function renderOverview(payload) {
     </section>
     <div class="report-grid overview-grid">
       ${overviewTrendCard(payload)}
-      ${overviewVisitorDistribution(overview, missing, summary)}
+      ${overviewVisitorDistribution(overview, missing, summary, payload.visitor_days)}
       ${rank("top_keywords", "搜索词 Top 10", "search_keyword", "visits")}
       ${rank("top_sources", "来路域名 Top 10", "source_domain", "visits")}
       ${rank("top_pages", "热门页面 Top 10", "page")}
@@ -1085,12 +1085,24 @@ function renderOverview(payload) {
   </div>`;
 }
 
-function overviewVisitorDistribution(overview, missing, summary) {
+function overviewVisitorDistribution(overview, missing, summary, visitorDays = []) {
+  const days = (Array.isArray(visitorDays) ? visitorDays : [])
+    .filter(day => day && Number.isFinite(Date.parse(day.start)) && [day.new_visitors, day.old_visitors].every(n => Number.isSafeInteger(n) && n >= 0))
+    .sort((a, b) => Date.parse(b.start) - Date.parse(a.start));
+  const selectedDay = state.range.start === state.range.end
+    ? days.find(day => localDateKey(new Date(day.start)) === state.range.start) || days[0]
+    : days[0];
   const counts = [overview.new_visitors, overview.old_visitors];
   const reason = missing["overview.new_visitors"] || missing["overview.old_visitors"] || missing.summary;
   const total = counts[0] + counts[1];
   let body;
-  if (reason || !counts.every(Number.isFinite) || (!total && summary.uv > 0)) {
+  let subtitle = "所选周期 · 占已分类访客";
+  if (reason && selectedDay) {
+    const dayLabel = localDateKey(new Date(selectedDay.start));
+    const partial = selectedDay.state === "partial" || Number(selectedDay.unclassified_visitors || 0) > 0;
+    subtitle = `${dayLabel} · ${partial ? "部分已识别" : "已分类"}`;
+    body = `${visitorDayTable(selectedDay)}<p class="metric-data-note" role="status">仅展示 ${escapeHtml(dayLabel)} 可核实的人数；未分类访客不会推断为新访客或老访客。</p>`;
+  } else if (reason || !counts.every(Number.isFinite) || (!total && summary.uv > 0)) {
     body = unavailableNote(reason || "detail_coverage_unavailable", "访客分类");
   } else if (!total) {
     body = '<div class="table-empty-state"><strong>所选周期没有已分类访客</strong></div>';
@@ -1098,7 +1110,7 @@ function overviewVisitorDistribution(overview, missing, summary) {
     const rows = counts.map((uv, i) => ({key: i ? "old" : "new", label: i ? "老访客" : "新访客", uv, share: uv / total}));
     body = reportVisual({rows}, ROUTES.visitor);
   }
-  return `<section class="panel ranking-card">${panelHeading("新老访客分布", "所选周期 · 占已分类访客")}${body}</section>`;
+  return `<section class="panel ranking-card">${panelHeading("新老访客分布", subtitle)}${body}</section>`;
 }
 
 function renderReportPage(payload, route) {
@@ -2064,7 +2076,10 @@ function visitorTable(payload) {
 
 function visitorDayTable(day) {
   const partial = day.state === "partial" || Number(day.unclassified_visitors || 0) > 0;
-  return `<div class="table-scroll"><table class="data-table visitor-report-table"><caption class="sr-only">${escapeHtml(localDateKey(new Date(day.start)))} 当日${partial ? "部分已识别" : "已分类"}访客数</caption><thead><tr><th scope="col">当日新访客</th><th scope="col">当日老访客</th><th scope="col">未分类访客</th></tr></thead><tbody><tr><td>${number(day.new_visitors)}</td><td>${number(day.old_visitors)}</td><td>${number(day.unclassified_visitors || 0)}</td></tr></tbody></table></div>`;
+  const count = value => partial && Number(value || 0) === 0 ? "—" : number(value);
+  const newLabel = partial ? "已识别当日新访客" : "当日新访客";
+  const oldLabel = partial ? "已识别当日老访客" : "当日老访客";
+  return `<div class="table-scroll"><table class="data-table visitor-report-table"><caption class="sr-only">${escapeHtml(localDateKey(new Date(day.start)))} 当日${partial ? "部分已识别" : "已分类"}访客数</caption><thead><tr><th scope="col">${newLabel}</th><th scope="col">${oldLabel}</th><th scope="col">未分类访客</th></tr></thead><tbody><tr><td>${count(day.new_visitors)}</td><td>${count(day.old_visitors)}</td><td>${number(day.unclassified_visitors || 0)}</td></tr></tbody></table></div>`;
 }
 
 function visitorCoverageDetail(payload) {

@@ -1632,6 +1632,21 @@ test("网站概况按已分类访客展示新老分布，不把未覆盖时段�
   assert.match(evaluate('renderOverview({overview: {new_visitors: 0, old_visitors: 0}, summary: {uv: 0}})'), /没有已分类访客/);
 });
 
+test("概况使用最近可核实的部分日证据，不把未识别老访客显示为零", () => {
+  const evaluate = frontEnd();
+  evaluate('state.range = {start: "2026-12-09", end: "2026-12-09"}');
+  const days = [{
+    start: "2026-12-09T00:00:00Z", end: "2026-12-10T00:00:00Z", state: "partial",
+    new_visitors: 6331, old_visitors: 0, unclassified_visitors: 64316,
+  }];
+  const card = evaluate(`overviewVisitorDistribution({}, {"overview.new_visitors": "detail_coverage_unavailable"}, {uv: 70647}, ${JSON.stringify(days)})`);
+  assert.match(card, /6,331/);
+  assert.match(card, /64,316/);
+  assert.match(card, /已识别当日老访客/);
+  assert.match(card, /<td>—<\/td>/);
+  assert.doesNotMatch(card, /访客分类的数据不可用/);
+});
+
 test("无法按周期区分访客时只显示可核实的单日人数，日期使用站点时区", () => {
   const evaluate = frontEnd();
   evaluate('state.site.timezone = "Asia/Shanghai"; state.route = "visitor"');

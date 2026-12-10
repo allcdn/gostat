@@ -429,9 +429,8 @@ func TestVisitorPartialDayEvidence(t *testing.T) {
 			id, day.Format(dateLayout), hotstats.VisitorCohortDimension, group.key, group.key, group.key,
 			group.pv, group.uv, group.ip, group.visits)
 	}
-	r, err := s.V2Report(t.Context(), ReportVisitor, Filter{
-		SiteID: id, Timezone: "UTC", Start: day.Format(dateLayout), End: day.Format(dateLayout),
-	})
+	filter := Filter{SiteID: id, Timezone: "UTC", Start: day.Format(dateLayout), End: day.Format(dateLayout)}
+	r, err := s.V2Report(t.Context(), ReportVisitor, filter)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -442,5 +441,12 @@ func TestVisitorPartialDayEvidence(t *testing.T) {
 	if !slices.Equal(r.VisitorDays, want) || r.Unavailable["rows"] != errDetailCoverage.Error() ||
 		r.Summary.PV != 10 || r.Summary.UV != 8 || r.Summary.IP != 5 || r.Summary.Visits != 9 {
 		t.Fatalf("partial days=%+v summary=%+v missing=%v", r.VisitorDays, r.Summary, r.Unavailable)
+	}
+	overview, err := s.V2Report(t.Context(), ReportOverview, filter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(overview.VisitorDays, want) || overview.Unavailable["overview.new_visitors"] != errDetailCoverage.Error() {
+		t.Fatalf("overview partial days=%+v missing=%v", overview.VisitorDays, overview.Unavailable)
 	}
 }

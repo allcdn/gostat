@@ -1263,7 +1263,7 @@ components:
           description: 仅主域名自身的访问。没有访问记录时不返回；与子页码无关，分页 rows 仍可能包含该行。
         visitor_days:
           type: array
-          description: 访客分类报表在周期去重不可核实时返回逐日证据。包含完整日期或仍有部分已识别访客的日期，并显式给出未分类差额；完全无证据的日期省略。不同日期不能相加作为周期去重人数。带访客筛选时不返回。
+          description: 访客分类报表和网站概况在周期去重不可核实时返回逐日证据。包含完整日期或仍有部分已识别访客的日期，并显式给出未分类差额；完全无证据的日期省略。概况卡优先使用当前单日或最近可核实日期，不同日期不能相加作为周期去重人数。带访客筛选时不返回。
           items: {$ref: '#/components/schemas/VisitorDayCounts'}
         spider:
           type: object

@@ -559,6 +559,9 @@ func (s *Store) applyOverviewCohorts(ctx context.Context, report *Report, r reso
 	report.Overview.NewVisitors, report.Overview.OldVisitors = n, o
 	report.Summary.NewVisitors, report.Summary.OldVisitors = n, o
 	if !ok {
+		if kind == "" {
+			report.VisitorDays = days.evidenceDays(r.StartAt, r.EndAt)
+		}
 		report.markUnavailable(errDetailCoverage.Error(), "overview.new_visitors", "overview.old_visitors")
 	} else if !exact && report.Summary.Coverage != nil {
 		report.Summary.Coverage.State, report.Summary.Coverage.Reason = "partial", "daily_cohort_estimate"

@@ -188,6 +188,46 @@ test("新老访客部分覆盖显示已识别人数和未分类差额", async (t
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1), true);
 });
 
+test("网站概况展示部分日新老访客证据并用短横区分未识别零值", async (t) => {
+  const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  page.setDefaultTimeout(5000);
+  const coverage = {
+    start: "2026-12-09T00:00:00Z", end: "2026-12-10T00:00:00Z",
+    state: "partial", accuracy: "estimated", reason: "detail_coverage_unavailable",
+  };
+  await openDashboard(page, "/analysis/overview/overview", (route, path) => {
+    if (path === "/api/admin/bootstrap") return route.fulfill({ json: {
+      sites: [{id: 1, name: "影视", domain: "video.test", timezone: "UTC"}],
+      user: {username: "admin"},
+    } });
+    if (path !== "/api/admin/v2/overview") return route.fulfill({ status: 404 });
+    return route.fulfill({ json: {
+      summary: {pv: 85639, uv: 70647, ip: 13111, visits: 72571, new_visitors: 0, old_visitors: 0, coverage},
+      overview: {new_visitors: 0, old_visitors: 0},
+      visitor_days: [{
+        start: "2026-12-09T00:00:00Z", end: "2026-12-10T00:00:00Z", state: "partial",
+        new_visitors: 6331, old_visitors: 0, unclassified_visitors: 64316,
+      }],
+      unavailable: {
+        "overview.new_visitors": "detail_coverage_unavailable",
+        "overview.old_visitors": "detail_coverage_unavailable",
+      },
+      coverage,
+      updated_at: "2026-12-09T15:20:00Z",
+    } });
+  });
+  const card = page.locator(".overview-grid .ranking-card").filter({hasText: "新老访客分布"});
+  await card.getByText("6,331", {exact: true}).waitFor();
+  assert.deepEqual(await card.locator("tbody td").allTextContents(), ["6,331", "—", "64,316"]);
+  assert.match(await card.innerText(), /已识别当日老访客/);
+  assert.match(await card.innerText(), /不会推断为新访客或老访客/);
+  assert.doesNotMatch(await card.innerText(), /访客分类的数据不可用/);
+  await page.setViewportSize({width: 390, height: 844});
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1), true);
+});
+
 test("新老访客跨日估算显示人数、覆盖原因和估算说明", async (t) => {
   const browser = await chromium.launch({ executablePath: process.env.CHROME_BIN });
   t.after(() => browser.close());
