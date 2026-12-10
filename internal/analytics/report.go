@@ -694,7 +694,9 @@ func (s *Store) V2Overview(ctx context.Context, filter Filter) (Report, error) {
 	}
 	report.Overview.NewVisitors = report.Summary.NewVisitors
 	report.Overview.OldVisitors = report.Summary.OldVisitors
-	if s.hllOnly {
+	cohortScoped := len(filters) == 0 || len(filters) == 1 && filters[0].Dimension == "visitor_type"
+	cohortMissing := report.Summary.UV > 0 && report.Summary.NewVisitors+report.Summary.OldVisitors == 0
+	if cohortScoped && (s.hllOnly || cohortMissing || report.Unavailable["overview.new_visitors"] != "") {
 		if err := s.applyOverviewCohorts(ctx, &report, resolved, filters); err != nil {
 			return Report{}, err
 		}

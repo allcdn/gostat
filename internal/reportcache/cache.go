@@ -76,7 +76,7 @@ func (c *Cache) ReportKey(site domain.Site, policy int64, day, kind string, view
 
 func (c *Cache) slotKey(site domain.Site, policy int64, day string, view []byte, slot string, count int) Key {
 	// 响应结构或覆盖语义变化时更新版本；沿用原有槽位和清空屏障，无需清 Redis。
-	const snapshotVersion = 5
+	const snapshotVersion = 6
 	input, _ := json.Marshal([]any{snapshotVersion, site.PublicKey, site.AnalyticsEpoch, site.UpdatedAt.UnixMicro(), site.Timezone, site.Domain, policy, day, string(view)})
 	sum := sha256.Sum256(input)
 	if count > 0 {

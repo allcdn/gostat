@@ -88,41 +88,8 @@ func addFirst(m map[string]visitorFirst, key string, first visitorFirst) {
 
 // 只从实际访问过的日成员取首次时间；不能把全站首访名册里没有回访的人计入本周期。
 func (s *Store) visitorDays(ctx context.Context, site int64, start, end time.Time) (cohortRange, error) {
-	rows, err := s.reader().QueryContext(ctx, `SELECT d.bucket_date,d.pv,GREATEST(d.uv,COALESCE(v.estimate,0)),GREATEST(d.ip,COALESCE(i.estimate,0)),d.visits,COALESCE(g.dimension_key,''),COALESCE(g.pv,0),
-		COALESCE(g.uv,0),COALESCE(g.ip,0),COALESCE(g.visits,0) FROM daily_metrics d
-		LEFT JOIN metric_hll_days v ON v.site_id=d.site_id AND v.bucket_date=d.bucket_date AND v.kind='v' AND v.scope='site'
-		LEFT JOIN metric_hll_days i ON i.site_id=d.site_id AND i.bucket_date=d.bucket_date AND i.kind='i' AND i.scope='site'
-		LEFT JOIN dimension_daily g
-		ON g.site_id=d.site_id AND g.bucket_date=d.bucket_date AND g.dimension=? AND g.dimension_hash IN (UNHEX(SHA2('new',256)),UNHEX(SHA2('old',256)))
-		WHERE d.site_id=? AND d.bucket_date>=? AND d.bucket_date<? AND d.pv>0`, hotstats.VisitorCohortDimension, site, start.Format(dateLayout), end.Format(dateLayout))
+	days, err := s.visitorEvidenceDays(ctx, site, start, end)
 	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	days := cohortRange{}
-	for rows.Next() {
-		var date time.Time
-		var pv, uv, ip, visits int64
-		var kind string
-		var g hotstats.VisitorGroup
-		if err := rows.Scan(&date, &pv, &uv, &ip, &visits, &kind, &g.PV, &g.UV, &g.IP, &g.Visits); err != nil {
-			return nil, err
-		}
-		k := date.Format(dateLayout)
-		d := days[k]
-		if d == nil {
-			d = &cohortDay{sqlPV: pv, sqlUV: uv}
-			d.PV, d.UV, d.IP, d.Visits = pv, uv, ip, visits
-			days[k] = d
-		}
-		switch kind {
-		case "new":
-			d.Groups[0] = g
-		case "old":
-			d.Groups[1] = g
-		}
-	}
-	if err := rows.Err(); err != nil {
 		return nil, err
 	}
 	if s.hot != nil {
@@ -188,6 +155,47 @@ func (s *Store) visitorDays(ctx context.Context, site int64, start, end time.Tim
 		if a.pv == days[k].PV {
 			days[k].members = a.m
 		}
+	}
+	return days, nil
+}
+
+func (s *Store) visitorEvidenceDays(ctx context.Context, site int64, start, end time.Time) (cohortRange, error) {
+	rows, err := s.reader().QueryContext(ctx, `SELECT d.bucket_date,d.pv,GREATEST(d.uv,COALESCE(v.estimate,0)),GREATEST(d.ip,COALESCE(i.estimate,0)),d.visits,COALESCE(g.dimension_key,''),COALESCE(g.pv,0),
+		COALESCE(g.uv,0),COALESCE(g.ip,0),COALESCE(g.visits,0) FROM daily_metrics d
+		LEFT JOIN metric_hll_days v ON v.site_id=d.site_id AND v.bucket_date=d.bucket_date AND v.kind='v' AND v.scope='site'
+		LEFT JOIN metric_hll_days i ON i.site_id=d.site_id AND i.bucket_date=d.bucket_date AND i.kind='i' AND i.scope='site'
+		LEFT JOIN dimension_daily g
+		ON g.site_id=d.site_id AND g.bucket_date=d.bucket_date AND g.dimension=? AND g.dimension_hash IN (UNHEX(SHA2('new',256)),UNHEX(SHA2('old',256)))
+		WHERE d.site_id=? AND d.bucket_date>=? AND d.bucket_date<? AND d.pv>0`, hotstats.VisitorCohortDimension, site, start.Format(dateLayout), end.Format(dateLayout))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	days := cohortRange{}
+	for rows.Next() {
+		var date time.Time
+		var pv, uv, ip, visits int64
+		var kind string
+		var g hotstats.VisitorGroup
+		if err := rows.Scan(&date, &pv, &uv, &ip, &visits, &kind, &g.PV, &g.UV, &g.IP, &g.Visits); err != nil {
+			return nil, err
+		}
+		k := date.Format(dateLayout)
+		d := days[k]
+		if d == nil {
+			d = &cohortDay{sqlPV: pv, sqlUV: uv}
+			d.PV, d.UV, d.IP, d.Visits = pv, uv, ip, visits
+			days[k] = d
+		}
+		switch kind {
+		case "new":
+			d.Groups[0] = g
+		case "old":
+			d.Groups[1] = g
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
 	}
 	return days, nil
 }
@@ -540,7 +548,11 @@ func (s *Store) applyOverviewCohorts(ctx context.Context, report *Report, r reso
 			kind = filters[0].Value
 		}
 		var err error
-		days, err = s.visitorDays(ctx, r.SiteID, r.StartAt, r.EndAt)
+		if s.hllOnly {
+			days, err = s.visitorDays(ctx, r.SiteID, r.StartAt, r.EndAt)
+		} else {
+			days, err = s.visitorEvidenceDays(ctx, r.SiteID, r.StartAt, r.EndAt)
+		}
 		if err != nil {
 			return err
 		}
@@ -561,6 +573,13 @@ func (s *Store) applyOverviewCohorts(ctx context.Context, report *Report, r reso
 	if !ok {
 		if kind == "" {
 			report.VisitorDays = days.evidenceDays(r.StartAt, r.EndAt)
+			if len(report.VisitorDays) == 0 && s.hllOnly {
+				evidence, err := s.visitorEvidenceDays(ctx, r.SiteID, r.StartAt, r.EndAt)
+				if err != nil {
+					return err
+				}
+				report.VisitorDays = evidence.evidenceDays(r.StartAt, r.EndAt)
+			}
 		}
 		report.markUnavailable(errDetailCoverage.Error(), "overview.new_visitors", "overview.old_visitors")
 	} else if !exact && report.Summary.Coverage != nil {

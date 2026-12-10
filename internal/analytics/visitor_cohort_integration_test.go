@@ -449,4 +449,58 @@ func TestVisitorPartialDayEvidence(t *testing.T) {
 	if !slices.Equal(overview.VisitorDays, want) || overview.Unavailable["overview.new_visitors"] != errDetailCoverage.Error() {
 		t.Fatalf("overview partial days=%+v missing=%v", overview.VisitorDays, overview.Unavailable)
 	}
+	legacyStore := NewWithBaseURL(f.db, "")
+	legacyOverview, err := legacyStore.V2Report(t.Context(), ReportOverview, filter)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(legacyOverview.VisitorDays, want) || legacyOverview.Unavailable["overview.new_visitors"] != errDetailCoverage.Error() {
+		t.Fatalf("non-HLL overview partial days=%+v missing=%v", legacyOverview.VisitorDays, legacyOverview.Unavailable)
+	}
+}
+
+func TestOverviewPartialEvidenceFallsBackFromIncompleteHotDay(t *testing.T) {
+	f := newSiteMetricsFixture(t)
+	client, prefix, _ := reportReadRedis(t)
+	hot := hotstats.New(client, hotstats.Options{Prefix: prefix, DetailTTL: 24 * time.Hour})
+	id := f.site(t, "UTC")
+	day := dateAt(time.Now().UTC(), time.UTC)
+	f.exec(t, `INSERT INTO daily_metrics(site_id,bucket_date,pv,uv,ip,visits,updated_at)
+		VALUES(?,?,10,8,5,9,UTC_TIMESTAMP(3))`, id, day.Format(dateLayout))
+	for _, group := range []struct {
+		key                string
+		pv, uv, ip, visits int64
+	}{
+		{"new", 3, 2, 1, 3},
+		{"old", 4, 3, 2, 4},
+	} {
+		f.exec(t, `INSERT INTO dimension_daily
+			(site_id,bucket_date,dimension,dimension_hash,dimension_key,label,pv,uv,ip,visits,updated_at)
+			VALUES(?,?,?,UNHEX(SHA2(?,256)),?,?,?,?,?,?,UTC_TIMESTAMP(3))`,
+			id, day.Format(dateLayout), hotstats.VisitorCohortDimension, group.key, group.key, group.key,
+			group.pv, group.uv, group.ip, group.visits)
+	}
+	for i := range 11 {
+		key := fmt.Sprintf("unclassified-%d", i)
+		if err := hot.ApplyPageView(t.Context(), hotstats.Event{
+			SiteID: id, SiteTimezone: "UTC", Time: day.Add(time.Duration(i) * time.Minute),
+			EventID: key, PageViewID: key, SessionKey: key, VisitorKey: key, IPHash: key,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := NewWithBaseURL(f.db, "").EnableHLLOnly().WithHotReader(hot)
+	overview, err := s.V2Report(t.Context(), ReportOverview, Filter{
+		SiteID: id, Timezone: "UTC", Start: day.Format(dateLayout), End: day.Format(dateLayout),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []VisitorDayCounts{{
+		Start: day.UTC(), End: day.AddDate(0, 0, 1).UTC(), State: "partial",
+		NewVisitors: 2, OldVisitors: 3, UnclassifiedVisitors: 3,
+	}}
+	if !slices.Equal(overview.VisitorDays, want) || overview.Unavailable["overview.new_visitors"] != errDetailCoverage.Error() {
+		t.Fatalf("hot fallback partial days=%+v missing=%v", overview.VisitorDays, overview.Unavailable)
+	}
 }
