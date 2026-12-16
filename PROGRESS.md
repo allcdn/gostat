@@ -33,6 +33,7 @@
 
 | 日期 | 变更 | 结果 |
 | --- | --- | --- |
+| 2026-12-16 | 构建双架构生产包 | 源码提交 `fc18a11` 后重建 `gostat-linux-amd64.tar.gz` 与 `gostat-linux-arm64.tar.gz`。SHA-256 分别为 `8a4867aa54bb08676188e199cb8f7d6929c82b22d06ebe3f08eaaeb48f2ce916`、`283f395cead9f551249795b92ce8aa3638ee9e5d9b5eb6dd765d5eb429d03461`。双包哈希、内容、配置默认值与 amd64 `--version` 冒烟通过；未部署生产。 |
 | 2026-12-16 | 修复生产密钥门禁与公开页面查询放大 | `--production` 现在要求 `GOSTAT_METRICS_TOKEN` 为 `openssl rand -hex 32` 的 64 位十六进制输出，且不得与会话密钥或 IP HMAC 密钥相同；安装与运维文档同步。未认证 `/login` 与 HTML 404 的后台入口查找增加 500ms 数据库预算和 5 秒进程缓存，保存登录入口后当前进程立即刷新，避免路径扫描逐请求查询 MariaDB。配置与生产启动回归、缓存集成、完整 `httpapi` 集成（579.026s）、Go 全量、相关竞态、vet、diff/gofmt 检查通过；目标硬件千万 PV 容量仍未验收，未重建生产包或部署。 |
 | 2026-12-16 | 修复生产已损坏概况热卡片无法自愈 | 生产截图中出现“平均访问时长有值但跳出率显示 —”，对应 `daily_metrics` 已有时长/结束会话证据，而 Redis 卡片计数与 `visits` 失配。现有逐会话补录只处理 `card_counted!=1` 的会话，升级前已写入 `card_counted=1` 但计数损坏的卡片无法纠正。现为日/小时卡片增加 `card_revision`，采集热路径每次修改计数或完整标记都递增；补录扫描从 `sessions:active` 重建权威 sessions/multi/closed/duration，只有重建会话数等于 `visits`、统计满足不变量且修订号未变化时才原子覆盖并标记完整。损坏卡片恢复与并发写入拒绝回归、完整 hotstats 集成及竞态、全量单测、vet、104 项前端测试通过；未直接访问生产主机、未重建生产包或部署。 |
 | 2026-12-16 | 优化蜘蛛统计中的蜘蛛与爬虫识别 | 采集归一化规则扩展搜索引擎、AI 与数据抓取、SEO、链接预览、监控和 Lighthouse/无头浏览器，并在通用 `spider`/`crawler`/`scrapy`/`bot` 回退中使用词元边界，避免把 `CUBOT`、Yandex Browser、`SpiderMonkey` 等真实产品误判。蜘蛛报表新增 `spider_rule_version=2026-12-16`，页面说明展示规则版本且规则调整不回算历史摘要；缓存快照版本升至 8。识别单测、`go test ./...`、目标包竞态、`go vet ./...`、104 项前端测试及隔离 MariaDB 10.11.19 + Redis 8 蜘蛛报表集成通过；未重建生产包、未部署。 |
