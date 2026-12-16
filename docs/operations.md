@@ -65,7 +65,7 @@ SELECT setting_value FROM app_settings WHERE setting_key='deployment_admin_user_
 
 ## 密钥与代理
 
-- `GOSTAT_SESSION_SECRET`、`GOSTAT_IP_HMAC_SECRET` 和 `GOSTAT_METRICS_TOKEN` 必须使用三个不同的随机值。
+- `GOSTAT_SESSION_SECRET`、`GOSTAT_IP_HMAC_SECRET` 和 `GOSTAT_METRICS_TOKEN` 必须使用三个不同的随机值；生产模式要求监控令牌为 `openssl rand -hex 32` 的 64 位十六进制输出。
 - 两把应用密钥至少 32 个字符，升级后继续沿用。IP HMAC 密钥变更会影响跨周期 IP 去重。
 - 宝塔 Nginx 终止 HTTPS，应用仅监听 `127.0.0.1:18081`；公网拒绝 `/metrics`。
 - 生产启动会拒绝公网监听地址、空数据库密码、可信代理头未配置 CIDR 以及默认管理员密码。

@@ -2188,6 +2188,9 @@ test("spider metrics distinguish a missing filter combination from zero crawls",
   const pending = evaluate('renderReportPage({unavailable: {spider: "spider_rollup_building", rows: "spider_rollup_building"}}, ROUTES.spider)');
   assert.equal(pending.match(/正在汇总已记录的蜘蛛访问/g)?.length, 1);
   assert.doesNotMatch(pending, /spider-summary-strip|当前周期没有蜘蛛/);
+  const versioned = evaluate('renderReportPage({spider_rule_version: "2026-12-16", spider: {crawl_count: 0}, rows: []}, ROUTES.spider)');
+  assert.match(versioned, /识别规则 2026-12-16/);
+  assert.match(versioned, /规则调整仅影响后续采集/);
   evaluate('window.setInterval = (callback, ms) => { globalThis.tick = callback; globalThis.interval = ms; return 1; }; window.clearInterval = () => {}; globalThis.rounds = 0; loadReport = () => rounds++; startReportRefresh("spider"); tick(); state.route = "sites"; tick();');
   assert.equal(evaluate("rounds"), 1);
   assert.equal(evaluate("interval"), 5000);

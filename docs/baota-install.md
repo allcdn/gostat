@@ -55,7 +55,7 @@ chmod 700 data
 | `GOSTAT_ADMIN_USERNAME`、`GOSTAT_ADMIN_PASSWORD` | 首次启动前设置独立管理员用户名和密码。生产模式会拒绝默认密码 `admin123` |
 | `GOSTAT_SESSION_SECRET` | 粘贴一条独立的 `openssl rand -hex 32` 输出 |
 | `GOSTAT_IP_HMAC_SECRET` | 再执行一次 `openssl rand -hex 32`，粘贴另一条不同输出 |
-| `GOSTAT_METRICS_TOKEN` | 第三次执行 `openssl rand -hex 32`，粘贴另一条不同输出 |
+| `GOSTAT_METRICS_TOKEN` | 第三次执行 `openssl rand -hex 32`，粘贴另一条不同输出；生产模式要求 64 位十六进制且不得与另外两把密钥相同 |
 | `GOSTAT_RUNTIME_CONFIG_PATH` | 默认 `./data/runtime-config.json`，无需改动 |
 | `GOSTAT_GEO_IPDB_PATH` | 默认 `./data/qqwry.ipdb`，无需改动 |
 

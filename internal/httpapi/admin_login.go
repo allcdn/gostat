@@ -4,15 +4,50 @@ import (
 	"context"
 	"net/http"
 	"strings"
+	"time"
 
 	"gostat/internal/domain"
+)
+
+const (
+	adminLoginSuffixCacheTTL     = 5 * time.Second
+	adminLoginSuffixLookupBudget = 500 * time.Millisecond
 )
 
 func (s *Server) adminLoginSuffix(ctx context.Context) (string, error) {
 	if s.Store == nil {
 		return domain.DefaultAdminLoginSuffix, nil
 	}
-	return s.Store.AdminLoginSuffix(ctx)
+	now := time.Now()
+	s.adminLoginMu.RLock()
+	if s.adminLoginSuffixExpires.After(now) {
+		suffix := s.adminLoginSuffixValue
+		s.adminLoginMu.RUnlock()
+		return suffix, nil
+	}
+	s.adminLoginMu.RUnlock()
+
+	s.adminLoginMu.Lock()
+	defer s.adminLoginMu.Unlock()
+	if s.adminLoginSuffixExpires.After(time.Now()) {
+		return s.adminLoginSuffixValue, nil
+	}
+	callCtx, cancel := context.WithTimeout(ctx, adminLoginSuffixLookupBudget)
+	defer cancel()
+	suffix, err := s.Store.AdminLoginSuffix(callCtx)
+	if err != nil {
+		return "", err
+	}
+	s.adminLoginSuffixValue = suffix
+	s.adminLoginSuffixExpires = time.Now().Add(adminLoginSuffixCacheTTL)
+	return suffix, nil
+}
+
+func (s *Server) setAdminLoginSuffixCache(suffix string) {
+	s.adminLoginMu.Lock()
+	defer s.adminLoginMu.Unlock()
+	s.adminLoginSuffixValue = suffix
+	s.adminLoginSuffixExpires = time.Now().Add(adminLoginSuffixCacheTTL)
 }
 
 func (s *Server) loginPageByPath(w http.ResponseWriter, r *http.Request) {
@@ -59,6 +94,7 @@ func (s *Server) updateAdminLoginSettings(w http.ResponseWriter, r *http.Request
 		jsonError(w, http.StatusInternalServerError, "login_settings_error", "保存登录入口设置失败，请稍后重试")
 		return
 	}
+	s.setAdminLoginSuffixCache(suffix)
 	s.Store.Audit(r.Context(), userFrom(r).ID, "admin.login.suffix.update", "global", 0, `{"changed":true}`)
 	path := domain.AdminLoginPath(suffix)
 	writeJSON(w, http.StatusOK, map[string]any{

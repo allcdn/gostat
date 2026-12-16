@@ -1,6 +1,7 @@
 package config
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -85,6 +86,7 @@ func TestNativeProductionSettings(t *testing.T) {
 	valid := Config{
 		Addr: "127.0.0.1:18081", BaseURL: "https://stats.example.org:8443", DBDSN: "app:p@tcp(127.0.0.1:3306)/stats",
 		SessionSecret: "separate-session-secret", IPHMACSecret: "separate-hmac-secret",
+		MetricsToken: strings.Repeat("3", 64),
 	}
 	if err := valid.ValidateProduction(); err != nil {
 		t.Fatal(err)
@@ -108,6 +110,22 @@ func TestNativeProductionSettings(t *testing.T) {
 	cfg.IPHMACSecret = cfg.SessionSecret
 	if err := cfg.ValidateProduction(); err == nil {
 		t.Error("accepted identical secrets")
+	}
+	for _, change := range []struct {
+		name  string
+		value string
+	}{
+		{name: "empty", value: ""},
+		{name: "short", value: strings.Repeat("3", 63)},
+		{name: "non-hex", value: strings.Repeat("g", 64)},
+		{name: "same as session secret", value: "separate-session-secret"},
+		{name: "same as IP HMAC secret", value: "separate-hmac-secret"},
+	} {
+		cfg := valid
+		cfg.MetricsToken = change.value
+		if err := cfg.ValidateProduction(); err == nil {
+			t.Errorf("accepted %s metrics token", change.name)
+		}
 	}
 	for _, addr := range []string{":18081", "0.0.0.0:18081", "localhost:18081", "127.0.0.1"} {
 		cfg := valid

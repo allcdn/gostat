@@ -15,6 +15,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"gostat/internal/domain"
 	"gostat/internal/hotstats"
 	"gostat/internal/repository/mariadb"
 )
@@ -102,8 +103,8 @@ func TestHotSpiderPersistedAndLiveUnion(t *testing.T) {
 		t.Helper()
 		r := read(filter)
 		want := SpiderSummary{CrawlerTypes: 2, CrawlCount: 4, CrawlPages: 2, CrawlerIPs: 1}
-		if r.Spider == nil || *r.Spider != want || len(r.Rows) != 2 || len(r.Unavailable) != 0 {
-			t.Fatalf("%s: spider=%+v rows=%+v unavailable=%v", phase, r.Spider, r.Rows, r.Unavailable)
+		if r.Spider == nil || *r.Spider != want || r.SpiderRuleVersion != domain.RobotRuleVersion || len(r.Rows) != 2 || len(r.Unavailable) != 0 {
+			t.Fatalf("%s: spider=%+v rule=%q rows=%+v unavailable=%v", phase, r.Spider, r.SpiderRuleVersion, r.Rows, r.Unavailable)
 		}
 		if row := r.Rows[0]; row.Label != "Alpha" || row.CrawlCount != 3 || row.CrawlPages != 2 || row.CrawlerIPs != 1 || row.Share != 0.75 || row.StartedAt != yesterday.UTC().Format(time.RFC3339Nano) || row.EndedAt != today.Add(time.Minute).UTC().Format(time.RFC3339Nano) {
 			t.Fatalf("%s Alpha: %+v", phase, row)

@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"gostat/internal/domain"
 	"gostat/internal/repository/mariadb"
 	"gostat/internal/spiderstats"
 )
@@ -187,9 +188,9 @@ func TestReportIdentityPeriods(t *testing.T) {
 			FROM seq_1_to_102`, f.SiteID, day.UTC())
 		r := run(t, ReportSpider, f)
 		want := SpiderSummary{CrawlerTypes: 101, CrawlCount: 102, CrawlPages: 2, CrawlerIPs: 1}
-		if r.Spider == nil || *r.Spider != want || len(r.Rows) != 100 || r.Rows[0].Label != "bot-002" ||
+		if r.Spider == nil || *r.Spider != want || r.SpiderRuleVersion != domain.RobotRuleVersion || len(r.Rows) != 100 || r.Rows[0].Label != "bot-002" ||
 			r.Rows[0].CrawlCount != 2 || r.Rows[0].Share != share(2, 101) || r.Rows[1].Label != "其他蜘蛛/爬虫" {
-			t.Fatalf("unexpected spider totals %+v, rows %d", r.Spider, len(r.Rows))
+			t.Fatalf("unexpected spider totals %+v, rule=%q, rows %d", r.Spider, r.SpiderRuleVersion, len(r.Rows))
 		}
 	})
 	t.Run("IP pagination and legacy geography", func(t *testing.T) {

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"gostat/internal/domain"
 	"gostat/internal/searchref"
 	"gostat/internal/spiderstats"
 )
@@ -1863,6 +1864,7 @@ func (s *Store) SpiderReport(ctx context.Context, filter Filter) (Report, error)
 	report.UpdatedAt = resolved.Now.UTC()
 	report.Coverage = newCoverage(resolved)
 	report.Columns = spiderColumns
+	report.SpiderRuleVersion = domain.RobotRuleVersion
 	filters, err := activeDimensionFilters(filter)
 	if err != nil {
 		return Report{}, err

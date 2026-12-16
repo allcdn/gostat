@@ -198,6 +198,55 @@ func TestRobotClassificationUsesSearchCrawlerName(t *testing.T) {
 	}
 }
 
+func TestRobotClassificationCoversCommonCrawlers(t *testing.T) {
+	tests := map[string]string{
+		"Mozilla/5.0 (compatible; Googlebot-Image/1.0; +http://www.google.com/bot.html)":                  "Googlebot",
+		"Mozilla/5.0 (compatible; Bingbot/2.0; +http://www.bing.com/bingbot.htm)":                         "Bingbot",
+		"Sogou Pic Spider/3.0(+http://www.sogou.com/docs/help/webmasters.htm#07)":                         "搜狗蜘蛛",
+		"Mozilla/5.0 (compatible; YandexImages/3.0; +http://yandex.com/bots)":                             "YandexBot",
+		"Mozilla/5.0 (compatible; Yeti/1.1; +http://naver.me/bot)":                                        "Naver Yeti",
+		"Mozilla/5.0 (compatible; GPTBot/1.2; +https://openai.com/bot)":                                   "OpenAI 爬虫",
+		"Mozilla/5.0 (compatible; Claude-User/1.0; +https://www.anthropic.com/bot)":                       "ClaudeBot",
+		"Mozilla/5.0 (compatible; Perplexity-User/1.0; +https://perplexity.ai/perplexity-user)":           "PerplexityBot",
+		"Mozilla/5.0 (compatible; cohere-training-data-crawler/1.0; +https://cohere.com)":                 "Cohere AI",
+		"Mozilla/5.0 (compatible; DataForSeoBot/1.0; +https://dataforseo.com)":                            "DataForSeoBot",
+		"Mozilla/5.0 (compatible; BLEXBot/1.0; +http://webmeup.com/crawler.html)":                         "BLEXBot",
+		"Mozilla/5.0 (compatible; Screaming Frog SEO Spider/21.0)":                                        "Screaming Frog",
+		"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/120.0 Safari/537.36 Chrome-Lighthouse": "Lighthouse",
+		"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 HeadlessChrome/120.0 Safari/537.36":           "无头浏览器",
+		"Mozilla/5.0 (compatible; RedditBot/1.0; +https://www.reddit.com/robot)":                          "RedditBot",
+		"Mozilla/5.0 (compatible; ImagesiftBot; +https://imagesift.com)":                                  "ImagesiftBot",
+		"Mozilla/5.0 (compatible; FooSpider/1.0)":                                                         "其他蜘蛛/爬虫",
+		"Mozilla/5.0 (compatible; AcmeCrawler/1.0)":                                                       "其他蜘蛛/爬虫",
+		"Scrapy/2.11.0 (+https://scrapy.org)":                                                             "其他蜘蛛/爬虫",
+	}
+	for ua, want := range tests {
+		if got := classifyUserAgent(ua).Robot; got != want {
+			t.Fatalf("classifyUserAgent(%q).Robot = %q, want %q", ua, got, want)
+		}
+	}
+}
+
+func TestRobotClassificationKeepsHumanProducts(t *testing.T) {
+	tests := []string{
+		"Mozilla/5.0 (Linux; Android 9; CUBOT X19) AppleWebKit/537.36 Chrome/120.0.0.0 Mobile Safari/537.36",
+		"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 YaBrowser/24.4 Safari/537.36",
+		"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 SpiderMonkey/115.0",
+		"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36 DuckDuckGo/5.0",
+	}
+	for _, ua := range tests {
+		if got := classifyUserAgent(ua).Robot; got != "" {
+			t.Fatalf("classifyUserAgent(%q).Robot = %q, want human", ua, got)
+		}
+	}
+}
+
+func TestRobotRuleVersionIsSet(t *testing.T) {
+	if strings.TrimSpace(domain.RobotRuleVersion) == "" {
+		t.Fatal("robot rule version is empty")
+	}
+}
+
 func TestClassifyUserAgent(t *testing.T) {
 	tests := []struct {
 		name, ua, device, os, browser, robot string

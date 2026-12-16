@@ -268,6 +268,7 @@ type Report struct {
 	CurrentCursor        string            `json:"current_cursor,omitempty"`
 	URLBase              string            `json:"url_base,omitempty"`
 	Spider               *SpiderSummary    `json:"spider,omitempty"`
+	SpiderRuleVersion    string            `json:"spider_rule_version,omitempty"`
 	DomainRoot           string            `json:"domain_root,omitempty"`
 	DomainRoots          []DomainRoot      `json:"domain_roots,omitempty"`
 	DomainRootsTruncated bool              `json:"domain_roots_truncated,omitempty"`

@@ -27,6 +27,83 @@ type cardBackfillTarget struct {
 	incomplete bool
 }
 
+type cardRecount struct {
+	sessions, multi, closed, duration int64
+	invalid                           bool
+}
+
+func (r *cardRecount) add(multi, closed, duration int64) {
+	r.sessions++
+	r.multi += multi
+	r.closed += closed
+	r.duration += duration
+}
+
+type cardContribution struct {
+	multi, closed, duration int64
+}
+
+func sessionCardContribution(values []any) (cardContribution, bool) {
+	var contribution cardContribution
+	if len(values) < 12 {
+		return contribution, false
+	}
+	var pages int64
+	if values[6] != nil && stringValue(values[6]) != "" {
+		n, err := strconv.ParseInt(stringValue(values[6]), 10, 64)
+		if err != nil || n <= 0 {
+			return contribution, false
+		}
+		pages = n
+	} else if values[7] != nil {
+		n, err := strconv.ParseInt(stringValue(values[7]), 10, 64)
+		if err != nil || n <= 0 {
+			return contribution, false
+		}
+		pages = n
+	}
+	if pages <= 0 {
+		return contribution, false
+	}
+	closed, duration, ok := sessionCloseState(values)
+	if !ok {
+		return contribution, false
+	}
+	if pages > 1 {
+		contribution.multi = 1
+	}
+	if closed {
+		contribution.closed = 1
+		contribution.duration = duration
+	}
+	return contribution, true
+}
+
+func sessionCloseState(values []any) (bool, int64, bool) {
+	if values[8] != nil {
+		closed := stringValue(values[8]) != ""
+		duration, ok := parseSessionDuration(values[10])
+		if !ok || (!closed && duration > 0) {
+			return false, 0, false
+		}
+		return closed, duration, true
+	}
+	closed := stringValue(values[9]) != ""
+	duration, ok := parseSessionDuration(values[11])
+	if !ok || (!closed && duration > 0) {
+		return false, 0, false
+	}
+	return closed, duration, true
+}
+
+func parseSessionDuration(value any) (int64, bool) {
+	if value == nil || stringValue(value) == "" {
+		return 0, true
+	}
+	duration, err := strconv.ParseInt(stringValue(value), 10, 64)
+	return duration, err == nil && duration >= 0
+}
+
 // BackfillCardSnapshots 把升级前或中途失效的会话逐条、幂等地并入站点热卡片。
 // 它不依赖一次扫描期间访问次数保持不变，因此可在持续采集时运行并逐步收敛。
 func (s *Store) BackfillCardSnapshots(ctx context.Context, sites []domain.Site) (CardBackfillResult, error) {
@@ -122,6 +199,17 @@ func (s *Store) backfillSiteCards(ctx context.Context, site domain.Site) (int, i
 	for _, target := range targets {
 		target.incomplete = false
 	}
+	expectedRevisions, err := s.captureCardRevisions(ctx, site.ID, targets)
+	if err != nil {
+		return completed, 0, err
+	}
+	recounts := make(map[string]*cardRecount)
+	recount := func(key string) *cardRecount {
+		if recounts[key] == nil {
+			recounts[key] = &cardRecount{}
+		}
+		return recounts[key]
+	}
 	if err := backfillSessionCard.Load(ctx, s.client).Err(); err != nil {
 		return completed, 0, err
 	}
@@ -157,7 +245,8 @@ func (s *Store) backfillSiteCards(ctx context.Context, site domain.Site) (int, i
 				key := s.key("session", strconv.FormatInt(site.ID, 10), member)
 				reads = append(reads, sessionRead{
 					key: key,
-					cmd: pipe.HMGet(ctx, key, "started_at", "start_day", "start_hour", "visit_day", "visit_hour", "card_counted"),
+					cmd: pipe.HMGet(ctx, key, "started_at", "start_day", "start_hour", "visit_day", "visit_hour", "card_counted",
+						"visit_pages", "page_views", "visit_closed_ms", "ended_at", "visit_duration_ms", "duration_ms"),
 				})
 			}
 			if len(reads) > 0 {
@@ -166,16 +255,14 @@ func (s *Store) backfillSiteCards(ctx context.Context, site domain.Site) (int, i
 				}
 				write := s.client.Pipeline()
 				type sessionWrite struct {
-					target *cardBackfillTarget
-					cmd    *redis.Cmd
+					target          *cardBackfillTarget
+					dayKey, hourKey string
+					cmd             *redis.Cmd
 				}
 				writes := make([]sessionWrite, 0, len(reads))
 				for _, read := range reads {
 					values := read.cmd.Val()
-					if len(values) < 6 {
-						continue
-					}
-					if stringValue(values[5]) == "1" {
+					if len(values) < 12 {
 						continue
 					}
 					startDay := stringValue(values[1])
@@ -183,9 +270,9 @@ func (s *Store) backfillSiteCards(ctx context.Context, site domain.Site) (int, i
 					visitDay := stringValue(values[3])
 					visitHour := stringValue(values[4])
 					var startedAt time.Time
-					if startDay == "" || startHour == "" || visitDay == "" || visitHour == "" {
+					if visitDay == "" || visitHour == "" {
 						startedAt, err = parseTime(stringValue(values[0]))
-						if err != nil {
+						if err != nil || startedAt.IsZero() {
 							continue
 						}
 					}
@@ -206,8 +293,24 @@ func (s *Store) backfillSiteCards(ctx context.Context, site domain.Site) (int, i
 						continue
 					}
 					hourKey := s.key("agg", "hour", strconv.FormatInt(site.ID, 10), visitHour)
+					dayStats, hourStats := recount(target.dayKey), recount(hourKey)
+					contribution, ok := sessionCardContribution(values)
+					if ok {
+						dayStats.add(contribution.multi, contribution.closed, contribution.duration)
+						hourStats.add(contribution.multi, contribution.closed, contribution.duration)
+					} else {
+						dayStats.invalid = true
+						hourStats.invalid = true
+					}
+					counted := stringValue(values[5]) == "1"
+					if counted {
+						continue
+					}
+					// 未计入的旧会话交给增量补录；若它仍在实时变化，不能把本次扫描结果当作权威快照。
+					dayStats.invalid = true
+					hourStats.invalid = true
 					cmd := backfillSessionCard.Run(ctx, write, []string{read.key, target.dayKey, hourKey}, site.ID)
-					writes = append(writes, sessionWrite{target: target, cmd: cmd})
+					writes = append(writes, sessionWrite{target: target, dayKey: target.dayKey, hourKey: hourKey, cmd: cmd})
 				}
 				if len(writes) > 0 {
 					if _, err := write.Exec(ctx); err != nil {
@@ -220,6 +323,12 @@ func (s *Store) backfillSiteCards(ctx context.Context, site domain.Site) (int, i
 						}
 						if status < 0 {
 							item.target.incomplete = true
+							if stats := recounts[item.dayKey]; stats != nil {
+								stats.invalid = true
+							}
+							if stats := recounts[item.hourKey]; stats != nil {
+								stats.invalid = true
+							}
 						}
 					}
 				}
@@ -229,6 +338,24 @@ func (s *Store) backfillSiteCards(ctx context.Context, site domain.Site) (int, i
 			break
 		}
 		cursor = next
+	}
+
+	// 旧版本可能在内存中留下 card_sessions != visits 但 card_counted 已全部为 1 的卡片。
+	// 只有活跃会话统计完整、与桶 visits 一致，且扫描期间修订号未变化时才用权威结果覆盖。
+	if !tooLarge {
+		for key, stats := range recounts {
+			if stats.invalid {
+				continue
+			}
+			expected, ok := expectedRevisions[key]
+			if !ok {
+				continue
+			}
+			if _, err := reconcileCardBucket.Run(ctx, s.client, []string{key, dirtySet, dirtyIndex},
+				expected, stats.sessions, stats.multi, stats.closed, stats.duration, dirtyScore).Int(); err != nil {
+				return completed, 0, err
+			}
+		}
 	}
 
 	incomplete := 0
@@ -273,6 +400,44 @@ func (s *Store) finalizeCardTarget(ctx context.Context, siteID int64, target *ca
 		return false, err
 	}
 	return status == 1, nil
+}
+
+func (s *Store) captureCardRevisions(ctx context.Context, siteID int64, targets map[string]*cardBackfillTarget) (map[string]string, error) {
+	seen := make(map[string]struct{})
+	keys := make([]string, 0, len(targets)*24)
+	add := func(key string) {
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, key)
+	}
+	for _, target := range targets {
+		add(target.dayKey)
+		for _, hourKey := range s.cardHourKeys(siteID, target.start, target.end) {
+			add(hourKey)
+		}
+	}
+	out := make(map[string]string, len(keys))
+	if len(keys) == 0 {
+		return out, nil
+	}
+	pipe := s.client.Pipeline()
+	cmds := make([]*redis.SliceCmd, len(keys))
+	for i, key := range keys {
+		cmds[i] = pipe.HMGet(ctx, key, "card_revision")
+	}
+	if _, err := pipe.Exec(ctx); err != nil && !errors.Is(err, redis.Nil) {
+		return nil, err
+	}
+	for i, cmd := range cmds {
+		revision := "0"
+		if values := cmd.Val(); len(values) > 0 && stringValue(values[0]) != "" {
+			revision = stringValue(values[0])
+		}
+		out[keys[i]] = revision
+	}
+	return out, nil
 }
 
 func cardBucketComplete(values map[string]string) bool {
@@ -347,6 +512,31 @@ if complete then
   return 1
 end
 return 0
+`)
+
+var reconcileCardBucket = redis.NewScript(`
+if redis.call('EXISTS', KEYS[1]) == 0 then return -1 end
+local expected = ARGV[1]
+local current = redis.call('HGET', KEYS[1], 'card_revision') or '0'
+if current ~= expected then return 0 end
+local visits = tonumber(redis.call('HGET', KEYS[1], 'visits') or '-1')
+local sessions = tonumber(ARGV[2])
+local multi = tonumber(ARGV[3])
+local closed = tonumber(ARGV[4])
+local duration = tonumber(ARGV[5])
+if not visits or not sessions or not multi or not closed or not duration or
+   visits ~= sessions or sessions < 0 or multi < 0 or multi > sessions or
+   closed < 0 or closed > sessions or duration < 0 or (closed == 0 and duration > 0) then
+  return -1
+end
+redis.call('HSET', KEYS[1], 'card_sessions', sessions, 'card_multi_sessions', multi,
+  'card_closed', closed, 'card_duration_ms', duration, 'card_complete', '1')
+redis.call('HINCRBY', KEYS[1], 'card_revision', 1)
+redis.call('SADD', KEYS[2], KEYS[1])
+redis.call('ZADD', KEYS[3], 'NX', ARGV[6], KEYS[2])
+redis.call('EXPIRE', KEYS[2], 86400)
+redis.call('EXPIRE', KEYS[3], 86400)
+return 1
 `)
 
 func stringValue(value any) string {

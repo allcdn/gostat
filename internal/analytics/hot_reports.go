@@ -533,6 +533,7 @@ func (s *Store) hotSpiderReport(ctx context.Context, filter Filter) (Report, err
 	report := s.newReport(ReportSpider, filter)
 	report.UpdatedAt = resolved.Now.UTC()
 	report.Columns = spiderColumns
+	report.SpiderRuleVersion = domain.RobotRuleVersion
 	report.Coverage = Coverage{Start: resolved.StartAt, End: resolved.EndAt, State: "complete", Accuracy: "exact"}
 	filters, err := activeDimensionFilters(filter)
 	if err != nil {

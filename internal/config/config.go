@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -183,6 +184,15 @@ func (cfg Config) ValidateProduction() error {
 	}
 	if cfg.SessionSecret == cfg.IPHMACSecret {
 		return errors.New("use separate GOSTAT_SESSION_SECRET and GOSTAT_IP_HMAC_SECRET values")
+	}
+	if len(cfg.MetricsToken) != 64 {
+		return errors.New("set GOSTAT_METRICS_TOKEN to a 64-hex-character random value from openssl rand -hex 32")
+	}
+	if _, err := hex.DecodeString(cfg.MetricsToken); err != nil {
+		return errors.New("GOSTAT_METRICS_TOKEN must be the 64-hex-character output of openssl rand -hex 32")
+	}
+	if cfg.MetricsToken == cfg.SessionSecret || cfg.MetricsToken == cfg.IPHMACSecret {
+		return errors.New("use a separate GOSTAT_METRICS_TOKEN value")
 	}
 	return nil
 }

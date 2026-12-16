@@ -56,6 +56,9 @@ type Server struct {
 	loginUsage               usageWindow
 	queryUsage               usageWindow
 	exportUsage              usageWindow
+	adminLoginMu             sync.RWMutex
+	adminLoginSuffixValue    string
+	adminLoginSuffixExpires  time.Time
 	DBDSN                    string
 	RedisAddr                string
 	RedisPassword            string

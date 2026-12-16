@@ -82,6 +82,7 @@ local function prepare_card_bucket(key)
   if redis.call('EXISTS', key) == 0 then return false end
   if redis.call('HEXISTS', key, 'card_complete') == 0 then
     redis.call('HSET', key, 'card_complete', '0')
+    redis.call('HINCRBY', key, 'card_revision', 1)
   end
   return true
 end
@@ -89,6 +90,7 @@ local function mark_card_incomplete(key)
   if redis.call('EXISTS', key) == 0 then return end
   if redis.call('HGET', key, 'card_complete') ~= '0' then
     redis.call('HSET', key, 'card_complete', '0')
+    redis.call('HINCRBY', key, 'card_revision', 1)
   end
 end
 
@@ -114,13 +116,13 @@ redis.call('HINCRBY', KEYS[2], 'pv', 1)
 redis.call('HSET', KEYS[2], 'site_id', site_id, 'bucket_date', day, 'updated_at', at)
 if day_card_new then
   redis.call('HSET', KEYS[2], 'card_complete', '1', 'card_sessions', 0,
-    'card_multi_sessions', 0, 'card_closed', 0, 'card_duration_ms', 0)
+    'card_multi_sessions', 0, 'card_closed', 0, 'card_duration_ms', 0, 'card_revision', 0)
 end
 redis.call('HINCRBY', KEYS[3], 'pv', 1)
 redis.call('HSET', KEYS[3], 'site_id', site_id, 'bucket_hour', hour, 'updated_at', at)
 if hour_card_new then
   redis.call('HSET', KEYS[3], 'card_complete', '1', 'card_sessions', 0,
-    'card_multi_sessions', 0, 'card_closed', 0, 'card_duration_ms', 0)
+    'card_multi_sessions', 0, 'card_closed', 0, 'card_duration_ms', 0, 'card_revision', 0)
 end
 redis.call('EXPIRE', KEYS[2], aggregate_ttl)
 redis.call('EXPIRE', KEYS[3], hour_ttl)
@@ -223,6 +225,8 @@ if new_visit then
   if day_ready and hour_ready then
     redis.call('HINCRBY', card_day_key, 'card_sessions', 1)
     redis.call('HINCRBY', card_hour_key, 'card_sessions', 1)
+    redis.call('HINCRBY', card_day_key, 'card_revision', 1)
+    redis.call('HINCRBY', card_hour_key, 'card_revision', 1)
     redis.call('HSET', KEYS[10], 'card_counted', '1')
   else
     redis.call('HSET', KEYS[10], 'card_counted', '0')
@@ -234,6 +238,8 @@ elseif card_counted then
     if day_ready and hour_ready then
       redis.call('HINCRBY', card_day_key, 'card_multi_sessions', 1)
       redis.call('HINCRBY', card_hour_key, 'card_multi_sessions', 1)
+      redis.call('HINCRBY', card_day_key, 'card_revision', 1)
+      redis.call('HINCRBY', card_hour_key, 'card_revision', 1)
     else
       redis.call('HSET', KEYS[10], 'card_counted', '0')
       mark_card_incomplete(card_day_key)
@@ -366,6 +372,7 @@ local function mark_card_incomplete(key)
   if redis.call('EXISTS', key) == 0 then return end
   if redis.call('HGET', key, 'card_complete') ~= '0' then
     redis.call('HSET', key, 'card_complete', '0')
+    redis.call('HINCRBY', key, 'card_revision', 1)
   end
 end
 local visit_day = session[8]
@@ -399,7 +406,10 @@ local card_counted = session[13] == '1'
 if card_counted then
   if day_ready and hour_ready then
     for _, key in ipairs({day_key, hour_key}) do
-      if redis.call('HEXISTS', key, 'card_complete') == 0 then redis.call('HSET', key, 'card_complete', '0') end
+      if redis.call('HEXISTS', key, 'card_complete') == 0 then
+        redis.call('HSET', key, 'card_complete', '0')
+        redis.call('HINCRBY', key, 'card_revision', 1)
+      end
     end
     if first_close then
       redis.call('HINCRBY', day_key, 'card_closed', 1)
@@ -407,6 +417,8 @@ if card_counted then
     end
     redis.call('HINCRBY', day_key, 'card_duration_ms', duration)
     redis.call('HINCRBY', hour_key, 'card_duration_ms', duration)
+    redis.call('HINCRBY', day_key, 'card_revision', 1)
+    redis.call('HINCRBY', hour_key, 'card_revision', 1)
   else
     redis.call('HSET', KEYS[4], 'card_counted', '0')
     mark_card_incomplete(day_key)

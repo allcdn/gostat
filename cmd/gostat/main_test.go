@@ -10,7 +10,7 @@ import (
 func TestLoadConfigReadsEnvironmentFile(t *testing.T) {
 	clearMainEnvForTest(t,
 		"GOSTAT_BASE_URL", "GOSTAT_DB_DSN", "GOSTAT_SESSION_SECRET", "GOSTAT_IP_HMAC_SECRET",
-		"GOSTAT_RUNTIME_CONFIG_PATH", "GOSTAT_REDIS_DB",
+		"GOSTAT_METRICS_TOKEN", "GOSTAT_RUNTIME_CONFIG_PATH", "GOSTAT_REDIS_DB",
 	)
 	path := filepath.Join(t.TempDir(), "gostat.env")
 	body := strings.Join([]string{
@@ -18,6 +18,7 @@ func TestLoadConfigReadsEnvironmentFile(t *testing.T) {
 		"GOSTAT_DB_DSN=app:password@tcp(127.0.0.1:3306)/gostat",
 		"GOSTAT_SESSION_SECRET=01234567890123456789012345678901",
 		"GOSTAT_IP_HMAC_SECRET=abcdefghijabcdefghijabcdefghij01",
+		"GOSTAT_METRICS_TOKEN=" + strings.Repeat("3", 64),
 		"GOSTAT_ADMIN_PASSWORD=first-install-password",
 		"GOSTAT_RUNTIME_CONFIG_PATH=" + filepath.Join(t.TempDir(), "runtime-config.json"),
 	}, "\n")

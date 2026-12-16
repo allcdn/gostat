@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"gostat/internal/domain"
 )
@@ -83,5 +84,43 @@ func TestAdminLoginSuffixEntryAndSettings(t *testing.T) {
 	}
 	if suffix, err := store.AdminLoginSuffix(ctx); err != nil || suffix != domain.DefaultAdminLoginSuffix {
 		t.Fatalf("reset suffix=%q err=%v", suffix, err)
+	}
+}
+
+func TestAdminLoginSuffixLookupUsesBoundedCache(t *testing.T) {
+	store, _ := bootstrapTestStore(t)
+	ctx := t.Context()
+	server := &Server{Store: store}
+	handler := server.Handler()
+
+	if got := adminRequest(handler, http.MethodGet, "/path-scan-cache-test", "", "", false); got.Code != http.StatusNotFound {
+		t.Fatalf("initial scan status=%d", got.Code)
+	}
+	server.adminLoginMu.RLock()
+	cachedSuffix, expires := server.adminLoginSuffixValue, server.adminLoginSuffixExpires
+	server.adminLoginMu.RUnlock()
+	if cachedSuffix != domain.DefaultAdminLoginSuffix || !expires.After(time.Now()) {
+		t.Fatalf("cached suffix=%q expires=%v", cachedSuffix, expires)
+	}
+
+	const hidden = "cache-test-9k2m"
+	if _, err := store.SaveAdminLoginSuffix(ctx, hidden); err != nil {
+		t.Fatal(err)
+	}
+	if got := adminRequest(handler, http.MethodGet, "/"+hidden, "", "", false); got.Code != http.StatusNotFound {
+		t.Fatalf("fresh cache unexpectedly exposed the direct database change: status=%d", got.Code)
+	}
+	if got := adminRequest(handler, http.MethodGet, "/login", "", "", false); got.Code != http.StatusOK {
+		t.Fatalf("fresh cache unexpectedly retired the default login: status=%d", got.Code)
+	}
+
+	server.adminLoginMu.Lock()
+	server.adminLoginSuffixExpires = time.Now().Add(-time.Second)
+	server.adminLoginMu.Unlock()
+	if got := adminRequest(handler, http.MethodGet, "/"+hidden, "", "", false); got.Code != http.StatusOK {
+		t.Fatalf("expired cache did not reload the custom login: status=%d", got.Code)
+	}
+	if got := adminRequest(handler, http.MethodGet, "/login", "", "", false); got.Code != http.StatusNotFound {
+		t.Fatalf("expired cache did not retire the default login: status=%d", got.Code)
 	}
 }

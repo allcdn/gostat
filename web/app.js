@@ -1139,7 +1139,7 @@ function renderReportPage(payload, route) {
       ${route.report === "domain" ? "" : route.report === "spider" ? (spiderStatusInTable ? "" : spiderSummaryStrip(payload.spider || {}, missing.spider)) : summaryStrip(summary, { source, sortable: sortable || route.report === "landing" })}
       ${route.report === "domain" || route.report === "spider" ? "" : periodCountNote(summary.coverage || payload.coverage, payload.rows)}
       ${route.report === "spider" && (missing["spider.crawl_pages"] || missing["spider.crawler_ips"]) ? '<p class="metric-data-note" role="status">部分抓取记录缺少去重依据，对应指标显示为“—”；抓取次数不受影响。</p>' : ""}
-      ${reportScopeNote(route, source)}
+      ${reportScopeNote(route, source, payload)}
     ${reportListPanel(payload, route)}
   </div>`;
 }
@@ -1162,9 +1162,12 @@ function reportListPanel(payload, route) {
   </section>`;
 }
 
-function reportScopeNote(route, source = false) {
+function reportScopeNote(route, source = false, payload = {}) {
   if (source) return '<p class="report-scope-note">来源指标按访问次数展示；每项来源的 UV 和独立 IP 单独去重，不能横向相加得到全站数据。</p>';
-  if (route.report === "spider") return '<p class="report-scope-note">蜘蛛与爬虫只在本页展示，不纳入真实流量、访客和会话统计；独立爬虫 IP 仅统计仍在 IP 地址保存周期内的记录。</p>';
+  if (route.report === "spider") {
+    const version = String(payload.spider_rule_version || "").trim();
+    return `<p class="report-scope-note">蜘蛛与爬虫只在本页展示，不纳入真实流量、访客和会话统计；独立爬虫 IP 仅统计仍在 IP 地址保存周期内的记录。${version ? `识别规则 ${escapeHtml(version)}，规则调整仅影响后续采集。` : ""}</p>`;
+  }
   if (["page", "landing", "domain"].includes(route.report)) return '<p class="report-scope-note">浏览量（PV）按页面访问事件统计；访客数（UV）和独立 IP 在每项页面或域名内单独去重。</p>';
   if (["loyalty", "activity"].includes(route.report)) return '<p class="report-scope-note">分布按访客归并。热聚合模式仅使用仍可读取的近期会话；占比以本表已分类访客为分母，不代表长期访客占比。</p>';
   if (route.report === "visitor") return '<p class="report-scope-note">首次到访在所选周期内的是新访客；此前已到访、在本期再次访问的是老访客。同一访客在周期内只归入一类，占比以已分类访客为分母。</p>';

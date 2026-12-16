@@ -1273,6 +1273,9 @@ components:
             crawl_count: {$ref: '#/components/schemas/Count'}
             crawl_pages: {$ref: '#/components/schemas/Count'}
             crawler_ips: {$ref: '#/components/schemas/Count'}
+        spider_rule_version:
+          type: string
+          description: 仅 spider 报表返回的 User-Agent 识别规则版本。规则调整仅影响后续采集，不回算已入库的蜘蛛摘要。
 
     SiteInput:
       type: object

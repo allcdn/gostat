@@ -34,23 +34,72 @@ type robotRule struct {
 }
 
 var robotRules = []robotRule{
+	// 搜索引擎与站点爬虫
 	{name: "百度蜘蛛", terms: []string{"baiduspider"}},
-	{name: "Googlebot", terms: []string{"googlebot", "google-inspectiontool", "adsbot-google", "mediapartners-google", "googleother", "google-extended"}},
+	{name: "Googlebot", terms: []string{"googlebot", "google-inspectiontool", "adsbot-google", "mediapartners-google",
+		"googleother", "google-extended", "storebot-google", "feedfetcher-google", "google-read-aloud",
+		"duplexweb-google", "apis-google", "google-safety", "google-cloudvertexbot"}},
 	{name: "Bingbot", terms: []string{"bingbot", "bingpreview", "adidxbot", "msnbot"}},
-	{name: "搜狗蜘蛛", terms: []string{"sogou web spider", "sogou spider", "sogou news spider"}},
+	{name: "搜狗蜘蛛", terms: []string{"sogou web spider", "sogou spider", "sogou news spider", "sogou pic spider", "sogou inst spider"}},
 	{name: "360蜘蛛", terms: []string{"360spider", "haosouspider"}},
-	{name: "YandexBot", terms: []string{"yandexbot", "yandeximages", "yandex.com/bots"}},
+	{name: "YandexBot", terms: []string{"yandexbot", "yandeximages", "yandexvideo", "yandexmedia", "yandexblogs",
+		"yandexfavicons", "yandexwebmaster", "yandexrenderresourcesbot", "yandexsitelinks", "yandexaccessibilitybot", "yandex.com/bots"}},
 	{name: "Bytespider", terms: []string{"bytespider"}},
 	{name: "PetalBot", terms: []string{"petalbot"}},
 	{name: "神马蜘蛛", terms: []string{"yisouspider", "shenmaspider"}},
 	{name: "Applebot", terms: []string{"applebot"}},
-	{name: "DuckDuckBot", terms: []string{"duckduckbot"}},
+	{name: "DuckDuckBot", terms: []string{"duckduckbot", "duckassistbot"}},
 	{name: "Yahoo Slurp", terms: []string{"slurp"}},
+	{name: "Naver Yeti", terms: []string{"yeti/", "naverbot"}},
+	{name: "DaumBot", terms: []string{"daumoa"}},
+	{name: "SeznamBot", terms: []string{"seznambot"}},
+	{name: "MojeekBot", terms: []string{"mojeekbot"}},
+	{name: "Qwantify", terms: []string{"qwantify"}},
+	{name: "Exabot", terms: []string{"exabot"}},
+	{name: "Mail.RU Bot", terms: []string{"mail.ru_bot"}},
+	{name: "有道蜘蛛", terms: []string{"youdaobot", "yodaobot"}},
+	{name: "JikeSpider", terms: []string{"jikespider"}},
+	{name: "EasouSpider", terms: []string{"easouspider"}},
+	{name: "SosoSpider", terms: []string{"sosospider"}},
+
+	// AI 与数据抓取
 	{name: "OpenAI 爬虫", terms: []string{"gptbot", "chatgpt-user", "oai-searchbot"}},
-	{name: "ClaudeBot", terms: []string{"claudebot", "anthropic-ai"}},
-	{name: "PerplexityBot", terms: []string{"perplexitybot"}},
+	{name: "ClaudeBot", terms: []string{"claudebot", "claude-user", "claude-searchbot", "claude-web", "anthropic-ai"}},
+	{name: "PerplexityBot", terms: []string{"perplexitybot", "perplexity-user"}},
 	{name: "Common Crawl", terms: []string{"ccbot"}},
 	{name: "Amazonbot", terms: []string{"amazonbot"}},
+	{name: "Diffbot", terms: []string{"diffbot"}},
+	{name: "Cohere AI", terms: []string{"cohere-ai", "cohere-training-data-crawler"}},
+	{name: "AI2Bot", terms: []string{"ai2bot"}},
+	{name: "OmgiliBot", terms: []string{"omgilibot", "omgili"}},
+	{name: "ImagesiftBot", terms: []string{"imagesiftbot"}},
+	{name: "MistralAI", terms: []string{"mistralai-user"}},
+	{name: "PanguBot", terms: []string{"pangubot"}},
+	{name: "YouBot", terms: []string{"youbot"}},
+	{name: "Timpibot", terms: []string{"timpibot"}},
+	{name: "Webzio", terms: []string{"webzio-extended"}},
+	{name: "Kangaroo Bot", terms: []string{"kangaroo bot"}},
+
+	// SEO、流量分析与链接情报
+	{name: "AhrefsBot", terms: []string{"ahrefsbot"}},
+	{name: "SemrushBot", terms: []string{"semrushbot"}},
+	{name: "MJ12bot", terms: []string{"mj12bot"}},
+	{name: "DotBot", terms: []string{"dotbot"}},
+	{name: "BLEXBot", terms: []string{"blexbot"}},
+	{name: "DataForSeoBot", terms: []string{"dataforseobot"}},
+	{name: "Screaming Frog", terms: []string{"screaming frog seo spider"}},
+	{name: "SiteAuditBot", terms: []string{"siteauditbot"}},
+	{name: "SEOkicks", terms: []string{"seokicks"}},
+	{name: "SeobilityBot", terms: []string{"seobilitybot"}},
+	{name: "RyteBot", terms: []string{"rytebot"}},
+	{name: "SISTRIX", terms: []string{"sistrix"}},
+	{name: "SerpstatBot", terms: []string{"serpstatbot"}},
+	{name: "Linkdexbot", terms: []string{"linkdexbot"}},
+	{name: "MegaIndex", terms: []string{"megaindex"}},
+	{name: "ZoomInfoBot", terms: []string{"zoominfobot"}},
+	{name: "Botify", terms: []string{"botify"}},
+
+	// 社交平台与链接预览
 	{name: "Meta 预览", terms: []string{"facebookexternalhit", "facebookcatalog", "meta-externalagent", "meta-externalfetcher"}},
 	{name: "Twitterbot", terms: []string{"twitterbot"}},
 	{name: "LinkedInBot", terms: []string{"linkedinbot"}},
@@ -58,17 +107,24 @@ var robotRules = []robotRule{
 	{name: "Discordbot", terms: []string{"discordbot"}},
 	{name: "Slackbot", terms: []string{"slackbot"}},
 	{name: "Pinterestbot", terms: []string{"pinterestbot"}},
-	{name: "AhrefsBot", terms: []string{"ahrefsbot"}},
-	{name: "SemrushBot", terms: []string{"semrushbot"}},
-	{name: "MJ12bot", terms: []string{"mj12bot"}},
-	{name: "DotBot", terms: []string{"dotbot"}},
-	{name: "监控机器人", terms: []string{"uptimerobot", "pingdom", "statuscake", "site24x7", "better uptime", "betterstack"}},
-	{name: "无头浏览器", terms: []string{"headlesschrome", "headless firefox", "phantomjs"}},
+	{name: "RedditBot", terms: []string{"redditbot"}},
+	{name: "VKShare", terms: []string{"vkshare"}},
+	{name: "Skype Preview", terms: []string{"skypeuripreview"}},
+	{name: "Embedly", terms: []string{"embedly"}},
+	{name: "Iframely", terms: []string{"iframely"}},
+	{name: "W3C Validator", terms: []string{"w3c_validator"}},
+
+	// 监控、性能审计与自动化浏览器
+	{name: "监控机器人", terms: []string{"uptimerobot", "pingdom", "statuscake", "site24x7", "better uptime", "betterstack",
+		"gtmetrix", "checkly", "datadogsynthetics", "newrelicpinger", "uptime-kuma", "updown.io", "freshping",
+		"hetrixtools", "nixstats", "nodeping", "internetvista", "uptime.com"}},
+	{name: "Lighthouse", terms: []string{"chrome-lighthouse", "lighthouse"}},
+	{name: "无头浏览器", terms: []string{"headlesschrome", "headless firefox", "phantomjs", "playwright", "puppeteer",
+		"selenium", "webdriver", "slimerjs", "casperjs"}},
 }
 
-var genericRobotTerms = []string{"spider", "crawler", "scrapy"}
-
 var (
+	genericRobotKeyword = regexp.MustCompile(`(^|[^a-z0-9])([a-z0-9._-]*(spider|crawler)[0-9.]*|scrapy)([^a-z0-9]|$)`)
 	genericRobotProduct = regexp.MustCompile(`(^|[^a-z0-9])[a-z0-9._-]*bot/`)
 	genericRobotURL     = regexp.MustCompile(`(^|[^a-z0-9])[a-z0-9._-]*bot[ ;+]+https?://`)
 )
@@ -502,7 +558,11 @@ func detectRobot(lower string) (string, bool) {
 			}
 		}
 	}
-	if containsAny(lower, genericRobotTerms...) || genericRobotProduct.MatchString(lower) || genericRobotURL.MatchString(lower) {
+	if (strings.Contains(lower, "spider") || strings.Contains(lower, "crawler") || strings.Contains(lower, "scrapy")) &&
+		genericRobotKeyword.MatchString(lower) {
+		return "其他蜘蛛/爬虫", true
+	}
+	if strings.Contains(lower, "bot") && (genericRobotProduct.MatchString(lower) || genericRobotURL.MatchString(lower)) {
 		return "其他蜘蛛/爬虫", true
 	}
 	return "", false
