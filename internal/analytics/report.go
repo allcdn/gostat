@@ -120,24 +120,25 @@ type Filter struct {
 // Summary 是所有报表共同返回的指标结构。
 // AvgDuration 的单位为秒，BounceRate 的取值范围为 [0,1]。
 type Summary struct {
-	NewVisitors         int64     `json:"new_visitors"`
-	OldVisitors         int64     `json:"old_visitors"`
-	Coverage            *Coverage `json:"coverage,omitempty"`
-	CompareCoverage     *Coverage `json:"compare_coverage,omitempty"`
-	BounceRateAvailable bool      `json:"bounce_rate_available"`
-	PV                  int64     `json:"pv"`
-	UV                  int64     `json:"uv"`
-	IP                  int64     `json:"ip"`
-	Visits              int64     `json:"visits"`
-	Sessions            int64     `json:"sessions"`
-	BounceRate          float64   `json:"bounce_rate"`
-	AvgDuration         float64   `json:"avg_duration"`
-	ComparePV           int64     `json:"compare_pv,omitempty"`
-	CompareUV           int64     `json:"compare_uv,omitempty"`
-	CompareIP           int64     `json:"compare_ip,omitempty"`
-	CompareVisits       int64     `json:"compare_visits,omitempty"`
-	CompareBounceRate   float64   `json:"compare_bounce_rate,omitempty"`
-	CompareAvgDuration  float64   `json:"compare_avg_duration,omitempty"`
+	NewVisitors          int64     `json:"new_visitors"`
+	OldVisitors          int64     `json:"old_visitors"`
+	Coverage             *Coverage `json:"coverage,omitempty"`
+	CompareCoverage      *Coverage `json:"compare_coverage,omitempty"`
+	BounceRateAvailable  bool      `json:"bounce_rate_available"`
+	AvgDurationAvailable bool      `json:"-"`
+	PV                   int64     `json:"pv"`
+	UV                   int64     `json:"uv"`
+	IP                   int64     `json:"ip"`
+	Visits               int64     `json:"visits"`
+	Sessions             int64     `json:"sessions"`
+	BounceRate           float64   `json:"bounce_rate"`
+	AvgDuration          float64   `json:"avg_duration"`
+	ComparePV            int64     `json:"compare_pv,omitempty"`
+	CompareUV            int64     `json:"compare_uv,omitempty"`
+	CompareIP            int64     `json:"compare_ip,omitempty"`
+	CompareVisits        int64     `json:"compare_visits,omitempty"`
+	CompareBounceRate    float64   `json:"compare_bounce_rate,omitempty"`
+	CompareAvgDuration   float64   `json:"compare_avg_duration,omitempty"`
 }
 
 type SeriesPoint struct {
@@ -601,15 +602,17 @@ func scaleSummary(value Summary, factor float64) Summary {
 		return Summary{}
 	}
 	return Summary{
-		NewVisitors: int64(math.Round(float64(value.NewVisitors) * factor)),
-		OldVisitors: int64(math.Round(float64(value.OldVisitors) * factor)),
-		PV:          int64(math.Round(float64(value.PV) * factor)),
-		UV:          int64(math.Round(float64(value.UV) * factor)),
-		IP:          int64(math.Round(float64(value.IP) * factor)),
-		Visits:      int64(math.Round(float64(value.Visits) * factor)),
-		Sessions:    int64(math.Round(float64(value.Sessions) * factor)),
-		BounceRate:  value.BounceRate,
-		AvgDuration: value.AvgDuration,
+		NewVisitors:          int64(math.Round(float64(value.NewVisitors) * factor)),
+		OldVisitors:          int64(math.Round(float64(value.OldVisitors) * factor)),
+		PV:                   int64(math.Round(float64(value.PV) * factor)),
+		UV:                   int64(math.Round(float64(value.UV) * factor)),
+		IP:                   int64(math.Round(float64(value.IP) * factor)),
+		Visits:               int64(math.Round(float64(value.Visits) * factor)),
+		Sessions:             int64(math.Round(float64(value.Sessions) * factor)),
+		BounceRate:           value.BounceRate,
+		AvgDuration:          value.AvgDuration,
+		BounceRateAvailable:  value.BounceRateAvailable,
+		AvgDurationAvailable: value.AvgDurationAvailable,
 	}
 }
 

@@ -170,10 +170,10 @@ func (s *DatabaseSettings) KeepConnectionOptions(current DatabaseSettings) {
 func BuildRedisAddress(settings RedisSettings) (string, error) {
 	settings.Host = strings.TrimSpace(settings.Host)
 	if !validHost(settings.Host) || settings.Port < 1 || settings.Port > 65535 {
-		return "", errors.New("Redis 主机和端口无效")
+		return "", errors.New("redis 主机和端口无效")
 	}
 	if settings.DB < 0 {
-		return "", errors.New("Redis 数据库编号不能为负数")
+		return "", errors.New("redis 数据库编号不能为负数")
 	}
 	return net.JoinHostPort(settings.Host, strconv.Itoa(settings.Port)), nil
 }

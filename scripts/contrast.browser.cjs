@@ -182,8 +182,9 @@ test("新老访客部分覆盖显示已识别人数和未分类差额", async (t
     } });
   });
   await page.getByText("首次来访记录覆盖不完整", {exact: false}).waitFor();
-  assert.equal(await page.locator("#visitor-day-select").count(), 1);
-  assert.deepEqual(await page.locator("#visitor-day-counts td").allTextContents(), ["12,000", "40,000", "12,679"]);
+  assert.equal(await page.locator("#visitor-day-select").count(), 0);
+  assert.deepEqual(await page.locator(".visitor-report-table tbody td").allTextContents(),
+    ["2026-12-09", "12,000", "40,000", "12,679"]);
   await page.setViewportSize({width: 390, height: 844});
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1), true);
 });
@@ -220,8 +221,8 @@ test("网站概况展示部分日新老访客证据并用短横区分未识别�
   });
   const card = page.locator(".overview-grid .ranking-card").filter({hasText: "新老访客分布"});
   await card.getByText("6,331", {exact: true}).waitFor();
-  assert.deepEqual(await card.locator("tbody td").allTextContents(), ["6,331", "—", "64,316"]);
-  assert.match(await card.innerText(), /已识别当日老访客/);
+  assert.deepEqual(await card.locator("tbody td").allTextContents(), ["2026-12-09", "6,331", "—", "64,316"]);
+  assert.match(await card.innerText(), /1 个可核实日期/);
   assert.match(await card.innerText(), /不会推断为新访客或老访客/);
   assert.doesNotMatch(await card.innerText(), /访客分类的数据不可用/);
   await page.setViewportSize({width: 390, height: 844});

@@ -248,8 +248,6 @@ func recordMetricIdentities(ctx context.Context, tx *sql.Tx, e IngestEvent, day 
 	return daily, hourly, nil
 }
 
-type dimensionFact = dimensionfacts.Fact
-
 func writeDimensions(ctx context.Context, tx *sql.Tx, e IngestEvent, day string, pageID int64, visits int, facts []dimensionfacts.Fact) error {
 	var values []string
 	var args []any

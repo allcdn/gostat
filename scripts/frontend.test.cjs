@@ -827,7 +827,7 @@ test("runtime settings combine live usage with editable limits", () => {
   assert.doesNotMatch(html, /累计失败事件/);
   assert.match(html, /Redis 负责采集队列、实时计数、HLL、会话和短期明细/);
   assert.match(html, /Flusher 将累计快照写入 MariaDB 聚合/);
-  assert.match(html, /Redis AOF/);
+  assert.match(html, /Redis 持久化守卫/);
   assert.match(html, /数值为 0 属于正常现象/);
   assert.match(html, /runtime-limit-collect/);
   assert.match(html, /runtime-limit-query/);
@@ -853,7 +853,7 @@ test("settings copy uses clear user-facing terminology", () => {
   assert.match(globalCopy, /Redis 热聚合/);
   assert.match(globalCopy, /Redis 明细保留/);
   assert.match(globalCopy, /Flusher 间隔/);
-  assert.match(globalCopy, /Redis AOF/);
+  assert.match(globalCopy, /Redis 持久化守卫/);
   assert.match(globalCopy, /后台登录入口/);
   assert.match(globalCopy, /admin-login-form/);
   assert.match(globalCopy, /https:\/\/stats\.example\.com\/manage-7f3k/);
@@ -862,6 +862,8 @@ test("settings copy uses clear user-facing terminology", () => {
   assert.doesNotMatch(globalCopy, /日级 sketch|死信|Stream 键|已关闭|清除已保存密码/);
   const lfuCopy = evaluate('aggregationPanel({}, {maxmemory_policy: "allkeys-lfu", evicted_keys: 12})');
   assert.match(lfuCopy, /allkeys-lfu（可淘汰）/);
+  assert.match(lfuCopy, /Redis 持久化守卫/);
+  assert.match(lfuCopy, /设置 maxmemory 时必须使用 noeviction/);
   assert.match(lfuCopy, /已淘汰 Key/);
   assert.match(lfuCopy, />12</);
 
@@ -1609,6 +1611,16 @@ test("overview uses the selected range and distinguishes missing values from zer
   assert.equal(evaluate("number(0)"), "0");
 });
 
+test("概况流量表在跳出率可用时显示百分比，缺失时显示破折号", () => {
+  const evaluate = frontEnd();
+  const available = evaluate(`todayTrafficTable({today: {bounce_rate_available: true, bounce_rate: 0.5}})`);
+  assert.match(available, /data-traffic-row="today"[^]*?data-field="bounce_rate"[^]*?<strong>50%<\/strong>/);
+  const unavailable = evaluate(`todayTrafficTable({today: {bounce_rate_available: false, bounce_rate: 0.5}})`);
+  assert.match(unavailable, /data-traffic-row="today"[^]*?data-field="bounce_rate"[^]*?<strong>—<\/strong>/);
+  const duration = evaluate(`todayTrafficTable({today: {bounce_rate_available: false, avg_duration: 12.5}})`);
+  assert.match(duration, /data-traffic-row="today"[^]*?data-field="avg_duration"[^]*?<strong>12.5 秒<\/strong>/);
+});
+
 test("site-local date presets ignore the browser time zone", () => {
   const evaluate = frontEnd();
   evaluate(`Date = class extends Date {
@@ -1642,12 +1654,12 @@ test("概况使用最近可核实的部分日证据，不把未识别老访客�
   const card = evaluate(`overviewVisitorDistribution({}, {"overview.new_visitors": "detail_coverage_unavailable"}, {uv: 70647}, ${JSON.stringify(days)})`);
   assert.match(card, /6,331/);
   assert.match(card, /64,316/);
-  assert.match(card, /已识别当日老访客/);
+  assert.match(card, /统计日期/);
   assert.match(card, /<td>—<\/td>/);
   assert.doesNotMatch(card, /访客分类的数据不可用/);
 });
 
-test("无法按周期区分访客时只显示可核实的单日人数，日期使用站点时区", () => {
+test("无法按周期区分访客时按日列出可核实人数，日期使用站点时区", () => {
   const evaluate = frontEnd();
   evaluate('state.site.timezone = "Asia/Shanghai"; state.route = "visitor"');
   const payload = {unavailable: {rows: "detail_coverage_unavailable"}, visitor_days: [
@@ -1659,9 +1671,10 @@ test("无法按周期区分访客时只显示可核实的单日人数，日期�
   const html = evaluate(`reportListPanel(${JSON.stringify(payload)}, ROUTES.visitor)`);
   assert.match(html, /首次来访记录覆盖不完整/);
   assert.match(html, /未分类通常来自旧统计代码/);
-  assert.match(html, /<option[^>]*>2026-12-09<[^]*<option[^>]*>2026-12-07</);
+  assert.match(html, /<td>2026-12-09<\/td>[^]*<td>2026-12-07<\/td>/);
   assert.ok(html.includes("<td>0</td><td>3</td><td>0</td>"));
-  const partial = evaluate(`visitorDayTable({start:"2026-12-06T16:00:00Z", state:"partial", new_visitors:2, old_visitors:8, unclassified_visitors:3})`);
+  assert.doesNotMatch(html, /<select/);
+  const partial = evaluate(`visitorDaysTable([{start:"2026-12-06T16:00:00Z", state:"partial", new_visitors:2, old_visitors:8, unclassified_visitors:3}])`);
   assert.ok(partial.includes("<td>2</td><td>8</td><td>3</td>"));
   assert.match(partial, /未分类访客/);
   assert.doesNotMatch(html, /2026-12-10|100.00%|>bad</);
@@ -1706,6 +1719,16 @@ test("概况只提示缺数的行，昨日此时缺数不隐藏今日预测", ()
   const both = evaluate(`renderOverview({unavailable: {"overview.today": "detail_coverage_unavailable", "overview.forecast": "detail_coverage_unavailable"}})`);
   assert.match(both, /今日、预计今日的数据不可用/);
   assert.doesNotMatch(both, /预计今日按今天已过时段的流量推算/);
+});
+
+test("概况标记昨日此时的去重估算上界，避免高于昨日全天值", () => {
+  const evaluate = frontEnd();
+  const report = evaluate(`renderOverview({overview: {
+    yesterday_at_now_end: "2026-11-06T08:15:00Z",
+    yesterday_at_now: {pv: 23, uv: 13, ip: 11, coverage: {state: "partial", accuracy: "estimated", reason: "daily_hll_upper_bound"}}
+  }})`);
+  assert.match(report, /昨日此时的 UV 和独立 IP 为估算上界，不会高于昨日全天去重值/);
+  assert.match(report, /data-traffic-row="yesterday_at_now"[^]*?<strong>13<\/strong>[^]*?<strong>11<\/strong>/);
 });
 
 test("only table routes request view=table and their full render never reads series", () => {

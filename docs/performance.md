@@ -6,10 +6,11 @@
 
 生产默认启用 `GOSTAT_REDIS_AGGREGATION=true`。采集端只从 Redis 站点目录读取公开站点配置并执行 `XADD`，不打开 MariaDB 事务；消费者通过一个 Lua 调用完成事件去重、日/小时计数、维度 HLL、会话和 IP 日聚合。后台 Flusher 默认每 `1m` 将 Redis 累计快照覆盖写入 `daily_metrics`、`hourly_metrics`、`dimension_daily`、`ip_daily` 和 `metric_hll_days`。
 
-- Redis 必须启用 AOF，建议 `appendfsync everysec`。允许 Redis 淘汰热数据时可使用 `allkeys-lfu`，但必须接受实时明细或未消费事件可能缺失；生产启动会校验 AOF，不会把淘汰策略描述为无损持久化。
-- 如果需要保证采集队列和当日热聚合不因内存淘汰而丢失，关键 Redis 应使用独立实例和 `maxmemory-policy noeviction`，`allkeys-lfu` 只用于报表等可重算缓存。单实例同时承载采集队列和缓存时，Flusher 会跳过已缺失的热 Key，避免空值覆盖 MariaDB，但不能恢复已淘汰的事件。
+- Redis 必须启用 AOF，建议 `appendfsync everysec`。采集队列、会话和当日热聚合是不可重算事实，生产启动在设置 `maxmemory` 时要求 `maxmemory-policy noeviction`；`allkeys-lfu` 只用于报表等可重算缓存。
+- 关键 Redis 应使用独立实例，不能与允许淘汰的通用缓存共用 `maxmemory-policy`。Flusher 会跳过已缺失的热 Key，避免空值覆盖 MariaDB，但无法恢复已经淘汰的采集事件或会话。
 - `GOSTAT_REDIS_DETAIL_TTL` 默认 `24h`，控制会话、最近访问明细、搜索索引和访客首次兜底的可回查范围。
 - `GOSTAT_REDIS_AGGREGATE_TTL` 默认 `6h`，控制热聚合快照等待 Flusher 持久化的窗口；`GOSTAT_REDIS_DEDUPE_TTL` 默认 `1h`，控制事件幂等键占用。
+- 部分日窗口（例如“昨日此时”）不能把每小时 UV/IP 直接相加。Redis 小时草图已过期时，MariaDB 小时聚合只保留可加的 PV 和访问次数；小时和超过昨日全天去重值时会收敛为与全日卡片一致的上界并标记 `daily_hll_upper_bound`，否则保留更紧的小时估算，均不会高于昨日全天值。
 - 程序启动时会分批扫描并归一化已有 `gostat:*` Key 的 TTL，避免配置变更后旧 Key 继续保留原来的长 TTL。
 - 跨日 UV/IP 在 Redis 明细仍存在时通过 `PFCOUNT` 合并；超过明细周期后使用每日估算上界，并在 API 中标记 `estimated`。
 - MariaDB 不再接收新采集的逐 PV `page_views`、`sessions` 和身份明细。旧表只保留历史兼容数据和清理流程。

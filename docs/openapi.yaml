@@ -1177,7 +1177,7 @@ components:
       properties:
         today: {$ref: '#/components/schemas/CardSummary', description: 当地今日零点至当前时刻。}
         yesterday: {$ref: '#/components/schemas/CardSummary', description: 完整的昨日。}
-        yesterday_at_now: {$ref: '#/components/schemas/CardSummary', description: 昨日零点至与今日当前时刻对应的本地钟点。}
+        yesterday_at_now: {$ref: '#/components/schemas/CardSummary', description: 昨日零点至与今日当前时刻对应的本地钟点。小时草图不可用时 uv/ip 为估算值；小时和超过全天去重值时会收敛为不高于昨日全天的估算上界并返回 coverage.reason=daily_hll_upper_bound。}
         yesterday_at_now_end: {$ref: '#/components/schemas/Instant', description: 昨日同期的实际排他截止时间，反映夏令时调整。}
         forecast: {$ref: '#/components/schemas/CardSummary', description: 按今日已过时长推算的全天值。}
         new_visitors: {$ref: '#/components/schemas/Count'}
@@ -1359,10 +1359,13 @@ components:
         aggregate_ttl_seconds: {type: integer, minimum: 300, description: Redis 热聚合快照保留秒数。}
         dedupe_ttl_seconds: {type: integer, minimum: 600, description: Redis 事件幂等键保留秒数。}
         flush_interval_seconds: {type: integer, minimum: 10, description: Redis 累计快照写入 MariaDB 的间隔秒数。}
-        persistence_required: {type: boolean, description: 生产模式是否要求 Redis AOF。}
-        aof_ready: {type: boolean, description: Redis AOF 当前是否可用；仅在运行时状态检查中返回。}
+        persistence_required: {type: boolean, description: 生产模式是否要求 Redis AOF 与无淘汰热数据保护。}
+        persistence_ready: {type: boolean, description: AOF 和 maxmemory 淘汰保护是否同时满足生产要求；仅在运行时状态检查中返回。}
+        persistence_status: {type: string, enum: [ready, unavailable]}
+        eviction_protected: {type: boolean, description: maxmemory 为 0 或策略为 noeviction 时为 true。}
+        aof_ready: {type: boolean, deprecated: true, description: 兼容字段；含义已扩展为 completeness guard。新客户端应读取 persistence_ready。}
         aof_status: {type: string, enum: [ready, unavailable]}
-        maxmemory_policy: {type: string, description: Redis 当前淘汰策略；allkeys-lfu 等可淘汰策略需要监控热数据缺失。}
+        maxmemory_policy: {type: string, description: Redis 当前淘汰策略；设置 maxmemory 时生产环境只允许 noeviction。}
         maxmemory: {type: integer, minimum: 0, description: Redis maxmemory 字节数，0 表示未限制。}
         used_memory: {type: integer, minimum: 0, description: Redis 当前已用内存字节数。}
         evicted_keys: {type: integer, minimum: 0, description: Redis 启动以来累计淘汰 Key 数。}

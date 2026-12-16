@@ -168,6 +168,7 @@ func (s *Store) periodBuckets(ctx context.Context, siteID int64, start, end time
 		}
 		b.Sessions = b.Visits
 		b.AvgDuration = averageDuration(b.duration, b.closed)
+		b.AvgDurationAvailable = b.closed > 0
 		b.Coverage = &Coverage{Start: b.first, End: b.last, State: "partial", Accuracy: "estimated", Reason: "incomplete_identity_coverage"}
 	}
 	if s.hllOnly {

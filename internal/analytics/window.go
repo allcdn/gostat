@@ -217,12 +217,26 @@ func (s *Store) aggregateCardWindow(ctx context.Context, siteID int64, start, en
 	hours, _ := fullHours(start, end)
 	if hours.Start.Before(hours.End) {
 		var first, last sql.NullTime
+		var maxUV, maxIP int64
 		err := s.reader().QueryRowContext(ctx, `SELECT MIN(bucket_hour),MAX(bucket_hour),COALESCE(SUM(pv),0),
-			COALESCE(SUM(uv),0),COALESCE(SUM(ip),0),COALESCE(SUM(visits),0) FROM hourly_metrics
+			COALESCE(MAX(uv),0),COALESCE(MAX(ip),0),COALESCE(SUM(uv),0),COALESCE(SUM(ip),0),COALESCE(SUM(visits),0) FROM hourly_metrics
 			WHERE site_id=? AND bucket_hour>=? AND bucket_hour<?`, siteID, hours.Start, hours.End).
-			Scan(&first, &last, &out.PV, &out.UV, &out.IP, &out.Visits)
+			Scan(&first, &last, &out.PV, &maxUV, &maxIP, &out.UV, &out.IP, &out.Visits)
 		if err != nil {
 			return Summary{}, err
+		}
+		var card cardSessionTotals
+		if err := s.addCardHours(ctx, siteID, hours, start, end, &card); err != nil {
+			return Summary{}, err
+		}
+		// 没有访问的小时不会留下 hourly_metrics 行。addCardHours 通过空档会话探测和
+		// 日总数核对区分“确定无流量”与“会话证据缺失”，不能再要求每个小时都有行。
+		if !card.incomplete && card.sessions > 0 && card.sessions == out.Visits {
+			out.Sessions = card.sessions
+			out.BounceRateAvailable = true
+			out.BounceRate = bounceRate(card.bounces, card.sessions)
+			out.AvgDuration = averageDuration(card.duration, card.closed)
+			out.AvgDurationAvailable = card.closed > 0
 		}
 		if s.hot != nil && !first.Valid {
 			hot, err := s.hot.ReadSiteAggregateRange(ctx, siteID, hours.Start, hours.End, start.Location().String(), "hour")
@@ -236,18 +250,68 @@ func (s *Store) aggregateCardWindow(ctx context.Context, siteID int64, start, en
 			if covered {
 				out.PV, out.UV, out.IP, out.Visits, out.Sessions = hot.PV, hot.UV, hot.IP, hot.Visits, hot.Visits
 				out.Coverage = &Coverage{Start: hot.Points[0].Start, End: hot.Points[len(hot.Points)-1].End, State: "partial", Accuracy: "estimated", Reason: "redis_hot_fallback"}
+				if card, ok := s.readHotCard(ctx, siteID, hours.Start, hours.End, "hour"); ok {
+					applyHotCard(&out, card)
+				}
 				return out, nil
 			}
 		}
 		if first.Valid {
-			out.Sessions = out.Visits
-			out.Coverage = &Coverage{Start: first.Time.UTC(), End: last.Time.UTC().Add(time.Hour), State: "partial", Accuracy: "estimated", Reason: "hourly_aggregate"}
+			// 小时去重值不能相加作为区间去重值。历史部分日通常已经超过 Redis 小时
+			// 草图 TTL，此时用同一站点的全天去重值限制小时和，得到不会高于全天的估算上界；
+			// 日表尚未覆盖当前小时时不使用过期的日值截断。
+			coverageReason := "hourly_aggregate"
+			day := dateAt(start, start.Location())
+			if start.Equal(day) && !end.After(day.AddDate(0, 0, 1)) {
+				pv, visits, dayUV, dayIP, found, err := s.dailyCardDistinctUpperBound(ctx, siteID, day)
+				if err != nil {
+					return Summary{}, err
+				}
+				if found && pv >= out.PV && visits >= out.Visits {
+					bounded := false
+					if dayUV >= maxUV && out.UV > dayUV {
+						out.UV, bounded = dayUV, true
+					}
+					if dayIP >= maxIP && out.IP > dayIP {
+						out.IP, bounded = dayIP, true
+					}
+					if bounded {
+						coverageReason = "daily_hll_upper_bound"
+					}
+				}
+			}
+			if !out.BounceRateAvailable {
+				out.Sessions = out.Visits
+			}
+			out.Coverage = &Coverage{Start: first.Time.UTC(), End: last.Time.UTC().Add(time.Hour), State: "partial", Accuracy: "estimated", Reason: coverageReason}
+			if card, ok := s.readHotCard(ctx, siteID, hours.Start, hours.End, "hour"); ok {
+				applyHotCard(&out, card)
+			}
 			return out, nil
 		}
 	}
 	out = emptySummary(start)
 	out.Coverage.Accuracy, out.Coverage.Reason = "unavailable", errDetailCoverage.Error()
 	return out, nil
+}
+
+// dailyCardDistinctUpperBound 返回站点某个本地自然日的全天去重上界。
+// 结果与 periodBuckets 的单日卡片口径一致：日表值与每日 HLL 估算取较大值。
+func (s *Store) dailyCardDistinctUpperBound(ctx context.Context, siteID int64, day time.Time) (pv, visits, uv, ip int64, found bool, err error) {
+	err = s.reader().QueryRowContext(ctx, `SELECT d.pv,d.visits,
+		GREATEST(d.uv,COALESCE(v.estimate,0)),GREATEST(d.ip,COALESCE(i.estimate,0))
+		FROM daily_metrics d
+		LEFT JOIN metric_hll_days v ON v.site_id=d.site_id AND v.bucket_date=d.bucket_date AND v.kind='v' AND v.scope='site'
+		LEFT JOIN metric_hll_days i ON i.site_id=d.site_id AND i.bucket_date=d.bucket_date AND i.kind='i' AND i.scope='site'
+		WHERE d.site_id=? AND d.bucket_date=?`, siteID, day.Format(dateLayout)).
+		Scan(&pv, &visits, &uv, &ip)
+	if err == sql.ErrNoRows {
+		return 0, 0, 0, 0, false, nil
+	}
+	if err != nil {
+		return 0, 0, 0, 0, false, err
+	}
+	return pv, visits, uv, ip, true, nil
 }
 
 func (s *Store) currentDayCard(ctx context.Context, siteID int64, start, end time.Time) (Summary, error) {
@@ -258,13 +322,43 @@ func (s *Store) currentDayCard(ctx context.Context, siteID int64, start, end tim
 		FROM daily_metrics WHERE site_id=? AND bucket_date=? AND updated_at<?`, siteID, start.Format(dateLayout), end.UTC()).
 		Scan(&out.PV, &out.UV, &out.IP, &out.Visits, &out.NewVisitors, &out.OldVisitors, &closed, &duration, &updated)
 	if err == sql.ErrNoRows {
+		if hot, ok := s.readHotCard(ctx, siteID, start, end, "day"); ok {
+			out = Summary{
+				PV: hot.PV, UV: hot.UV, IP: hot.IP, Visits: hot.Visits,
+				Coverage: &Coverage{Start: start, End: end, State: "partial", Accuracy: "estimated", Reason: "redis_realtime"},
+			}
+			applyHotCard(&out, hot)
+			s.applyHotCohort(ctx, &out, siteID, start, end)
+			return out, nil
+		}
 		return s.aggregateCardWindow(ctx, siteID, start, end)
 	}
 	if err != nil {
 		return Summary{}, err
 	}
 	out.Sessions, out.AvgDuration = out.Visits, averageDuration(duration, closed)
+	out.AvgDurationAvailable = closed > 0
 	out.Coverage = &Coverage{Start: start, End: updated.UTC(), State: "partial", Accuracy: "estimated", Reason: "hll_estimate"}
+	usedHot := false
+	if card, ok := s.readHotCard(ctx, siteID, start, end, "day"); ok {
+		if card.PV >= out.PV && card.Visits >= out.Visits {
+			out.PV, out.UV, out.IP, out.Visits = card.PV, card.UV, card.IP, card.Visits
+			out.Coverage = &Coverage{Start: start, End: end, State: "partial", Accuracy: "estimated", Reason: "redis_realtime"}
+			applyHotCard(&out, card)
+			s.applyHotCohort(ctx, &out, siteID, start, end)
+			usedHot = true
+		}
+	}
+	if !usedHot {
+		if hourly, hourlyErr := s.aggregateCardWindow(ctx, siteID, start, end); hourlyErr == nil &&
+			hourly.BounceRateAvailable && hourly.Sessions == out.Visits {
+			out.Sessions = hourly.Sessions
+			out.BounceRateAvailable = true
+			out.BounceRate = hourly.BounceRate
+			out.AvgDuration = hourly.AvgDuration
+			out.AvgDurationAvailable = hourly.AvgDurationAvailable
+		}
+	}
 	return out, nil
 }
 
@@ -278,7 +372,27 @@ func (s *Store) cardSummary(ctx context.Context, siteID int64, start, end time.T
 		if !end.Equal(dateAt(end, start.Location())) {
 			return s.aggregateCardWindow(ctx, siteID, start, end)
 		}
-		return s.periodSummary(ctx, siteID, start, end, nil, false)
+		out, err := s.periodSummary(ctx, siteID, start, end, nil, false)
+		if err != nil {
+			return Summary{}, err
+		}
+		hours, _ := fullHours(start, end)
+		var card cardSessionTotals
+		if err := s.addCardHours(ctx, siteID, hours, start, end, &card); err != nil {
+			return Summary{}, err
+		}
+		if !card.incomplete && card.sessions == out.Visits {
+			out.Sessions = card.sessions
+			out.BounceRateAvailable = card.sessions > 0
+			out.BounceRate, out.AvgDuration = bounceRate(card.bounces, card.sessions), averageDuration(card.duration, card.closed)
+			out.AvgDurationAvailable = card.closed > 0
+		}
+		if !out.BounceRateAvailable {
+			if hot, ok := s.readHotCard(ctx, siteID, start, end, "day"); ok {
+				applyHotCard(&out, hot)
+			}
+		}
+		return out, nil
 	}
 	s, release, err := s.readSnapshot(ctx)
 	if err != nil {
@@ -308,12 +422,18 @@ func (s *Store) cardSummary(ctx context.Context, siteID int64, start, end time.T
 		return Summary{}, err
 	}
 	if card.incomplete || card.sessions != out.Visits || (card.sessions == 0 && out.Coverage.Accuracy != "exact") {
+		if hot, ok := s.readHotCard(ctx, siteID, start, end, "day"); ok {
+			applyHotCard(&out, hot)
+			return out, nil
+		}
 		out.BounceRateAvailable = false
 		out.BounceRate, out.AvgDuration = 0, 0
+		out.AvgDurationAvailable = false
 		out.Coverage.State, out.Coverage.Accuracy, out.Coverage.Reason = "partial", "estimated", incompleteCardSessions
 	} else {
 		out.BounceRateAvailable = card.sessions > 0
 		out.BounceRate, out.AvgDuration = bounceRate(card.bounces, card.sessions), averageDuration(card.duration, card.closed)
+		out.AvgDurationAvailable = card.closed > 0
 	}
 	return out, nil
 }

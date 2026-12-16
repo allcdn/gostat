@@ -27,13 +27,19 @@ type RealtimeSummary struct {
 }
 
 type AggregatePoint struct {
-	Start, End         time.Time
-	PV, UV, IP, Visits int64
+	Start, End                            time.Time
+	PV, UV, IP, Visits                    int64
+	CardSessions, CardBounces, CardClosed int64
+	CardDurationMS                        int64
+	CardAvailable                         bool
 }
 
 type AggregateRange struct {
-	PV, UV, IP, Visits int64
-	Points             []AggregatePoint
+	PV, UV, IP, Visits                    int64
+	CardSessions, CardBounces, CardClosed int64
+	CardDurationMS                        int64
+	CardAvailable                         bool
+	Points                                []AggregatePoint
 }
 
 type SessionRow struct {
@@ -428,6 +434,7 @@ func (s *Store) ReadSiteAggregateRange(ctx context.Context, siteID int64, start,
 	if granularity == "hour" {
 		aggregateKind = "hour"
 	}
+	allCards, hasCards := true, false
 	for _, item := range buckets {
 		values, err := s.client.HGetAll(ctx, s.key("agg", aggregateKind, site, item.key)).Result()
 		if err != nil && !errors.Is(err, redis.Nil) {
@@ -449,6 +456,18 @@ func (s *Store) ReadSiteAggregateRange(ctx context.Context, siteID int64, start,
 		if point.PV == 0 && point.Visits == 0 {
 			continue
 		}
+		if card, ok := readCardSnapshot(values); ok && card.sessions == point.Visits {
+			point.CardSessions, point.CardBounces = card.sessions, card.bounces
+			point.CardClosed, point.CardDurationMS = card.closed, card.durationMS
+			point.CardAvailable = true
+			hasCards = true
+			out.CardSessions += card.sessions
+			out.CardBounces += card.bounces
+			out.CardClosed += card.closed
+			out.CardDurationMS += card.durationMS
+		} else {
+			allCards = false
+		}
 		out.PV += point.PV
 		out.Visits += point.Visits
 		out.Points = append(out.Points, point)
@@ -459,6 +478,7 @@ func (s *Store) ReadSiteAggregateRange(ctx context.Context, siteID int64, start,
 	if err != nil {
 		return AggregateRange{}, err
 	}
+	out.CardAvailable = len(out.Points) > 0 && hasCards && allCards
 	return out, nil
 }
 

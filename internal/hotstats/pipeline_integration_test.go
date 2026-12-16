@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"database/sql"
 	"errors"
+	"fmt"
 	"log/slog"
 	"os"
 	"strconv"
@@ -164,6 +165,37 @@ func (h interleavedRead) ProcessPipelineHook(next redis.ProcessPipelineHook) red
 		err := next(ctx, cmds)
 		for _, cmd := range cmds {
 			if err == nil && cmd.Name() == "hgetall" && cmd.Args()[1] == h.key {
+				h.after()
+			}
+		}
+		return err
+	}
+}
+
+type interleavedZScan struct {
+	called bool
+	after  func()
+}
+
+func (h *interleavedZScan) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h *interleavedZScan) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		err := next(ctx, cmd)
+		if err == nil && cmd.Name() == "zscan" && !h.called {
+			h.called = true
+			h.after()
+		}
+		return err
+	}
+}
+
+func (h *interleavedZScan) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		err := next(ctx, cmds)
+		for _, cmd := range cmds {
+			if err == nil && cmd.Name() == "zscan" && !h.called {
+				h.called = true
 				h.after()
 			}
 		}
@@ -532,6 +564,13 @@ func TestLateLeavesCloseSessionOnceOnItsStartDay(t *testing.T) {
 	if err := f.db.QueryRowContext(ctx, "SELECT pv,sessions_closed,total_duration_ms FROM daily_metrics WHERE site_id=? AND bucket_date='2026-12-08'", first.SiteID).Scan(&pv, &closed, &duration); err != nil || pv != 2 || closed != 1 || duration != 3000 {
 		t.Errorf("start day PV/closed/duration = %d/%d/%d, %v", pv, closed, duration, err)
 	}
+	var sessions, bounces, cardClosed, cardDuration int
+	if err := f.db.QueryRowContext(ctx, `SELECT card_sessions,card_bounces,card_closed,card_duration_ms
+		FROM hourly_metrics WHERE site_id=? AND bucket_hour=?`, first.SiteID, first.Time.UTC().Truncate(time.Hour)).
+		Scan(&sessions, &bounces, &cardClosed, &cardDuration); err != nil ||
+		sessions != 1 || bounces != 0 || cardClosed != 1 || cardDuration != 3000 {
+		t.Errorf("start hour card = %d/%d/%d/%d, %v", sessions, bounces, cardClosed, cardDuration, err)
+	}
 	rows, err := f.store.ReadSessions(ctx, first.SiteID, leave.Time.Add(-time.Second), leave.Time.Add(time.Second), 10)
 	if err != nil || len(rows) != 1 || rows[0].DurationMS != 3000 || !rows[0].LastSeenAt.Equal(leave.Time) {
 		t.Errorf("sessions in leave window = %+v, %v", rows, err)
@@ -552,5 +591,360 @@ func TestSpiderBucketFollowsSiteMidnight(t *testing.T) {
 	var day string
 	if err := f.db.QueryRowContext(t.Context(), "SELECT DATE_FORMAT(bucket_date,'%Y-%m-%d') FROM spider_daily WHERE site_id=?", e.SiteID).Scan(&day); err != nil || day != "2026-12-09" {
 		t.Fatalf("spider bucket = %s, %v", day, err)
+	}
+}
+
+func TestHotCardSnapshotTracksBounceAndDuration(t *testing.T) {
+	f := newPipelineFixture(t)
+	ctx := t.Context()
+	first := f.event
+	first.SessionKey, first.VisitorKey, first.IPHash = "card-session", "card-visitor", "card-ip"
+	first.EventID, first.PageViewID = "card-view-1", "card-page-1"
+	second := first
+	second.EventID, second.PageViewID = "card-view-2", "card-page-2"
+	second.Time = first.Time.Add(time.Minute)
+	one := f.event
+	one.SessionKey, one.VisitorKey, one.IPHash = "one-page-session", "one-page-visitor", "one-page-ip"
+	one.EventID, one.PageViewID = "one-view", "one-page"
+	one.Time = first.Time.Add(2 * time.Minute)
+
+	for _, event := range []Event{first, second, one} {
+		if err := f.store.ApplyPageView(ctx, event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, leave := range []Event{
+		{EventID: "card-leave", SessionKey: second.SessionKey, PageViewID: second.PageViewID, Time: second.Time.Add(time.Second), DurationMS: 1500},
+		{EventID: "one-leave", SessionKey: one.SessionKey, PageViewID: one.PageViewID, Time: one.Time.Add(time.Second), DurationMS: 4000},
+	} {
+		leave.SiteID, leave.SiteTimezone = f.event.SiteID, f.event.SiteTimezone
+		if err := f.store.ApplyPageLeave(ctx, leave); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	hot, err := f.store.ReadSiteAggregateRange(ctx, f.event.SiteID, first.Time, first.Time.Add(3*time.Minute), "UTC", "day")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hot.CardAvailable || hot.CardSessions != 2 || hot.CardBounces != 1 || hot.CardClosed != 2 || hot.CardDurationMS != 5500 {
+		t.Fatalf("hot card = %+v", hot)
+	}
+	if _, err := f.flush.FlushOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var sessions, bounces, closed, duration int64
+	if err := f.db.QueryRowContext(ctx, `SELECT card_sessions,card_bounces,card_closed,card_duration_ms
+		FROM hourly_metrics WHERE site_id=? AND bucket_hour=?`, f.event.SiteID, first.Time.UTC().Truncate(time.Hour)).
+		Scan(&sessions, &bounces, &closed, &duration); err != nil {
+		t.Fatal(err)
+	}
+	if sessions != 2 || bounces != 1 || closed != 2 || duration != 5500 {
+		t.Fatalf("flushed card = %d/%d/%d/%d", sessions, bounces, closed, duration)
+	}
+}
+
+func TestHotCardRangeRequiresEveryHour(t *testing.T) {
+	f := newPipelineFixture(t)
+	ctx := t.Context()
+	first := f.event
+	first.SessionKey, first.VisitorKey, first.IPHash = "card-hour-one", "visitor-hour-one", "ip-hour-one"
+	first.EventID, first.PageViewID = "card-hour-one-view", "card-hour-one-page"
+	second := f.event
+	second.SessionKey, second.VisitorKey, second.IPHash = "card-hour-two", "visitor-hour-two", "ip-hour-two"
+	second.EventID, second.PageViewID = "card-hour-two-view", "card-hour-two-page"
+	second.Time = first.Time.Add(2 * time.Hour)
+	for _, event := range []Event{first, second} {
+		if err := f.store.ApplyPageView(ctx, event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	site := strconv.FormatInt(f.event.SiteID, 10)
+	hourKey := f.store.key("agg", "hour", site, second.Time.Format("2006010215"))
+	if err := f.store.client.HSet(ctx, hourKey, "card_complete", "0").Err(); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"card_sessions", "card_multi_sessions", "card_closed", "card_duration_ms"} {
+		if err := f.store.client.HDel(ctx, hourKey, field).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hot, err := f.store.ReadSiteAggregateRange(ctx, f.event.SiteID, first.Time, second.Time.Add(time.Hour), "UTC", "hour")
+	if err != nil || hot.CardAvailable {
+		t.Fatalf("部分小时卡片不得视为完整: %+v err=%v", hot, err)
+	}
+}
+
+func TestLegacyHotCardSnapshotIsNotPersistedAsVerified(t *testing.T) {
+	f := newPipelineFixture(t)
+	ctx := t.Context()
+	if err := f.store.ApplyPageView(ctx, f.event); err != nil {
+		t.Fatal(err)
+	}
+	site := strconv.FormatInt(f.event.SiteID, 10)
+	day := f.store.key("agg", "day", site, f.event.Time.Format(time.DateOnly))
+	hour := f.store.key("agg", "hour", site, f.event.Time.Format("2006010215"))
+	for _, key := range []string{day, hour} {
+		if err := f.store.client.HSet(ctx, key, "card_complete", "1").Err(); err != nil {
+			t.Fatal(err)
+		}
+		for _, field := range []string{"card_sessions", "card_multi_sessions", "card_closed", "card_duration_ms"} {
+			if err := f.store.client.HDel(ctx, key, field).Err(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err := f.flush.FlushOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var sessions sql.NullInt64
+	if err := f.db.QueryRowContext(ctx, `SELECT card_sessions FROM hourly_metrics
+		WHERE site_id=? AND bucket_hour=?`, f.event.SiteID, f.event.Time.UTC().Truncate(time.Hour)).Scan(&sessions); err != nil {
+		t.Fatal(err)
+	}
+	if sessions.Valid {
+		t.Fatalf("legacy card was persisted as verified: %+v", sessions)
+	}
+}
+
+func TestFlusherKeepsBounceFromLargerSessionSnapshot(t *testing.T) {
+	f := newPipelineFixture(t)
+	ctx := t.Context()
+	hour := f.event.Time.UTC().Truncate(time.Hour)
+	site := strconv.FormatInt(f.event.SiteID, 10)
+	if _, err := f.db.ExecContext(ctx, `INSERT INTO hourly_metrics
+		(site_id,bucket_hour,pv,uv,ip,visits,card_sessions,card_bounces,card_closed,card_duration_ms,updated_at)
+		VALUES(?,?,10,10,10,10,10,1,5,1000,?)`, f.event.SiteID, hour, hour.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	key := f.store.key("agg", "hour", site, hour.Format("2006010215"))
+	if err := f.store.client.HSet(ctx, key,
+		"pv", 5, "visits", 5, "card_complete", 1, "card_sessions", 5,
+		"card_multi_sessions", 5, "card_closed", 2, "card_duration_ms", 500).Err(); err != nil {
+		t.Fatal(err)
+	}
+	uvKey := f.store.key("hll", site, hour.Format("2006010215"), "v", "site")
+	ipKey := f.store.key("hll", site, hour.Format("2006010215"), "i", "site")
+	if err := f.store.client.PFAdd(ctx, uvKey, "visitor").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.store.client.PFAdd(ctx, ipKey, "ip").Err(); err != nil {
+		t.Fatal(err)
+	}
+	conn, err := f.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parts := strings.Split(strings.TrimPrefix(key, f.store.prefix+":"), ":")
+	if err := f.flush.flushHour(ctx, tx, key, parts); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	var sessions, bounces, closed, duration int64
+	if err := f.db.QueryRowContext(ctx, `SELECT card_sessions,card_bounces,card_closed,card_duration_ms
+		FROM hourly_metrics WHERE site_id=? AND bucket_hour=?`, f.event.SiteID, hour).
+		Scan(&sessions, &bounces, &closed, &duration); err != nil {
+		t.Fatal(err)
+	}
+	if sessions != 10 || bounces != 1 || closed != 5 || duration != 1000 {
+		t.Fatalf("stale smaller snapshot changed durable card: %d/%d/%d/%d", sessions, bounces, closed, duration)
+	}
+}
+
+func TestBackfillCardSnapshotsFromLegacySessions(t *testing.T) {
+	f := newPipelineFixture(t)
+	ctx := t.Context()
+	first := f.event
+	first.SessionKey, first.VisitorKey, first.IPHash = "legacy-card-session", "legacy-card-visitor", "legacy-card-ip"
+	first.EventID, first.PageViewID = "legacy-card-view-1", "legacy-card-page-1"
+	second := first
+	second.EventID, second.PageViewID = "legacy-card-view-2", "legacy-card-page-2"
+	second.Time = first.Time.Add(time.Minute)
+	one := f.event
+	one.SessionKey, one.VisitorKey, one.IPHash = "legacy-one-session", "legacy-one-visitor", "legacy-one-ip"
+	one.EventID, one.PageViewID = "legacy-one-view", "legacy-one-page"
+	one.Time = first.Time.Add(2 * time.Minute)
+	for _, event := range []Event{first, second, one} {
+		if err := f.store.ApplyPageView(ctx, event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, leave := range []Event{
+		{EventID: "legacy-card-leave", SessionKey: second.SessionKey, PageViewID: second.PageViewID, Time: second.Time.Add(time.Second), DurationMS: 1500},
+		{EventID: "legacy-one-leave", SessionKey: one.SessionKey, PageViewID: one.PageViewID, Time: one.Time.Add(time.Second), DurationMS: 4000},
+	} {
+		leave.SiteID, leave.SiteTimezone = f.event.SiteID, f.event.SiteTimezone
+		if err := f.store.ApplyPageLeave(ctx, leave); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	site := strconv.FormatInt(f.event.SiteID, 10)
+	dayKey := f.store.key("agg", "day", site, first.Time.Format("2006-01-02"))
+	hourKey := f.store.key("agg", "hour", site, first.Time.Format("2006010215"))
+	for _, key := range []string{first.SessionKey, one.SessionKey} {
+		if err := f.store.client.HSet(ctx, f.store.key("session", site, key), "card_counted", "0").Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, key := range []string{dayKey, hourKey} {
+		if err := f.store.client.HSet(ctx, key, "card_complete", "0").Err(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.store.client.HDel(ctx, key, "card_sessions", "card_multi_sessions", "card_closed", "card_duration_ms").Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	f.store.now = func() time.Time { return first.Time.Add(time.Hour) }
+	result, err := f.store.BackfillCardSnapshots(ctx, []domain.Site{{ID: f.event.SiteID, Timezone: "UTC"}})
+	if err != nil || result.Sites != 1 || result.Completed != 1 || result.Incomplete != 0 {
+		t.Fatalf("backfill result=%+v err=%v", result, err)
+	}
+	third := first
+	third.EventID, third.PageViewID, third.Time = "legacy-card-view-3", "legacy-card-page-3", first.Time.Add(3*time.Minute)
+	if err := f.store.ApplyPageView(ctx, third); err != nil {
+		t.Fatal(err)
+	}
+	if complete, err := f.store.client.HGet(ctx, dayKey, "card_complete").Result(); err != nil || complete != "1" {
+		t.Fatalf("post-backfill page invalidated card: complete=%q err=%v", complete, err)
+	}
+	hot, err := f.store.ReadSiteAggregateRange(ctx, f.event.SiteID, first.Time, first.Time.Add(3*time.Minute), "UTC", "day")
+	if err != nil || !hot.CardAvailable || hot.CardSessions != 2 || hot.CardBounces != 1 || hot.CardClosed != 2 || hot.CardDurationMS != 5500 {
+		t.Fatalf("backfilled hot card=%+v err=%v", hot, err)
+	}
+	if _, err := f.flush.FlushOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var sessions, bounces, closed, duration int64
+	if err := f.db.QueryRowContext(ctx, `SELECT card_sessions,card_bounces,card_closed,card_duration_ms
+		FROM hourly_metrics WHERE site_id=? AND bucket_hour=?`, f.event.SiteID, first.Time.UTC().Truncate(time.Hour)).
+		Scan(&sessions, &bounces, &closed, &duration); err != nil {
+		t.Fatal(err)
+	}
+	if sessions != 2 || bounces != 1 || closed != 2 || duration != 5500 {
+		t.Fatalf("backfilled flushed card = %d/%d/%d/%d", sessions, bounces, closed, duration)
+	}
+}
+
+func TestBackfillCardSnapshotsConvergesWithTrafficDuringScan(t *testing.T) {
+	f := newPipelineFixture(t)
+	ctx := t.Context()
+	first := f.event
+	first.SessionKey, first.VisitorKey, first.IPHash = "scan-session", "scan-visitor", "scan-ip"
+	first.EventID, first.PageViewID = "scan-view-1", "scan-page-1"
+	if err := f.store.ApplyPageView(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	site := strconv.FormatInt(first.SiteID, 10)
+	dayKey := f.store.key("agg", "day", site, first.Time.Format(time.DateOnly))
+	hourKey := f.store.key("agg", "hour", site, first.Time.UTC().Truncate(time.Hour).Format("2006010215"))
+	for _, key := range []string{dayKey, hourKey} {
+		if err := f.store.client.HSet(ctx, key, "card_complete", "0").Err(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.store.client.HDel(ctx, key, "card_sessions", "card_multi_sessions", "card_closed", "card_duration_ms").Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.store.client.HSet(ctx, f.store.key("session", site, first.SessionKey), "card_counted", "0").Err(); err != nil {
+		t.Fatal(err)
+	}
+
+	reader := redis.NewClient(&redis.Options{Addr: os.Getenv("GOSTAT_TEST_REDIS_ADDR"), DB: 12, MaxRetries: -1})
+	defer reader.Close()
+	reader.AddHook(&interleavedZScan{after: func() {
+		live := first
+		live.SessionKey, live.VisitorKey, live.IPHash = "live-session", "live-visitor", "live-ip"
+		live.EventID, live.PageViewID = "live-view", "live-page"
+		live.Time = first.Time.Add(time.Minute)
+		if err := f.store.ApplyPageView(ctx, live); err != nil {
+			t.Fatal(err)
+		}
+	}})
+	store := *f.store
+	store.client = reader
+	result, err := store.BackfillCardSnapshots(ctx, []domain.Site{{ID: first.SiteID, Timezone: "UTC"}})
+	if err != nil || result.Completed != 1 || result.Incomplete != 0 {
+		t.Fatalf("backfill result=%+v err=%v", result, err)
+	}
+	for _, key := range []string{dayKey, hourKey} {
+		values, err := f.store.client.HMGet(ctx, key, "visits", "card_sessions", "card_complete").Result()
+		if err != nil || fmt.Sprint(values[0]) != "2" || fmt.Sprint(values[1]) != "2" || fmt.Sprint(values[2]) != "1" {
+			t.Fatalf("card after concurrent traffic = %v, err=%v", values, err)
+		}
+	}
+}
+
+func TestBackfillCardSnapshotsRepairsHourWhenDayIsComplete(t *testing.T) {
+	f := newPipelineFixture(t)
+	ctx := t.Context()
+	if err := f.store.ApplyPageView(ctx, f.event); err != nil {
+		t.Fatal(err)
+	}
+	site := strconv.FormatInt(f.event.SiteID, 10)
+	hourKey := f.store.key("agg", "hour", site, f.event.Time.UTC().Truncate(time.Hour).Format("2006010215"))
+	if err := f.store.client.HSet(ctx, hourKey, "card_complete", "0").Err(); err != nil {
+		t.Fatal(err)
+	}
+	result, err := f.store.BackfillCardSnapshots(ctx, []domain.Site{{ID: f.event.SiteID, Timezone: "UTC"}})
+	if err != nil || result.Completed != 1 || result.Incomplete != 0 {
+		t.Fatalf("hour repair result=%+v err=%v", result, err)
+	}
+	if complete, err := f.store.client.HGet(ctx, hourKey, "card_complete").Result(); err != nil || complete != "1" {
+		t.Fatalf("hour card complete=%q err=%v", complete, err)
+	}
+}
+
+func TestBackfillSessionCardIsIdempotentWithLivePageViews(t *testing.T) {
+	f := newPipelineFixture(t)
+	ctx := t.Context()
+	if err := f.store.ApplyPageView(ctx, f.event); err != nil {
+		t.Fatal(err)
+	}
+	site := strconv.FormatInt(f.event.SiteID, 10)
+	dayKey := f.store.key("agg", "day", site, f.event.Time.Format(time.DateOnly))
+	hourKey := f.store.key("agg", "hour", site, f.event.Time.UTC().Truncate(time.Hour).Format("2006010215"))
+	sessionKey := f.store.key("session", site, f.event.SessionKey)
+	for _, key := range []string{dayKey, hourKey} {
+		if err := f.store.client.HSet(ctx, key, "card_complete", "0").Err(); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.store.client.HDel(ctx, key, "card_sessions", "card_multi_sessions", "card_closed", "card_duration_ms").Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.store.client.HSet(ctx, sessionKey, "card_counted", "0").Err(); err != nil {
+		t.Fatal(err)
+	}
+	if status, err := backfillSessionCard.Run(ctx, f.store.client, []string{sessionKey, dayKey, hourKey}, f.event.SiteID).Int(); err != nil || status != 1 {
+		t.Fatalf("first backfill status=%d err=%v", status, err)
+	}
+	if status, err := backfillSessionCard.Run(ctx, f.store.client, []string{sessionKey, dayKey, hourKey}, f.event.SiteID).Int(); err != nil || status != 0 {
+		t.Fatalf("replayed backfill status=%d err=%v", status, err)
+	}
+
+	second := f.event
+	second.EventID, second.PageViewID, second.Time = "live-view-2", "live-page-2", f.event.Time.Add(time.Minute)
+	if err := f.store.ApplyPageView(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{dayKey, hourKey} {
+		status, err := finalizeCardBucket.Run(ctx, f.store.client, []string{key}).Int()
+		if err != nil || status != 1 {
+			t.Fatalf("finalize %s status=%d err=%v", key, status, err)
+		}
+		values, err := f.store.client.HMGet(ctx, key, "card_sessions", "card_multi_sessions", "card_complete").Result()
+		if err != nil || fmt.Sprint(values[0]) != "1" || fmt.Sprint(values[1]) != "1" || fmt.Sprint(values[2]) != "1" {
+			t.Fatalf("card after live page view = %v, err=%v", values, err)
+		}
 	}
 }

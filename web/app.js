@@ -323,10 +323,7 @@ function bindChrome() {
   document.getElementById("content").addEventListener("submit", handleWorkspaceSubmit);
   document.getElementById("content").addEventListener("change", (event) => {
     if (event.target.id === "settings-section-select") selectSettingsSection(event.target.value);
-    else if (event.target.id === "visitor-day-select") {
-      const day = state.payload?.visitor_days?.find((item) => item.start === event.target.value);
-      if (day) document.getElementById("visitor-day-counts").innerHTML = visitorDayTable(day);
-    } else handleTrendControlChange(event);
+    else handleTrendControlChange(event);
   });
   document.getElementById("content").addEventListener("pointermove", handleChartPointer);
   document.getElementById("content").addEventListener("pointerdown", handleChartPointer);
@@ -1058,6 +1055,14 @@ function renderOverview(payload) {
   const trafficNotes = [];
   if (comparisonTime && !missing["overview.yesterday_at_now"]) trafficNotes.push(`昨日此时统计至 ${escapeHtml(comparisonTime)}。`);
   else if (!missing["overview.yesterday_at_now"]) trafficNotes.push("暂无昨日同期数据。");
+  const yesterdayAtNowCoverage = yesterdayAtNow.coverage || {};
+  if (!missing["overview.yesterday_at_now"] && yesterdayAtNowCoverage.accuracy === "estimated") {
+    if (yesterdayAtNowCoverage.reason === "daily_hll_upper_bound") {
+      trafficNotes.push("昨日此时的 UV 和独立 IP 为估算上界，不会高于昨日全天去重值。");
+    } else if (yesterdayAtNowCoverage.reason === "hourly_aggregate") {
+      trafficNotes.push("昨日此时的 UV 和独立 IP 为基于小时数据的估算值。");
+    }
+  }
   if (forecast.pv != null) trafficNotes.push("预计今日按今天已过时段的流量推算。");
   const rank = (key, title, dimension, metric, chart) => rankingCard(title, overview.rankings?.[key] || overview[key] || [], dimension, metric, chart, missing[`overview.${key}`]);
   return `<div class="report-page">
@@ -1089,19 +1094,15 @@ function overviewVisitorDistribution(overview, missing, summary, visitorDays = [
   const days = (Array.isArray(visitorDays) ? visitorDays : [])
     .filter(day => day && Number.isFinite(Date.parse(day.start)) && [day.new_visitors, day.old_visitors].every(n => Number.isSafeInteger(n) && n >= 0))
     .sort((a, b) => Date.parse(b.start) - Date.parse(a.start));
-  const selectedDay = state.range.start === state.range.end
-    ? days.find(day => localDateKey(new Date(day.start)) === state.range.start) || days[0]
-    : days[0];
   const counts = [overview.new_visitors, overview.old_visitors];
   const reason = missing["overview.new_visitors"] || missing["overview.old_visitors"] || missing.summary;
   const total = counts[0] + counts[1];
   let body;
   let subtitle = "所选周期 · 占已分类访客";
-  if (reason && selectedDay) {
-    const dayLabel = localDateKey(new Date(selectedDay.start));
-    const partial = selectedDay.state === "partial" || Number(selectedDay.unclassified_visitors || 0) > 0;
-    subtitle = `${dayLabel} · ${partial ? "部分已识别" : "已分类"}`;
-    body = `${visitorDayTable(selectedDay)}<p class="metric-data-note" role="status">仅展示 ${escapeHtml(dayLabel)} 可核实的人数；未分类访客不会推断为新访客或老访客。</p>`;
+  if (reason && days.length) {
+    const partial = days.some(day => day.state === "partial" || Number(day.unclassified_visitors || 0) > 0);
+    subtitle = `${days.length} 个可核实日期 · ${partial ? "部分已识别" : "已分类"}`;
+    body = `${visitorDaysTable(days)}<p class="metric-data-note" role="status">仅展示各统计日可核实的人数；未分类访客不会推断为新访客或老访客。</p>`;
   } else if (reason || !counts.every(Number.isFinite) || (!total && summary.uv > 0)) {
     body = unavailableNote(reason || "detail_coverage_unavailable", "访客分类");
   } else if (!total) {
@@ -2074,12 +2075,15 @@ function visitorTable(payload) {
   return `<div class="table-scroll"><table class="data-table visitor-report-table"><thead><tr><th scope="col">访客类型</th><th scope="col">访客数（UV）</th><th scope="col">占已分类访客</th></tr></thead><tbody><tr><td>已分类访客</td><td>${number(total)}</td><td>100.00%</td></tr>${rows.map((row) => `<tr><td>${escapeHtml(row.label)}</td><td>${number(row.uv)}</td><td>${percent(row.share)}</td></tr>`).join("")}</tbody></table></div>`;
 }
 
-function visitorDayTable(day) {
-  const partial = day.state === "partial" || Number(day.unclassified_visitors || 0) > 0;
-  const count = value => partial && Number(value || 0) === 0 ? "—" : number(value);
-  const newLabel = partial ? "已识别当日新访客" : "当日新访客";
-  const oldLabel = partial ? "已识别当日老访客" : "当日老访客";
-  return `<div class="table-scroll"><table class="data-table visitor-report-table"><caption class="sr-only">${escapeHtml(localDateKey(new Date(day.start)))} 当日${partial ? "部分已识别" : "已分类"}访客数</caption><thead><tr><th scope="col">${newLabel}</th><th scope="col">${oldLabel}</th><th scope="col">未分类访客</th></tr></thead><tbody><tr><td>${count(day.new_visitors)}</td><td>${count(day.old_visitors)}</td><td>${number(day.unclassified_visitors || 0)}</td></tr></tbody></table></div>`;
+// 逐日列出可核实人数，替代只能看一天的日期下拉。未分类日的零值不可证明，显示“—”。
+function visitorDaysTable(days) {
+  const count = (value, partial) => partial && Number(value || 0) === 0 ? "—" : number(value);
+  const rows = days.map((day) => {
+    const partial = day.state === "partial" || Number(day.unclassified_visitors || 0) > 0;
+    const label = escapeHtml(localDateKey(new Date(day.start)));
+    return `<tr><td>${label}</td><td>${count(day.new_visitors, partial)}</td><td>${count(day.old_visitors, partial)}</td><td>${number(day.unclassified_visitors || 0)}</td></tr>`;
+  }).join("");
+  return `<div class="table-scroll"><table class="data-table visitor-report-table"><caption class="sr-only">各统计日可核实的新老访客人数</caption><thead><tr><th scope="col">统计日期</th><th scope="col">新访客</th><th scope="col">老访客</th><th scope="col">未分类访客</th></tr></thead><tbody>${rows}</tbody></table></div>`;
 }
 
 function visitorCoverageDetail(payload) {
@@ -2102,8 +2106,7 @@ function visitorCoverageDetail(payload) {
   const note = partial
     ? '<p class="metric-data-note" role="status">首次来访记录覆盖不完整。下面展示已识别的新访客、老访客和未分类人数；未分类通常来自旧统计代码或已过期的首次记录。</p>'
     : '<p class="metric-data-note" role="status">缺少完整的首次来访记录，无法核实整个周期的新老访客人数。</p>';
-  return `${note}<div class="panel-title"><h3>可核实的单日人数</h3><label class="trend-control"><span>统计日期</span><select id="visitor-day-select">${days.map((day) => `<option value="${escapeAttr(day.start)}">${escapeHtml(localDateKey(new Date(day.start)))}</option>`).join("")}</select></label></div>
-    <div id="visitor-day-counts" aria-live="polite">${visitorDayTable(days[0])}</div><p class="report-scope-note">按所选日期的零点区分新老访客。未分类人数单独展示，不同日期的人数不能相加作为周期人数。</p>`;
+  return `${note}<div class="panel-title"><h3>可核实的单日人数</h3></div>${visitorDaysTable(days)}<p class="report-scope-note">按各日期的零点区分新老访客。未分类人数单独展示，不同日期的人数不能相加作为周期人数。</p>`;
 }
 
 function tableSpec(report) {
@@ -2353,11 +2356,11 @@ function aggregationPanel(settings = {}, status = {}) {
   const aggregateSeconds = settings.aggregate_ttl_seconds ?? status.aggregate_ttl_seconds ?? 21600;
   const dedupeSeconds = settings.dedupe_ttl_seconds ?? status.dedupe_ttl_seconds ?? 3600;
   const flushSeconds = settings.flush_interval_seconds ?? status.flush_interval_seconds ?? 60;
-  const aofReady = status.aof_ready;
+  const persistenceReady = status.persistence_ready ?? status.aof_ready;
   const mode = enabled == null ? "待检查" : enabled ? "已启用" : "未启用";
-  const aof = aofReady === true ? "正常" : aofReady === false ? "异常" : "待检查";
+  const persistence = persistenceReady === true ? "正常" : persistenceReady === false ? "异常" : "待检查";
   const policy = status.maxmemory_policy || "待检查";
-  const policyLabel = /lfu|allkeys|volatile/i.test(policy) ? `${policy}（可淘汰）` : policy;
+  const policyLabel = policy === "noeviction" ? "noeviction（禁止淘汰）" : /lfu|allkeys|volatile/i.test(policy) ? `${policy}（可淘汰）` : policy;
   const evicted = status.evicted_keys;
   return `<section class="settings-panel aggregation-panel">
     <div class="settings-panel-head"><div><h2>Redis 热聚合</h2><p>采集请求只写 Redis，Flusher 将累计快照写入 MariaDB。此页展示当前运行参数，不修改进程配置。</p></div><span class="settings-scope">${escapeHtml(mode)}</span></div>
@@ -2367,11 +2370,11 @@ function aggregationPanel(settings = {}, status = {}) {
       <div><span>Redis 聚合快照</span><strong id="aggregation-aggregate-ttl">${escapeHtml(durationLabel(aggregateSeconds))}</strong></div>
       <div><span>事件去重</span><strong id="aggregation-dedupe-ttl">${escapeHtml(durationLabel(dedupeSeconds))}</strong></div>
       <div><span>Flusher 间隔</span><strong id="aggregation-flush-interval">${escapeHtml(durationLabel(flushSeconds))}</strong></div>
-      <div><span>Redis AOF</span><strong id="aggregation-aof">${escapeHtml(aof)}</strong></div>
+      <div><span>Redis 持久化守卫</span><strong id="aggregation-aof">${escapeHtml(persistence)}</strong></div>
       <div><span>Redis 内存策略</span><strong id="aggregation-policy">${escapeHtml(policyLabel)}</strong></div>
       <div><span>已淘汰 Key</span><strong id="aggregation-evicted">${number(evicted)}</strong></div>
     </div>
-    <details class="runtime-queue-help" open><summary>数据边界</summary><p>Redis 保存当日实时计数、HLL、会话和有界近期明细；MariaDB 只保存日/小时/维度/IP 聚合及每日估算。超过 Redis 明细周期后，访问明细不再承诺逐会话回查。</p><p>生产环境必须开启 AOF。可淘汰策略下 Redis 仍可能丢失未消费事件或实时明细；Flusher 会跳过已缺失的热 Key，不用零值覆盖 MariaDB。</p><p>修改保留时间或 Flusher 间隔后，重启程序才会生效。</p></details>
+    <details class="runtime-queue-help" open><summary>数据边界</summary><p>Redis 保存当日实时计数、HLL、会话和有界近期明细；MariaDB 只保存日/小时/维度/IP 聚合及每日估算。超过 Redis 明细周期后，访问明细不再承诺逐会话回查。</p><p>生产环境必须开启 AOF；设置 maxmemory 时必须使用 noeviction。可淘汰策略会丢失未消费事件或实时明细，Flusher 只能跳过缺失热 Key，不能恢复已淘汰数据。</p><p>修改保留时间或 Flusher 间隔后，重启程序才会生效。</p></details>
   </section>`;
 }
 
@@ -2463,12 +2466,12 @@ function runtimeStatusPanel(fallback = {}) {
       <div><span>Redis 聚合快照</span><strong id="runtime-aggregation-aggregate-ttl">${escapeHtml(durationLabel(aggregateSeconds))}</strong></div>
       <div><span>事件去重</span><strong id="runtime-aggregation-dedupe-ttl">${escapeHtml(durationLabel(dedupeSeconds))}</strong></div>
       <div><span>Flusher 间隔</span><strong id="runtime-aggregation-flush">${escapeHtml(durationLabel(aggregation.flush_interval_seconds || 60))}</strong></div>
-      <div><span>Redis AOF</span><strong id="runtime-aggregation-aof">${aggregation.aof_ready === true ? "正常" : aggregation.aof_ready === false ? "异常" : "待检查"}</strong></div>
+      <div><span>Redis 持久化守卫</span><strong id="runtime-aggregation-aof">${(aggregation.persistence_ready ?? aggregation.aof_ready) === true ? "正常" : (aggregation.persistence_ready ?? aggregation.aof_ready) === false ? "异常" : "待检查"}</strong></div>
       <div><span>Redis 内存策略</span><strong id="runtime-aggregation-policy">${escapeHtml(memoryPolicy)}</strong></div>
       <div><span>已淘汰 Key</span><strong id="runtime-aggregation-evicted">${number(evictedKeys)}</strong></div>
       <div><span>采集并发数</span><strong>${number(process.workers || 0)}</strong></div>
     </div>
-    <details class="runtime-queue-help"><summary>队列与热聚合说明</summary><p>连续处理 5 次仍失败的事件会进入失败队列。系统保留最近 ${number(deadRetentionDays)} 天的记录，过期记录会自动物理清理。</p><p>Redis 负责采集队列、实时计数、HLL、会话和短期明细；Flusher 将累计快照写入 MariaDB 聚合。队列清空后，数值为 0 属于正常现象。</p><p>生产模式要求 Redis AOF 正常，避免进程重启丢失当日热数据。</p></details>
+    <details class="runtime-queue-help"><summary>队列与热聚合说明</summary><p>连续处理 5 次仍失败的事件会进入失败队列。系统保留最近 ${number(deadRetentionDays)} 天的记录，过期记录会自动物理清理。</p><p>Redis 负责采集队列、实时计数、HLL、会话和短期明细；Flusher 将累计快照写入 MariaDB 聚合。队列清空后，数值为 0 属于正常现象。</p><p>生产模式要求 AOF 正常，并在设置 maxmemory 时使用 noeviction，避免重启或淘汰丢失当日热数据。</p></details>
     <form id="runtime-limits-form" class="runtime-limit-form">
       <h3>每分钟访问限额</h3><p class="metric-data-note">用量显示本分钟单个限流对象的最高通过次数。多实例部署时，各进程独立计数。</p>
       <div class="runtime-limit-head" aria-hidden="true"><span>限流对象</span><span>最高用量 / 生效上限</span><span>修改上限</span></div>
@@ -3344,7 +3347,8 @@ function updateRuntimeStatusPanel(status) {
   setText("runtime-aggregation-aggregate-ttl", durationLabel(aggregation.aggregate_ttl_seconds || 21600));
   setText("runtime-aggregation-dedupe-ttl", durationLabel(aggregation.dedupe_ttl_seconds || 3600));
   setText("runtime-aggregation-flush", durationLabel(aggregation.flush_interval_seconds || 60));
-  setText("runtime-aggregation-aof", aggregation.aof_ready === true ? "正常" : aggregation.aof_ready === false ? "异常" : "待检查");
+  const persistenceReady = aggregation.persistence_ready ?? aggregation.aof_ready;
+  setText("runtime-aggregation-aof", persistenceReady === true ? "正常" : persistenceReady === false ? "异常" : "待检查");
   setText("runtime-aggregation-policy", queue.maxmemory_policy || aggregation.maxmemory_policy || "待检查");
   setText("runtime-aggregation-evicted", number(queue.evicted_keys ?? aggregation.evicted_keys));
   setText("runtime-user-count", counts.error ? "暂无" : number(counts.users || 0));

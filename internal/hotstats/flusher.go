@@ -24,7 +24,7 @@ const (
 	defaultFlushBatch    = 512
 )
 
-var errHotKeyMissing = errors.New("Redis 热 Key 已被淘汰或过期")
+var errHotKeyMissing = errors.New("redis 热 Key 已被淘汰或过期")
 
 type Flusher struct {
 	client   redis.UniversalClient
@@ -271,9 +271,9 @@ func snapshotError(err error) error {
 	case errors.Is(err, context.DeadlineExceeded):
 		return context.DeadlineExceeded
 	case errors.As(err, &sqlErr):
-		return fmt.Errorf("MariaDB 聚合写入失败（错误码 %d）", sqlErr.Number)
+		return fmt.Errorf("mariadb 聚合写入失败（错误码 %d）", sqlErr.Number)
 	case redis.HasErrorPrefix(err, "WRONGTYPE"):
-		return errors.New("Redis 聚合键类型错误")
+		return errors.New("redis 聚合键类型错误")
 	default:
 		return errors.New("读取或写入聚合快照失败")
 	}
@@ -379,6 +379,24 @@ func (f *Flusher) flushHour(ctx context.Context, tx *sql.Tx, key string, parts [
 		return err
 	}
 	uv, ip := counts[0], counts[1]
+	if card, ok := readCardSnapshot(values); ok {
+		// card_multi_sessions 只增不减；同会话第二页到来时，跳出数随之下降。
+		// 旧快照晚到时不能覆盖较新的会话数或跳出修正。
+		_, err = tx.ExecContext(ctx, `INSERT INTO hourly_metrics
+			(site_id,bucket_hour,pv,uv,ip,visits,updated_at,card_sessions,card_bounces,card_closed,card_duration_ms)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE
+			pv=GREATEST(pv,VALUES(pv)),uv=GREATEST(uv,VALUES(uv)),ip=GREATEST(ip,VALUES(ip)),visits=GREATEST(visits,VALUES(visits)),
+			card_bounces=IF(VALUES(card_sessions)>COALESCE(card_sessions,0),VALUES(card_bounces),
+				IF(VALUES(card_sessions)=COALESCE(card_sessions,0),LEAST(COALESCE(card_bounces,0),VALUES(card_bounces)),
+				COALESCE(card_bounces,0))),
+			card_sessions=GREATEST(COALESCE(card_sessions,0),VALUES(card_sessions)),
+			card_closed=GREATEST(card_closed,VALUES(card_closed)),
+			card_duration_ms=GREATEST(card_duration_ms,VALUES(card_duration_ms)),
+			updated_at=VALUES(updated_at)`,
+			siteID, hour.UTC(), intValue(values["pv"]), uv, ip, intValue(values["visits"]), f.now().UTC(),
+			card.sessions, card.bounces, card.closed, card.durationMS)
+		return err
+	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO hourly_metrics(site_id,bucket_hour,pv,uv,ip,visits,updated_at)
 		VALUES(?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE pv=GREATEST(pv,VALUES(pv)),uv=GREATEST(uv,VALUES(uv)),ip=GREATEST(ip,VALUES(ip)),visits=GREATEST(visits,VALUES(visits)),updated_at=VALUES(updated_at)`,
 		siteID, hour.UTC(), intValue(values["pv"]), uv, ip, intValue(values["visits"]), f.now().UTC())

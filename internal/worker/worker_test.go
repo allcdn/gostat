@@ -26,7 +26,6 @@ type leaveCall struct {
 }
 
 type recordingStore struct {
-	ingestStore
 	views  []mariadb.IngestEvent
 	leaves []leaveCall
 	err    error

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"runtime/debug"
 	"sync"
@@ -55,6 +56,9 @@ func run(production bool) error {
 	cfg, err := loadConfig(production)
 	if err != nil {
 		return err
+	}
+	if production {
+		warnInsecureProductionPermissions(cfg)
 	}
 	slog.Info("runtime mode", "redis_aggregation", cfg.RedisAggregation, "workers", cfg.Workers)
 	rootCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -128,6 +132,22 @@ func run(production bool) error {
 			DedupeTTL:    cfg.RedisDedupeTTL,
 		})
 		flusher = hotstats.NewFlusher(queue.Client(), store.DB(), "gostat").SetTiming(5*time.Second, cfg.RedisFlushInterval)
+		// 升级前的热聚合键没有会话质量字段；在 HTTP 监听和消费者启动前
+		// 从仍有明细的会话索引补一次，避免旧站点当天继续显示“—”。
+		backfillCtx, cancelBackfill := context.WithTimeout(rootCtx, 2*time.Minute)
+		sites, backfillErr := store.AllSiteConfigs(backfillCtx)
+		if backfillErr == nil {
+			result, err := hotStore.BackfillCardSnapshots(backfillCtx, sites)
+			if err != nil {
+				slog.Warn("概况会话质量补录未完成", "error", err)
+			} else if result.Sites > 0 {
+				slog.Info("概况会话质量补录完成", "sites", result.Sites,
+					"completed", result.Completed, "incomplete", result.Incomplete)
+			}
+		} else {
+			slog.Warn("读取站点目录失败，跳过概况会话质量补录", "error", backfillErr)
+		}
+		cancelBackfill()
 	}
 	consumer := worker.Consumer{Store: store, Hot: hotStore}
 	var wg sync.WaitGroup
@@ -164,11 +184,15 @@ func run(production bool) error {
 		}()
 	}
 	workerCount := cfg.Workers
+	wg.Add(1)
+	go func() { defer wg.Done(); store.RunOverviewSessionBackfill(rootCtx) }()
+	if cfg.RedisAggregation {
+		wg.Add(1)
+		go func() { defer wg.Done(); runHotCardBackfill(rootCtx, store, hotStore) }()
+	}
 	if !cfg.RedisAggregation {
 		wg.Add(1)
 		go func() { defer wg.Done(); spiderstats.Run(rootCtx, store.DB()) }()
-		wg.Add(1)
-		go func() { defer wg.Done(); store.RunOverviewSessionBackfill(rootCtx) }()
 		wg.Add(1)
 		go func() { defer wg.Done(); mariadb.RunSiteMetricCoverage(rootCtx, store.DB()) }()
 	}
@@ -261,4 +285,68 @@ func loadConfig(production bool) (config.Config, error) {
 		}
 	}
 	return cfg, nil
+}
+
+func warnInsecureProductionPermissions(cfg config.Config) {
+	envFile := os.Getenv("GOSTAT_ENV_FILE")
+	if envFile == "" {
+		envFile = config.DefaultEnvFile
+	}
+	paths := []string{envFile}
+	for _, file := range []string{cfg.RuntimeConfigPath, cfg.GeoIPDBPath} {
+		if file == "" {
+			continue
+		}
+		paths = append(paths, filepath.Dir(file), file)
+	}
+	seen := make(map[string]struct{})
+	for _, candidate := range paths {
+		path := filepath.Clean(candidate)
+		if _, ok := seen[path]; ok {
+			continue
+		}
+		seen[path] = struct{}{}
+		info, err := os.Stat(path)
+		if err != nil {
+			continue
+		}
+		mode := info.Mode().Perm()
+		if mode&0o077 != 0 {
+			kind := "配置文件"
+			if info.IsDir() {
+				kind = "数据目录"
+			}
+			slog.Warn("生产文件权限过宽", "kind", kind, "path", path, "mode", fmt.Sprintf("%04o", mode))
+		}
+	}
+}
+
+// runHotCardBackfill 只处理启动恢复未完成的今日/昨日热快照。成功后目标键会被跳过，
+// 失败则保留 card_complete=0 并在下一轮重试。
+func runHotCardBackfill(ctx context.Context, store *mariadb.Store, hot *hotstats.Store) {
+	const interval = 5 * time.Minute
+	timer := time.NewTimer(30 * time.Second)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+		}
+		batchCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		sites, err := store.AllSiteConfigs(batchCtx)
+		if err == nil {
+			result, backfillErr := hot.BackfillCardSnapshots(batchCtx, sites)
+			if backfillErr != nil && batchCtx.Err() == nil {
+				slog.Warn("概况热卡片周期恢复未完成", "error", backfillErr)
+			} else if result.Completed > 0 {
+				slog.Info("概况热卡片周期恢复完成", "sites", result.Sites,
+					"completed", result.Completed, "incomplete", result.Incomplete)
+			}
+		} else if batchCtx.Err() == nil {
+			slog.Warn("读取站点目录失败，跳过概况热卡片周期恢复", "error", err)
+		}
+		cancel()
+		timer.Reset(interval)
+	}
 }

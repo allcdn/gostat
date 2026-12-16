@@ -74,6 +74,23 @@ local session_detail_ttl = tonumber(ARGV[extra_offset + 3])
 local hour_ttl = tonumber(ARGV[extra_offset + 4])
 local day_start = ARGV[extra_offset + 5]
 local search_index = KEYS[22 + tonumber(ARGV[20]) * 3]
+local function start_bucket(key, bucket)
+  if not bucket then return key end
+  return string.match(key, '^(.*:)') .. bucket
+end
+local function prepare_card_bucket(key)
+  if redis.call('EXISTS', key) == 0 then return false end
+  if redis.call('HEXISTS', key, 'card_complete') == 0 then
+    redis.call('HSET', key, 'card_complete', '0')
+  end
+  return true
+end
+local function mark_card_incomplete(key)
+  if redis.call('EXISTS', key) == 0 then return end
+  if redis.call('HGET', key, 'card_complete') ~= '0' then
+    redis.call('HSET', key, 'card_complete', '0')
+  end
+end
 
 for _, i in ipairs({2, 3, 10, 16, 19}) do check_type(KEYS[i], 'hash') end
 for _, i in ipairs({4, 5, 6, 7, 8, 17, 18, 20}) do check_hll(KEYS[i]) end
@@ -91,10 +108,20 @@ for i = 0, dimension_count - 1 do
   check_hll(KEYS[offset + 2])
 end
 
+local day_card_new = redis.call('EXISTS', KEYS[2]) == 0
+local hour_card_new = redis.call('EXISTS', KEYS[3]) == 0
 redis.call('HINCRBY', KEYS[2], 'pv', 1)
 redis.call('HSET', KEYS[2], 'site_id', site_id, 'bucket_date', day, 'updated_at', at)
+if day_card_new then
+  redis.call('HSET', KEYS[2], 'card_complete', '1', 'card_sessions', 0,
+    'card_multi_sessions', 0, 'card_closed', 0, 'card_duration_ms', 0)
+end
 redis.call('HINCRBY', KEYS[3], 'pv', 1)
 redis.call('HSET', KEYS[3], 'site_id', site_id, 'bucket_hour', hour, 'updated_at', at)
+if hour_card_new then
+  redis.call('HSET', KEYS[3], 'card_complete', '1', 'card_sessions', 0,
+    'card_multi_sessions', 0, 'card_closed', 0, 'card_duration_ms', 0)
+end
 redis.call('EXPIRE', KEYS[2], aggregate_ttl)
 redis.call('EXPIRE', KEYS[3], hour_ttl)
 
@@ -149,15 +176,15 @@ elseif first_confirmed and string.sub(visitor_first_seen,1,19) <= string.sub(at,
 end
 if cohort ~= '' then redis.call('HINCRBY', KEYS[2], 'cohort_pv', 1) end
 
-local new_visit = redis.call('SET', KEYS[14], '1', 'EX', session_ttl, 'NX')
+local new_session = redis.call('EXISTS', KEYS[10]) == 0
+local marker_added = redis.call('SET', KEYS[14], '1', 'EX', session_ttl, 'NX')
+local new_visit = new_session or marker_added
+redis.call('EXPIRE', KEYS[14], session_ttl)
 if new_visit then
   redis.call('HINCRBY', KEYS[2], 'visits', 1)
   redis.call('HINCRBY', KEYS[3], 'visits', 1)
   redis.call('HINCRBY', KEYS[16], 'visits', 1)
-else
-  redis.call('EXPIRE', KEYS[14], session_ttl)
 end
-local new_session = redis.call('EXISTS', KEYS[10]) == 0
 if new_session or redis.call('HEXISTS', KEYS[10], 'entry_version') == 0 then
   local session_started = not new_session and redis.call('HGET', KEYS[10], 'started_at') or at
   local visitor_type = visitor_first_seen == session_started and 'new' or 'old'
@@ -174,6 +201,57 @@ if new_session or redis.call('HEXISTS', KEYS[10], 'entry_version') == 0 then
     for i = 1, #entry, 2 do redis.call('HSETNX', KEYS[10], entry[i], entry[i + 1]) end
   end
 end
+local previous_pages = tonumber(redis.call('HGET', KEYS[10], 'page_views') or '0')
+local card_counted = redis.call('HGET', KEYS[10], 'card_counted') == '1'
+local visit_day, visit_hour, previous_visit_pages
+if new_visit then
+  visit_day, visit_hour, previous_visit_pages = day, hour, 0
+  card_counted = false
+  redis.call('HSET', KEYS[10], 'visit_day', day, 'visit_hour', hour, 'visit_started_ms', event_ms,
+    'visit_closed_ms', '', 'visit_duration_ms', 0, 'card_counted', '0')
+else
+  visit_day = redis.call('HGET', KEYS[10], 'visit_day') or redis.call('HGET', KEYS[10], 'start_day') or day
+  visit_hour = redis.call('HGET', KEYS[10], 'visit_hour') or redis.call('HGET', KEYS[10], 'start_hour') or hour
+  previous_visit_pages = tonumber(redis.call('HGET', KEYS[10], 'visit_pages') or '')
+  if not previous_visit_pages then previous_visit_pages = previous_pages end
+end
+local card_day_key = start_bucket(KEYS[2], visit_day)
+local card_hour_key = start_bucket(KEYS[3], visit_hour)
+if new_visit then
+  local day_ready = prepare_card_bucket(card_day_key)
+  local hour_ready = prepare_card_bucket(card_hour_key)
+  if day_ready and hour_ready then
+    redis.call('HINCRBY', card_day_key, 'card_sessions', 1)
+    redis.call('HINCRBY', card_hour_key, 'card_sessions', 1)
+    redis.call('HSET', KEYS[10], 'card_counted', '1')
+  else
+    redis.call('HSET', KEYS[10], 'card_counted', '0')
+  end
+elseif card_counted then
+  if previous_visit_pages == 1 then
+    local day_ready = prepare_card_bucket(card_day_key)
+    local hour_ready = prepare_card_bucket(card_hour_key)
+    if day_ready and hour_ready then
+      redis.call('HINCRBY', card_day_key, 'card_multi_sessions', 1)
+      redis.call('HINCRBY', card_hour_key, 'card_multi_sessions', 1)
+    else
+      redis.call('HSET', KEYS[10], 'card_counted', '0')
+      mark_card_incomplete(card_day_key)
+      mark_card_incomplete(card_hour_key)
+    end
+  end
+else
+  mark_card_incomplete(card_day_key)
+  mark_card_incomplete(card_hour_key)
+end
+if new_visit then
+  redis.call('HSET', KEYS[10], 'visit_pages', 1)
+else
+  if redis.call('HEXISTS', KEYS[10], 'visit_pages') == 0 then
+    redis.call('HSET', KEYS[10], 'visit_pages', previous_pages)
+  end
+  redis.call('HINCRBY', KEYS[10], 'visit_pages', 1)
+end
 local last_ms = tonumber(redis.call('HGET', KEYS[10], 'last_seen_ms') or '0')
 if event_ms >= last_ms then
   redis.call('HSET', KEYS[10], 'last_seen_at', at, 'last_seen_ms', event_ms, 'last_page_view_id', page_view_id,
@@ -182,7 +260,7 @@ if event_ms >= last_ms then
 end
 redis.call('HINCRBY', KEYS[10], 'page_views', 1)
 redis.call('EXPIRE', KEYS[10], session_detail_ttl)
-if new_session and search_keyword ~= '' then
+if new_visit and search_keyword ~= '' then
   local search_horizon = event_ms - session_detail_ttl * 1000
   redis.call('ZREMRANGEBYSCORE', search_index, '-inf', search_horizon)
   redis.call('ZADD', search_index, event_ms, session_key)
@@ -207,6 +285,8 @@ redis.call('EXPIRE', KEYS[19], aggregate_ttl)
 redis.call('EXPIRE', KEYS[20], aggregate_ttl)
 
 local dirty = {KEYS[2], KEYS[3], KEYS[4], KEYS[5], KEYS[19], KEYS[20]}
+if card_day_key ~= KEYS[2] then dirty[#dirty + 1] = card_day_key end
+if card_hour_key ~= KEYS[3] then dirty[#dirty + 1] = card_hour_key end
 if dimension_count > 0 then
   for index = 0, dimension_count - 1 do
     local key_offset = 22 + index * 3
@@ -267,7 +347,8 @@ local dirty_score = ARGV[8]
 local session_detail_ttl = tonumber(ARGV[9])
 local page_id = ARGV[10]
 local event_ms = tonumber(ARGV[11])
-local session = redis.call('HMGET', KEYS[4], 'started_at', 'start_day', 'start_hour', 'ended_at', 'last_page_view_id', 'last_seen_ms', 'ended_ms')
+local session = redis.call('HMGET', KEYS[4], 'started_at', 'start_day', 'start_hour', 'ended_at', 'last_page_view_id',
+  'last_seen_ms', 'ended_ms', 'visit_day', 'visit_hour', 'visit_started_ms', 'visit_closed_ms', 'visit_duration_ms', 'card_counted')
 if not session[1] then return -1 end
 if page_id ~= '' then
   local owner = redis.call('GET', KEYS[7])
@@ -281,21 +362,64 @@ local function start_bucket(key, bucket)
   if not bucket then return key end
   return string.match(key, '^(.*:)') .. bucket
 end
-local day_key = start_bucket(KEYS[2], session[2])
-local hour_key = start_bucket(KEYS[3], session[3])
+local function mark_card_incomplete(key)
+  if redis.call('EXISTS', key) == 0 then return end
+  if redis.call('HGET', key, 'card_complete') ~= '0' then
+    redis.call('HSET', key, 'card_complete', '0')
+  end
+end
+local visit_day = session[8]
+if not visit_day or visit_day == '' then visit_day = session[2] end
+local visit_hour = session[9]
+if not visit_hour or visit_hour == '' then visit_hour = session[3] end
+local tracked_visit = session[10] and session[10] ~= ''
+local visit_started_ms = tonumber(session[10] or '0')
+if tracked_visit and visit_started_ms and event_ms < visit_started_ms then
+  return 0
+end
+local first_close = tracked_visit and (not session[11] or session[11] == '') or (not tracked_visit and not session[4])
+local day_key = start_bucket(KEYS[2], visit_day)
+local hour_key = start_bucket(KEYS[3], visit_hour)
+local day_ready = redis.call('EXISTS', day_key) == 1
+local hour_ready = redis.call('EXISTS', hour_key) == 1
 check_type(day_key, 'hash')
 check_type(hour_key, 'hash')
 check_type(KEYS[5], 'set')
 check_type(KEYS[6], 'zset')
 check_type(KEYS[8], 'zset')
 for _, key in ipairs({day_key, hour_key}) do
-  if not session[4] then redis.call('HINCRBY', key, 'sessions_closed', 1) end
+  if first_close then redis.call('HINCRBY', key, 'sessions_closed', 1) end
   redis.call('HINCRBY', key, 'duration_ms', duration)
   redis.call('HINCRBY', key, 'scroll_depth', scroll)
   redis.call('HSET', key, 'updated_at', at, 'site_id', site_id)
   if redis.call('TTL', key) < aggregate_ttl then redis.call('EXPIRE', key, aggregate_ttl) end
 end
 
+local card_counted = session[13] == '1'
+if card_counted then
+  if day_ready and hour_ready then
+    for _, key in ipairs({day_key, hour_key}) do
+      if redis.call('HEXISTS', key, 'card_complete') == 0 then redis.call('HSET', key, 'card_complete', '0') end
+    end
+    if first_close then
+      redis.call('HINCRBY', day_key, 'card_closed', 1)
+      redis.call('HINCRBY', hour_key, 'card_closed', 1)
+    end
+    redis.call('HINCRBY', day_key, 'card_duration_ms', duration)
+    redis.call('HINCRBY', hour_key, 'card_duration_ms', duration)
+  else
+    redis.call('HSET', KEYS[4], 'card_counted', '0')
+    mark_card_incomplete(day_key)
+    mark_card_incomplete(hour_key)
+  end
+else
+  mark_card_incomplete(day_key)
+  mark_card_incomplete(hour_key)
+end
+if tracked_visit then
+  redis.call('HINCRBY', KEYS[4], 'visit_duration_ms', duration)
+  if first_close then redis.call('HSET', KEYS[4], 'visit_closed_ms', event_ms) end
+end
 redis.call('HINCRBY', KEYS[4], 'duration_ms', duration)
 local old_scroll = tonumber(redis.call('HGET', KEYS[4], 'scroll_depth') or '0')
 redis.call('HSET', KEYS[4], 'scroll_depth', math.max(old_scroll, scroll))

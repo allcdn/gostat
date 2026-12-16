@@ -225,7 +225,7 @@ func (u *Updater) download(ctx context.Context, previous updateState) (updateSta
 	if res.ContentLength > maxIPDBBytes {
 		return updateState{}, errors.New("IP 库超过下载大小限制")
 	}
-	if err := os.MkdirAll(filepath.Dir(r.path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(r.path), 0o700); err != nil {
 		return updateState{}, fmt.Errorf("无法写入 IP 库目录: %w", err)
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(r.path), ".qqwry-*.tmp")

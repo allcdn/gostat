@@ -574,13 +574,19 @@ func (s *Server) aggregationStatus(ctx context.Context, checkPersistence bool) m
 		status["maxmemory"] = stats.MaxMemory
 		status["used_memory"] = stats.UsedMemory
 		status["evicted_keys"] = stats.EvictedKeys
+		status["eviction_protected"] = stats.MaxMemory == 0 || stats.MaxMemoryPolicy == "noeviction"
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, 800*time.Millisecond)
 	defer cancel()
 	if err := s.Queue.ValidatePersistence(checkCtx); err != nil {
+		status["persistence_ready"] = false
+		status["persistence_status"] = "unavailable"
+		// 保留旧字段供尚未升级的前端读取，语义已包含 AOF 与淘汰保护。
 		status["aof_ready"] = false
 		status["aof_status"] = "unavailable"
 	} else {
+		status["persistence_ready"] = true
+		status["persistence_status"] = "ready"
 		status["aof_ready"] = true
 		status["aof_status"] = "ready"
 	}

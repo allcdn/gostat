@@ -8,6 +8,155 @@ import (
 	"time"
 )
 
+func TestOverviewKeepsAverageDurationWhenBounceUnavailable(t *testing.T) {
+	card := Summary{
+		AvgDuration:          12.5,
+		AvgDurationAvailable: true,
+		Coverage:             &Coverage{State: "partial", Accuracy: "estimated", Reason: "hll_estimate"},
+	}
+	data, err := json.Marshal(OverviewBlock{Today: card})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire struct {
+		Today map[string]json.RawMessage `json:"today"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if string(wire.Today["bounce_rate"]) != "null" || string(wire.Today["avg_duration"]) != "12.5" {
+		t.Fatalf("unavailable bounce should not hide average duration: %s", data)
+	}
+}
+
+func TestOverviewHidesAverageDurationWithoutCloseEvidence(t *testing.T) {
+	card := Summary{
+		Coverage: &Coverage{State: "partial", Accuracy: "estimated", Reason: "hll_estimate"},
+	}
+	data, err := json.Marshal(OverviewBlock{Today: card})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire struct {
+		Today map[string]json.RawMessage `json:"today"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		t.Fatal(err)
+	}
+	if string(wire.Today["avg_duration"]) != "null" {
+		t.Fatalf("no closed session evidence must not encode zero duration: %s", data)
+	}
+	card.AvgDurationAvailable = true
+	data, err = json.Marshal(OverviewBlock{Today: card})
+	if err != nil || json.Unmarshal(data, &wire) != nil {
+		t.Fatalf("encode known zero duration: %s err=%v", data, err)
+	}
+	if string(wire.Today["avg_duration"]) != "0" {
+		t.Fatalf("known zero duration must stay numeric: %s", data)
+	}
+	card.BounceRateAvailable = true
+	card.BounceRate = 0.5
+	data, err = json.Marshal(OverviewBlock{Today: card})
+	if err != nil || json.Unmarshal(data, &wire) != nil {
+		t.Fatalf("encode bounce without duration evidence: %s err=%v", data, err)
+	}
+	if string(wire.Today["bounce_rate"]) != "0.5" {
+		t.Fatalf("known bounce must stay numeric: %s", data)
+	}
+}
+
+func TestOverviewDailyHLLUpperBoundHidesUnclassifiedVisitors(t *testing.T) {
+	card := Summary{
+		Coverage: &Coverage{State: "partial", Accuracy: "estimated", Reason: "daily_hll_upper_bound"},
+	}
+	data, err := json.Marshal(OverviewBlock{Today: card})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wire struct {
+		Today map[string]json.RawMessage `json:"today"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{"new_visitors", "old_visitors", "bounce_rate", "avg_duration"} {
+		if string(wire.Today[field]) != "null" {
+			t.Fatalf("unclassified %s = %s, want null: %s", field, wire.Today[field], data)
+		}
+	}
+}
+
+func TestOverviewBounceUsesEmptyHourCoverage(t *testing.T) {
+	f := newSiteMetricsFixture(t)
+	site := f.site(t, "UTC")
+	hour := f.day.Add(time.Hour)
+	f.exec(t, `INSERT INTO daily_metrics
+		(site_id,bucket_date,pv,uv,ip,visits,new_visitors,old_visitors,sessions_closed,total_duration_ms,updated_at)
+		VALUES(?,?,1,1,1,1,1,0,1,2000,?)`, site, f.day.Format(dateLayout), hour.Add(time.Minute))
+	f.exec(t, `INSERT INTO hourly_metrics
+		(site_id,bucket_hour,pv,uv,ip,visits,updated_at,card_sessions,card_bounces,card_closed,card_duration_ms)
+		VALUES(?,?,1,1,1,1,?,1,1,1,2000)`, site, hour, hour.Add(time.Minute))
+
+	got, err := f.Store.EnableHLLOnly().currentDayCard(t.Context(), site, f.day, f.day.Add(12*time.Hour))
+	if err != nil || !got.BounceRateAvailable || got.BounceRate != 1 || !got.AvgDurationAvailable || got.AvgDuration != 2 {
+		t.Fatalf("single populated hour with empty gaps = %+v coverage=%+v err=%v", got, got.Coverage, err)
+	}
+}
+
+func TestOverviewPartialDayBoundsDistinctCountsByDailyTotals(t *testing.T) {
+	f := newSiteMetricsFixture(t)
+	site := f.site(t, "UTC")
+	day := f.day
+	for hour := 0; hour < 24; hour++ {
+		at := day.Add(time.Duration(hour) * time.Hour)
+		f.exec(t, `INSERT INTO hourly_metrics
+			(site_id,bucket_hour,pv,uv,ip,visits,updated_at,card_sessions,card_bounces,card_closed,card_duration_ms)
+			VALUES(?,?,10,8,5,9,?,9,9,0,0)`, site, at, at.Add(time.Minute))
+	}
+	f.exec(t, `INSERT INTO daily_metrics
+		(site_id,bucket_date,pv,uv,ip,visits,new_visitors,old_visitors,sessions_closed,total_duration_ms,updated_at)
+		VALUES(?,?,240,100,40,216,100,0,0,0,?)`, site, day.Format(dateLayout), day.AddDate(0, 0, 1))
+
+	got, err := f.Store.EnableHLLOnly().cardSummary(t.Context(), site, day, day.Add(22*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 22 个小时各自独立去重后相加会得到 UV=176、IP=110，超过昨日全天的 100/40。
+	// 缺少小时草图时只能返回不高于全天去重值的估算上界，不能把小时值当成可加指标。
+	if got.PV != 220 || got.Visits != 198 || got.UV != 100 || got.IP != 40 {
+		t.Fatalf("partial day distinct counts = %+v, want pv=220 visits=198 uv=100 ip=40", got)
+	}
+	if got.Coverage == nil || got.Coverage.Accuracy != "estimated" || got.Coverage.Reason != "daily_hll_upper_bound" {
+		t.Fatalf("partial day coverage = %+v, want daily HLL upper bound", got.Coverage)
+	}
+}
+
+func TestOverviewPartialDayKeepsTighterHourlyUpperBound(t *testing.T) {
+	f := newSiteMetricsFixture(t)
+	site := f.site(t, "UTC")
+	day := f.day
+	for hour := 0; hour < 24; hour++ {
+		at := day.Add(time.Duration(hour) * time.Hour)
+		f.exec(t, `INSERT INTO hourly_metrics
+			(site_id,bucket_hour,pv,uv,ip,visits,updated_at,card_sessions,card_bounces,card_closed,card_duration_ms)
+			VALUES(?,?,1,1,1,1,?,1,1,0,0)`, site, at, at.Add(time.Minute))
+	}
+	f.exec(t, `INSERT INTO daily_metrics
+		(site_id,bucket_date,pv,uv,ip,visits,new_visitors,old_visitors,sessions_closed,total_duration_ms,updated_at)
+		VALUES(?,?,24,100,40,24,100,0,0,0,?)`, site, day.Format(dateLayout), day.AddDate(0, 0, 1))
+
+	got, err := f.Store.EnableHLLOnly().cardSummary(t.Context(), site, day, day.Add(22*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.PV != 22 || got.Visits != 22 || got.UV != 22 || got.IP != 22 {
+		t.Fatalf("partial day tighter hourly bound = %+v, want pv/visits/uv/ip=22", got)
+	}
+	if got.Coverage == nil || got.Coverage.Accuracy != "estimated" || got.Coverage.Reason != "hourly_aggregate" {
+		t.Fatalf("partial day coverage = %+v, want hourly aggregate when hourly sum is tighter", got.Coverage)
+	}
+}
+
 func TestOverviewSessionHours(t *testing.T) {
 	f := newSiteMetricsFixture(t)
 	ctx := t.Context()

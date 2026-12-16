@@ -5,7 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -63,17 +63,28 @@ func Open(ctx context.Context, addr, password string, db int) (*Queue, error) {
 func (q *Queue) Close() error          { return q.client.Close() }
 func (q *Queue) Client() *redis.Client { return q.client }
 
-// ValidatePersistence 在生产热聚合模式下要求 Redis 持久化开启，避免进程重启丢失当日唯一定位数据。
+// ValidatePersistence 在生产热聚合模式下要求 AOF 正常，并禁止有上限的 Redis 淘汰热数据。
 func (q *Queue) ValidatePersistence(ctx context.Context) error {
-	info, err := q.client.Info(ctx, "persistence").Result()
+	info, err := q.client.Info(ctx, "persistence", "memory").Result()
 	if err != nil {
 		return err
 	}
-	if !strings.Contains(info, "aof_enabled:1") {
-		return errors.New("Redis 热聚合生产模式必须启用 AOF 持久化")
+	return validatePersistenceInfo(parseRedisInfo(info))
+}
+
+func validatePersistenceInfo(values map[string]string) error {
+	if values["aof_enabled"] != "1" {
+		return errors.New("redis 热聚合生产模式必须启用 AOF 持久化")
 	}
-	if !strings.Contains(info, "aof_last_write_status:ok") && !strings.Contains(info, "aof_last_bgrewrite_status:ok") {
-		return errors.New("Redis AOF 最近一次写入状态异常")
+	if values["aof_last_write_status"] != "ok" {
+		return errors.New("redis AOF 最近一次写入状态异常")
+	}
+	maxMemory, err := strconv.ParseInt(values["maxmemory"], 10, 64)
+	if err != nil {
+		return errors.New("无法读取 redis maxmemory")
+	}
+	if maxMemory > 0 && values["maxmemory_policy"] != "noeviction" {
+		return errors.New("redis 热聚合生产模式在设置 maxmemory 时必须使用 noeviction")
 	}
 	return nil
 }

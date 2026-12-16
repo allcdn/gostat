@@ -99,7 +99,7 @@ func Load() (Config, error) {
 		return Config{}, err
 	}
 	if cfg.RedisDB < 0 {
-		return Config{}, errors.New("Redis DB must be a non-negative integer")
+		return Config{}, errors.New("redis DB must be a non-negative integer")
 	}
 	cfg.SecureCookies = strings.HasPrefix(cfg.BaseURL, "https://") || envBool("GOSTAT_SECURE_COOKIES", false)
 	for _, rate := range []struct {

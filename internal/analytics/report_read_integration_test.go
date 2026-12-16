@@ -111,6 +111,118 @@ func TestHotOverviewCutoff(t *testing.T) {
 	}
 }
 
+func TestOverviewYesterdayAtNowDoesNotExceedDailyIP(t *testing.T) {
+	f := newSiteMetricsFixture(t)
+	site := f.site(t, "UTC")
+	day := f.day
+	for hour := 0; hour < 24; hour++ {
+		at := day.Add(time.Duration(hour) * time.Hour)
+		f.exec(t, `INSERT INTO hourly_metrics
+			(site_id,bucket_hour,pv,uv,ip,visits,updated_at,card_sessions,card_bounces,card_closed,card_duration_ms)
+			VALUES(?,?,10,8,5,9,?,9,9,0,0)`, site, at, at.Add(time.Minute))
+	}
+	f.exec(t, `INSERT INTO daily_metrics
+		(site_id,bucket_date,pv,uv,ip,visits,new_visitors,old_visitors,sessions_closed,total_duration_ms,updated_at)
+		VALUES(?,?,240,100,40,216,100,0,0,0,?)`, site, day.Format(dateLayout), day.AddDate(0, 0, 1))
+
+	now := day.AddDate(0, 0, 1).Add(22 * time.Hour)
+	r, err := f.Store.EnableHLLOnly().V2Overview(t.Context(), Filter{
+		SiteID: site, Timezone: "UTC", Now: now, Start: day.Format(dateLayout), End: day.Format(dateLayout), Dashboard: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := r.Overview.YesterdayAtNow
+	if got.PV != 220 || got.Visits != 198 || got.UV != 100 || got.IP != 40 || got.IP > r.Overview.Yesterday.IP || got.UV > r.Overview.Yesterday.UV {
+		t.Fatalf("yesterday at now = %+v, yesterday = %+v", got, r.Overview.Yesterday)
+	}
+	if got.Coverage == nil || got.Coverage.Reason != "daily_hll_upper_bound" {
+		t.Fatalf("yesterday at now coverage = %+v", got.Coverage)
+	}
+}
+
+func TestHotOverviewBounceRate(t *testing.T) {
+	f := newSiteMetricsFixture(t)
+	client, prefix, hot := reportReadRedis(t)
+	site := f.site(t, "UTC")
+	start := f.day
+	now := start.Add(12 * time.Hour)
+	store := f.Store.EnableHLLOnly().WithHotReader(hot)
+	ctx := t.Context()
+
+	first := hotstats.Event{
+		SiteID: site, SiteTimezone: "UTC", Time: start.Add(time.Hour),
+		EventID: "card-view-1", PageViewID: "card-page-1", VisitorKey: "card-visitor",
+		SessionKey: "card-session", IPHash: "card-ip", IPAddress: "192.0.2.1", VisitorCreated: start.Add(time.Hour),
+	}
+	second := first
+	second.EventID, second.PageViewID, second.Time = "card-view-2", "card-page-2", first.Time.Add(time.Minute)
+	one := first
+	one.EventID, one.PageViewID, one.Time = "one-view", "one-page", first.Time.Add(2*time.Minute)
+	one.VisitorKey, one.SessionKey, one.IPHash, one.IPAddress = "one-visitor", "one-session", "one-ip", "192.0.2.2"
+	one.VisitorCreated = one.Time
+	for _, event := range []hotstats.Event{first, second, one} {
+		if err := hot.ApplyPageView(ctx, event); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, leave := range []hotstats.Event{
+		{EventID: "card-leave", SessionKey: "card-session", PageViewID: "card-page-2", Time: second.Time.Add(time.Second), DurationMS: 1500},
+		{EventID: "one-leave", SessionKey: "one-session", PageViewID: "one-page", Time: one.Time.Add(time.Second), DurationMS: 4000},
+	} {
+		leave.SiteID, leave.SiteTimezone = site, "UTC"
+		if err := hot.ApplyPageLeave(ctx, leave); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.exec(t, `INSERT INTO daily_metrics
+		(site_id,bucket_date,pv,uv,ip,visits,new_visitors,old_visitors,updated_at)
+		VALUES(?,?,1,1,1,1,0,0,?)`, site, start.Format(dateLayout), start.Add(time.Hour))
+
+	card, err := store.currentDayCard(ctx, site, start, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if card.PV != 3 || card.Visits != 2 || card.Sessions != 2 || !card.BounceRateAvailable ||
+		card.BounceRate != 0.5 || card.AvgDuration != 2.75 || card.NewVisitors != 2 || card.OldVisitors != 0 ||
+		card.Coverage == nil || card.Coverage.Reason != "redis_realtime" {
+		t.Fatalf("hot overview card = %+v coverage=%+v", card, card.Coverage)
+	}
+	wire, err := json.Marshal(OverviewBlock{Today: card})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(wire, &fields); err != nil {
+		t.Fatalf("card wire = %s, err=%v", wire, err)
+	}
+	today, ok := fields["today"].(map[string]any)
+	if !ok || today["bounce_rate"] != 0.5 || today["avg_duration"] != 2.75 {
+		t.Fatalf("card wire = %s, err=%v", wire, err)
+	}
+
+	flusher := hotstats.NewFlusher(client, f.db, prefix).SetTiming(0, time.Second)
+	if _, err := flusher.FlushOnce(ctx); err != nil {
+		t.Fatal(err)
+	}
+	keys, err := client.Keys(ctx, prefix+":*").Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) > 0 {
+		if err := client.Del(ctx, keys...).Err(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	card, err = store.cardSummary(ctx, site, start, start.AddDate(0, 0, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if card.Visits != 2 || card.Sessions != 2 || !card.BounceRateAvailable || card.BounceRate != 0.5 || card.AvgDuration != 2.75 {
+		t.Fatalf("durable card after hot key removal = %+v coverage=%+v", card, card.Coverage)
+	}
+}
+
 type failedHLLReader struct {
 	hotReader
 	err error

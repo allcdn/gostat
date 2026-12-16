@@ -46,7 +46,7 @@ chmod 700 data
 | `GOSTAT_ADDR` | 保持 `127.0.0.1:18081`，不要直接监听公网网卡 |
 | `GOSTAT_BASE_URL` | 改为真实 HTTPS 统计域名，例如 `https://stats.example.com` |
 | `GOSTAT_DB_DSN` | 填写已创建的 MariaDB 地址、库名、用户名和密码，保留 `parseTime=true`、`loc=UTC`、`charset=utf8mb4` 等连接参数 |
-| `GOSTAT_REDIS_ADDR`、`GOSTAT_REDIS_PASSWORD`、`GOSTAT_REDIS_DB` | 按宝塔 Redis 实例配置；Redis 8 必须启用 AOF。允许 `allkeys-lfu` 时需接受淘汰造成热数据缺失；无损采集要求关键队列独立 Redis 并使用 `noeviction` |
+| `GOSTAT_REDIS_ADDR`、`GOSTAT_REDIS_PASSWORD`、`GOSTAT_REDIS_DB` | 使用承载 gostat 采集与热聚合的 Redis 8，必须启用 AOF；设置 `maxmemory` 时必须是 `noeviction`，不要与允许淘汰的通用缓存共用实例 |
 | `GOSTAT_REDIS_AGGREGATION` | 默认 `true`，采集热写和报表持久化模式 |
 | `GOSTAT_REDIS_DETAIL_TTL` | Redis 会话/近期明细和最近搜索保留时间，默认 `24h` |
 | `GOSTAT_REDIS_AGGREGATE_TTL` | Redis 热聚合快照保留时间，默认 `6h`，必须至少为 Flusher 间隔的 3 倍 |
@@ -63,19 +63,19 @@ chmod 700 data
 
 启用 `GOSTAT_TRUST_PROXY_HEADERS` 时必须同时配置 `GOSTAT_TRUSTED_PROXY_CIDRS`；直接运行且没有反向代理时应将该开关设为 `false`。
 
-### Redis allkeys-lfu
+### Redis 持久化与内存上限
 
-允许 Redis 淘汰热数据时可使用以下策略，但必须理解其边界：
+gostat 的 Stream、会话和当日热聚合是短期不可重算事实。生产 Redis 建议按容量设置内存上限，但必须禁止淘汰：
 
 ```conf
 maxmemory 3221225472
 requirepass <REDIS_PASSWORD>
 maxclients 10000
-maxmemory-policy allkeys-lfu
+maxmemory-policy noeviction
 maxmemory-samples 10
 ```
 
-`allkeys-lfu` 达到内存上限后可能淘汰采集 Stream、热聚合、会话或 HLL。程序会跳过已缺失的热 Key，避免 Flusher 用零值覆盖 MariaDB，并在报表 warnings 和运行状态中提示淘汰；未消费事件和已淘汰明细仍可能缺失。要求采集无损时，应将关键队列和当日热聚合放到独立 Redis，并设置 `maxmemory-policy noeviction`。`maxclients 10000` 还需要系统的文件描述符上限足够，否则实际连接数会被 `ulimit -n` 限制。
+`--production` 会校验 AOF 和最近写入状态；`maxmemory` 大于 0 而策略不是 `noeviction` 时拒绝启动。内存达到上限后应扩容或缩短可安全清理的保存周期，不能依赖淘汰恢复业务。`maxclients 10000` 还需要系统的文件描述符上限足够，否则实际连接数会被 `ulimit -n` 限制。
 
 ## 手动启动
 
@@ -85,7 +85,7 @@ maxmemory-samples 10
 ./gostat --production
 ```
 
-`--production` 会在连接数据库前校验 HTTPS 统计域名、仅回环监听地址、带密码的数据库连接、可信代理 CIDR、首次管理员密码和独立密钥。默认管理员密码 `admin123`、缺少数据库密码或监听公网地址都会拒绝启动。启动后程序会运行数据库迁移并连接 Redis。首次启动完成后，另开终端检查：
+`--production` 会在连接数据库前校验 HTTPS 统计域名、仅回环监听地址、带密码的数据库连接、可信代理 CIDR、首次管理员密码和独立密钥。默认管理员密码 `admin123`、缺少数据库密码或监听公网地址都会拒绝启动。启动后程序会运行数据库迁移并连接 Redis，再校验 AOF 与 `noeviction` 热数据保护。首次启动完成后，另开终端检查：
 
 ```bash
 curl --fail --show-error http://127.0.0.1:18081/api/ready
@@ -142,7 +142,7 @@ arm64 包名相应替换。压缩包不包含 `gostat.env` 和 `data/`，因此�
 
 升级到含 `024` 至 `026` 的版本前，应停止所有旧版采集写入进程。新程序自动建蜘蛛摘要、为页面明细建立游标索引、给小时汇总增加会话字段，并安装用于网站列表的计数触发器。**已有站点不需要手动导入 SQL、重录统计数据或清空 Redis**。建索引会产生磁盘读写，并可能等待已有事务；大库建议在低峰期升级。
 
-就绪后后台分批处理历史数据，重启可继续。首次打开有大量历史记录的蜘蛛报表会显示“正在汇总”，无需反复手动刷新；后续若有积压，页面优先显示已汇总结果并标注时间。概况卡中尚无法核实的跳出率、平均时长显示为缺失值，其他指标照常显示。网站列表会从当天已有身份记录建立计数；回填完成前仍使用原有的精确核对。
+就绪后后台分批处理历史数据，重启可继续。首次打开有大量历史记录的蜘蛛报表会显示“正在汇总”，无需反复手动刷新；后续若有积压，页面优先显示已汇总结果并标注时间。概况卡中尚无法核实的跳出率、平均时长显示为缺失值，其他指标照常显示。Redis 聚合模式会在后台持续核对最近两天的小时会话质量，并周期重试启动时未完成的 Redis 卡片快照；数据量大时需要多轮完成。网站列表会从当天已有身份记录建立计数；回填完成前仍使用原有的精确核对。
 
 升级到含迁移 `027` 至 `029` 的分区表版本时，程序会把明细事实按站点拆成 32 个哈希分区，并把日/小时汇总、身份去重、维度身份、IP sketch 和蜘蛛时间摘要改为每天一个 `RANGE COLUMNS` 分区。最终结构不再使用站点子分区，程序会提前生成未来 32 天。该迁移会重建 `page_views`、`sessions`、`page_leave_events`、访客/IP 维度和九个时间桶表，耗时取决于现有数据量。发布前必须：
 

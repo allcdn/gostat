@@ -19,23 +19,30 @@ type cardSessionTotals struct {
 func (b OverviewBlock) MarshalJSON() ([]byte, error) {
 	type fields OverviewBlock
 	card := func(s Summary, coverage *Coverage) any {
-		if coverage != nil && (coverage.Reason == "hourly_aggregate" || coverage.Reason == "redis_hot_fallback") {
-			return struct {
-				Summary
-				NewVisitors *int64   `json:"new_visitors"`
-				OldVisitors *int64   `json:"old_visitors"`
-				BounceRate  *float64 `json:"bounce_rate"`
-				AvgDuration *float64 `json:"avg_duration"`
-			}{Summary: s}
-		}
-		if coverage == nil || coverage.Reason != incompleteCardSessions {
+		hideVisitors := coverage != nil && (coverage.Reason == "hourly_aggregate" || coverage.Reason == "redis_hot_fallback" || coverage.Reason == "daily_hll_upper_bound" ||
+			coverage.Reason == incompleteCardSessions)
+		hideBounce := !s.BounceRateAvailable || coverage != nil && coverage.Reason == incompleteCardSessions
+		if !hideVisitors && !hideBounce && s.AvgDurationAvailable {
 			return s
 		}
-		return struct {
+		wire := struct {
 			Summary
+			NewVisitors *int64   `json:"new_visitors"`
+			OldVisitors *int64   `json:"old_visitors"`
 			BounceRate  *float64 `json:"bounce_rate"`
 			AvgDuration *float64 `json:"avg_duration"`
 		}{Summary: s}
+		if !hideVisitors {
+			wire.NewVisitors, wire.OldVisitors = &s.NewVisitors, &s.OldVisitors
+		}
+		if !hideBounce {
+			wire.BounceRate = &s.BounceRate
+		}
+		// 零时长只有在至少一个会话结束回传后才能视为已知；不能仅凭数值 0 判断。
+		if s.AvgDurationAvailable {
+			wire.AvgDuration = &s.AvgDuration
+		}
+		return wire
 	}
 	return json.Marshal(struct {
 		fields
